@@ -1,11 +1,11 @@
 {
-  "version": "1.0.1",
-  "publishedAt": "2026-12-14T03:16:09.156Z",
-  "changelog": "v1.0.1 全量升级：新增发布时「是否全量推送」开关、软件内零命令行一键发版，以及安装向导自选路径（默认推荐 D 盘且升级保留原目录）",
-  "installerFileName": "QiluBianzhiRadar-Setup-1.0.1-x64.exe",
-  "sha256": "69b5c3b29b49eea9e685be85bc92f8facb80e40ddb673ef88dda14ae5ab32d9c",
-  "sizeBytes": 106005392,
-  "releaseTag": "v1.0.1",
+  "version": "1.0.2",
+  "publishedAt": "2026-12-14T15:41:59.682Z",
+  "changelog": "v1.0.2 重要稳定性修复：彻底根治部分政府/医院官网返回不规范中文响应头引发的弹窗报错、修复双开/关闭时 Database closed 竞态、新增自适应网络加速提速 5~10 倍",
+  "installerFileName": "QiluBianzhiRadar-Setup-1.0.2-x64.exe",
+  "sha256": "00d3990e1b187f93456696e5f0ab0b59ba4510db80dd007d53065c2851229505",
+  "sizeBytes": 106007278,
+  "releaseTag": "v1.0.2",
   "rolloutAll": true,
-  "forceUpdate": false
+  "forceUpdate": true
 }

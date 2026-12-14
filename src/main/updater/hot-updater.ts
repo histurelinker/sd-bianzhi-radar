@@ -177,47 +177,58 @@ async function downloadBufferSmart(
   try {
     return await downloadBufferOnce(urlStr, timeoutMs, onProgress);
   } catch (directErr) {
-    // 兼容部分用户开启本地 HTTP 代理的环境：回退到 Electron net.fetch / Fetch API
+    // 兼容本地代理环境：安全使用 Electron net.request（绝不用易炸 ByteString 的 net.fetch）
     try {
       const electronMod = (() => {
         try {
           // eslint-disable-next-line @typescript-eslint/no-var-requires
-          return require('electron') as { net?: { fetch?: typeof fetch } };
+          return require('electron') as { net?: { request?: (opts: { method: string; url: string; redirect?: 'follow' }) => Electron.ClientRequest } };
         } catch {
           return null;
         }
       })();
-      const fetchFn = electronMod?.net?.fetch || globalThis.fetch;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const res = await fetchFn(urlStr, {
-          headers: { 'User-Agent': 'QiluBianzhiRadar-Updater/1.0', 'Cache-Control': 'no-cache' },
-          signal: controller.signal,
+      if (electronMod?.net?.request) {
+        return await new Promise<Buffer>((resolve, reject) => {
+          const req = electronMod.net!.request!({ method: 'GET', url: urlStr, redirect: 'follow' });
+          const timer = setTimeout(() => {
+            try { req.abort(); } catch { /* ignore */ }
+            reject(new Error(`更新下载超时 (${timeoutMs}ms)`));
+          }, timeoutMs);
+          req.setHeader('User-Agent', 'QiluBianzhiRadar-Updater/1.0');
+          req.setHeader('Cache-Control', 'no-cache');
+          req.on('response', (res) => {
+            const status = res.statusCode || 0;
+            if (status < 200 || status >= 300) {
+              clearTimeout(timer);
+              reject(new Error(`HTTP ${status}`));
+              return;
+            }
+            const rawLen = res.headers['content-length'];
+            const total = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen || 0);
+            const chunks: Buffer[] = [];
+            let loaded = 0;
+            res.on('data', (chunk: Buffer) => {
+              chunks.push(chunk);
+              loaded += chunk.length;
+              onProgress?.(loaded, total);
+            });
+            res.on('end', () => {
+              clearTimeout(timer);
+              resolve(Buffer.concat(chunks));
+            });
+            res.on('error', (err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+          });
+          req.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          req.end();
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const total = Number(res.headers.get('content-length') || 0);
-        const reader = res.body?.getReader();
-        if (!reader) {
-          const ab = await res.arrayBuffer();
-          return Buffer.from(ab);
-        }
-        const chunks: Buffer[] = [];
-        let loaded = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            const b = Buffer.from(value);
-            chunks.push(b);
-            loaded += b.length;
-            onProgress?.(loaded, total);
-          }
-        }
-        return Buffer.concat(chunks);
-      } finally {
-        clearTimeout(timer);
       }
+      throw directErr;
     } catch {
       throw directErr;
     }

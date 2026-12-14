@@ -37,6 +37,8 @@ export class RadarDatabase {
   private dbPath: string;
   private wasmPath: string;
   private dirty = false;
+  private closed = false;
+  private cachedSettings: AppSettings = { ...DEFAULT_SETTINGS };
 
   constructor(dbPath: string, wasmPath: string) {
     this.dbPath = dbPath;
@@ -116,18 +118,28 @@ export class RadarDatabase {
   }
 
   saveToDisk(): void {
-    if (!this.dirty || !this.db) return;
-    const data = this.db.export();
-    const tmp = `${this.dbPath}.tmp`;
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    fs.writeFileSync(tmp, Buffer.from(data));
-    fs.renameSync(tmp, this.dbPath);
-    this.dirty = false;
+    if (this.closed || !this.dirty || !this.db) return;
+    try {
+      const data = this.db.export();
+      const tmp = `${this.dbPath}.tmp`;
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      fs.writeFileSync(tmp, Buffer.from(data));
+      fs.renameSync(tmp, this.dbPath);
+      this.dirty = false;
+    } catch {
+      // ignore write error during abrupt shutdown
+    }
   }
 
   close(): void {
+    if (this.closed) return;
     this.saveToDisk();
-    if (this.db) this.db.close();
+    this.closed = true;
+    try {
+      if (this.db) this.db.close();
+    } catch {
+      // ignore double close
+    }
   }
 
   private rowToAnnouncement(row: Record<string, unknown>): Announcement {
@@ -165,6 +177,7 @@ export class RadarDatabase {
   }
 
   private execAll(sql: string, params: (string | number | null)[] = []): Record<string, unknown>[] {
+    if (this.closed || !this.db) return [];
     const stmt = this.db.prepare(sql);
     stmt.bind(params);
     const rows: Record<string, unknown>[] = [];
@@ -176,6 +189,7 @@ export class RadarDatabase {
   }
 
   upsertAnnouncement(a: Announcement): void {
+    if (this.closed || !this.db) return;
     this.db.run(
       `INSERT INTO announcements (
         id, fingerprint, title, url, source_id, source_name, source_layer,
@@ -241,6 +255,7 @@ export class RadarDatabase {
     id: string,
     patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
   ): void {
+    if (this.closed || !this.db) return;
     const fields: string[] = [];
     const params: (string | number | null)[] = [];
     if (patch.isBookmarked !== undefined) {
@@ -267,6 +282,7 @@ export class RadarDatabase {
   }
 
   recalculateAllStatuses(now: Date = new Date()): void {
+    if (this.closed || !this.db) return;
     const rows = this.execAll('SELECT id, reg_start_at, reg_end_at, status FROM announcements');
     for (const r of rows) {
       const oldStatus = String(r.status);
@@ -418,6 +434,7 @@ export class RadarDatabase {
   }
 
   upsertSourceHealth(h: SourceHealth): void {
+    if (this.closed || !this.db) return;
     this.db.run(
       `INSERT INTO source_health (
         source_id, last_run_at, last_ok_at, status, http_status, latency_ms,
@@ -475,10 +492,12 @@ export class RadarDatabase {
   }
 
   getSettings(): AppSettings {
+    if (this.closed || !this.db) return { ...this.cachedSettings };
     const rows = this.execAll("SELECT value FROM kv_store WHERE key = 'settings' LIMIT 1");
     if (!rows.length) return { ...DEFAULT_SETTINGS };
     try {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(String(rows[0].value)) };
+      this.cachedSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(String(rows[0].value)) };
+      return { ...this.cachedSettings };
     } catch {
       return { ...DEFAULT_SETTINGS };
     }
@@ -486,6 +505,8 @@ export class RadarDatabase {
 
   saveSettings(patch: Partial<AppSettings>): AppSettings {
     const merged = { ...this.getSettings(), ...patch };
+    this.cachedSettings = { ...merged };
+    if (this.closed || !this.db) return merged;
     this.db.run(
       "INSERT INTO kv_store (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       [JSON.stringify(merged)]

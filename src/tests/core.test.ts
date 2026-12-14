@@ -261,6 +261,11 @@ test('SQLite 本地持久化：写入、筛选排序、收藏笔记与 Excel 导
   db.exportToExcel(list, xlsxPath);
   assert.ok(fs.existsSync(xlsxPath) && fs.statSync(xlsxPath).size > 1000);
 
+  // 关闭后容错测试：重复关闭或抓取残余写入绝不抛出 Database closed
   db.close();
+  db.close();
+  db.recalculateAllStatuses();
+  db.updateUserState('a1', { isRead: true });
+  assert.ok(db.getSettings().updateRepo.length > 0);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

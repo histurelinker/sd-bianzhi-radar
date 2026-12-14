@@ -21,22 +21,51 @@ import {
   SourceConfig,
 } from '../shared/types';
 import { CrawlEngine } from './crawler/engine';
-import { FetchResponse, registerElectronNetworkHooks } from './crawler/http-client';
+import {
+  decodeBodyBuffer,
+  FetchResponse,
+  registerElectronNetworkHooks,
+} from './crawler/http-client';
 import { RulesManager } from './rules-manager';
 import { RadarDatabase } from './storage/db';
 import { HotUpdater } from './updater/hot-updater';
 
 const IS_SMOKE_TEST = process.argv.includes('--smoke-test');
 const IS_LIVE_CRAWL_TEST = process.argv.includes('--live-crawl-test');
+const IS_STRESS_TEST = process.argv.includes('--stress-crawl-test');
 
-// 遵循 Windows GUI 单实例锁规范：仅在非测试模式下锁定单实例
-if (!IS_SMOKE_TEST && !IS_LIVE_CRAWL_TEST) {
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock) {
-    app.quit();
+// 全局主进程防崩溃兜底：个别政府/医院网站返回畸形响应头或断连时，只记录日志，绝不弹红叉报错窗中断使用
+let uncaughtCount = 0;
+function logRuntimeError(tag: string, err: unknown): void {
+  uncaughtCount += 1;
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  try {
+    const logPath = path.join(app.getPath('userData'), 'runtime-errors.log');
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${tag}] ${msg}\n`, 'utf-8');
+  } catch {
+    // ignore logging failure
   }
 }
 
+process.on('uncaughtException', (err) => {
+  logRuntimeError('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logRuntimeError('unhandledRejection', reason);
+});
+
+// 遵循 Windows GUI 单实例锁规范：若已有实例运行，立刻同步退出，绝不继续执行 whenReady 造成关库竞态
+let hasSingleLock = true;
+if (!IS_SMOKE_TEST && !IS_LIVE_CRAWL_TEST && !IS_STRESS_TEST) {
+  hasSingleLock = app.requestSingleInstanceLock();
+  if (!hasSingleLock) {
+    app.exit(0);
+  }
+}
+
+let isQuitting = false;
 let mainWindow: BrowserWindow | null = null;
 let db!: RadarDatabase;
 let rulesManager!: RulesManager;
@@ -56,37 +85,102 @@ function resolveResourcePath(fileName: string): string {
 }
 
 /**
- * 注册 Electron Chromium 网络回退（兼容开启代理的特殊环境）与隐身 SPA 动态页面渲染器
+ * 注册 Electron Chromium 原生 net.request 回退与隐身 SPA 动态页面渲染器。
+ * 重要：严禁使用 Electron net.fetch！因为部分国内政府/医院官网的响应头包含未编码中文字符（如左引号“ / 8220），
+ * 会触发 Undici Headers.set ByteString 未捕获异常；改用 net.request 原生流完全免疫此类畸形响应头并支持 GBK 自动解码。
  */
 function setupElectronCrawlerHooks(): void {
-  const netFallback = async (url: string, timeoutMs: number): Promise<FetchResponse> => {
+  const netFallback = (url: string, timeoutMs: number): Promise<FetchResponse> => {
     const t0 = Date.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await net.fetch(url, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept-Language': 'zh-CN,zh;q=0.9',
-        },
-        signal: controller.signal,
-      });
-      const body = await res.text();
-      const headers: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        headers[k.toLowerCase()] = v;
-      });
-      return {
-        status: res.status,
-        finalUrl: res.url || url,
-        body,
-        headers,
-        latencyMs: Date.now() - t0,
+    return new Promise<FetchResponse>((resolve, reject) => {
+      let settled = false;
+      let finalUrl = url;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
       };
-    } finally {
-      clearTimeout(timer);
-    }
+
+      let req: Electron.ClientRequest;
+      try {
+        req = net.request({
+          method: 'GET',
+          url,
+          redirect: 'follow',
+        });
+      } catch (e) {
+        reject(e);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        try {
+          req.abort();
+        } catch {
+          // ignore
+        }
+        done(() => reject(new Error(`Electron 请求超时 (${timeoutMs}ms)`)));
+      }, timeoutMs);
+
+      req.setHeader(
+        'User-Agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+      );
+      req.setHeader('Accept-Language', 'zh-CN,zh;q=0.9');
+
+      req.on('redirect', (_statusCode, _method, redirectUrl) => {
+        if (redirectUrl) finalUrl = redirectUrl;
+      });
+
+      req.on('response', (response) => {
+        const status = response.statusCode || 0;
+        const headers: Record<string, string> = {};
+        try {
+          for (const [k, v] of Object.entries(response.headers || {})) {
+            const rawVal = Array.isArray(v) ? v.join('; ') : String(v ?? '');
+            headers[k.toLowerCase()] = rawVal;
+          }
+        } catch {
+          // 忽略畸形响应头
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        const MAX_BYTES = 1_500_000;
+
+        response.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes <= MAX_BYTES) chunks.push(chunk);
+        });
+        response.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          const body = decodeBodyBuffer(buf, headers['content-type'] || '', 'auto');
+          done(() =>
+            resolve({
+              status,
+              finalUrl,
+              body,
+              headers,
+              latencyMs: Date.now() - t0,
+            })
+          );
+        });
+        response.on('error', (err) => {
+          done(() => reject(err));
+        });
+      });
+
+      req.on('error', (err) => {
+        done(() => reject(err));
+      });
+
+      try {
+        req.end();
+      } catch (e) {
+        done(() => reject(e));
+      }
+    });
   };
 
   // 隐身浏览器窗口渲染动态 SPA（如山东高速、国聘网、国家电网招聘平台）
@@ -404,8 +498,9 @@ app.on('second-instance', () => {
 });
 
 app.whenReady().then(async () => {
+  if (!hasSingleLock || isQuitting) return;
   const userDataDir =
-    IS_SMOKE_TEST || IS_LIVE_CRAWL_TEST
+    IS_SMOKE_TEST || IS_LIVE_CRAWL_TEST || IS_STRESS_TEST
       ? fs.mkdtempSync(path.join(os.tmpdir(), 'qilu-radar-test-'))
       : app.getPath('userData');
   const dbPath = path.join(userDataDir, 'radar.db');
@@ -432,6 +527,39 @@ app.whenReady().then(async () => {
     () => db.getSettings(),
     (p) => sendToRenderer('updater:progress', p)
   );
+
+  if (IS_STRESS_TEST) {
+    // 跨全 7 层抽取 30 个真实山东站点并发扫雷（省+市+区县+高校+医院+国企+聚合），验证零未捕获异常
+    const allSrc = rulesManager.getSources().filter((s) => s.enabled && s.adapter !== 'spa_browser');
+    const picked = [
+      ...allSrc.filter((s) => s.layer === 'provincial').slice(0, 5),
+      ...allSrc.filter((s) => s.layer === 'city').slice(0, 8),
+      ...allSrc.filter((s) => s.layer === 'county').slice(0, 6),
+      ...allSrc.filter((s) => s.layer === 'university').slice(0, 4),
+      ...allSrc.filter((s) => s.layer === 'hospital').slice(0, 4),
+      ...allSrc.filter((s) => s.layer === 'soe').slice(0, 2),
+      ...allSrc.filter((s) => s.layer === 'aggregator').slice(0, 1),
+    ];
+    const stressCrawler = new CrawlEngine(
+      db,
+      () => picked,
+      () => ({ ...db.getSettings(), concurrency: 16, bypassProxyForDomestic: true }),
+      () => {},
+      () => {}
+    );
+    const prog = await stressCrawler.run({ mode: 'full' });
+    const all = db.queryAnnouncements({ tab: 'all' });
+    const active = db.queryAnnouncements({ tab: 'active' });
+    const outPath = path.join(app.getAppPath(), 'stress-report.txt');
+    fs.writeFileSync(
+      outPath,
+      `STRESS_OK: sources=${prog.completedSources}/${prog.totalSources} ok=${prog.successSources} fail=${prog.failedSources} saved=${all.length} active=${active.length} uncaught=${uncaughtCount}\n`,
+      'utf-8'
+    );
+    db.close();
+    app.exit(uncaughtCount === 0 ? 0 : 2);
+    return;
+  }
 
   if (IS_LIVE_CRAWL_TEST) {
     const sampleIds = new Set([
@@ -502,7 +630,26 @@ app.whenReady().then(async () => {
   app.exit(1);
 });
 
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (autoCrawlTimer) clearInterval(autoCrawlTimer);
+  if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+  try {
+    if (crawler) crawler.cancel();
+  } catch {
+    // ignore
+  }
+  try {
+    if (db) db.close();
+  } catch {
+    // ignore
+  }
+});
+
 app.on('window-all-closed', () => {
-  if (db) db.close();
+  // 隐身 SPA 渲染辅助窗口销毁时绝不能误触发退出；仅当主界面窗口已全部关闭（且非后台命令行测试模式）时退出
+  if (IS_STRESS_TEST || IS_LIVE_CRAWL_TEST) return;
+  if (mainWindow && !mainWindow.isDestroyed()) return;
+  isQuitting = true;
   app.quit();
 });

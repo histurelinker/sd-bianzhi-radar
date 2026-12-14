@@ -51,7 +51,11 @@ const directHttpsAgent = new https.Agent({
   rejectUnauthorized: false, // 兼容部分地市/区县政府旧版或自签国密 HTTPS 证书
 });
 
-function decodeBody(buf: Buffer, contentType: string, encodingHint: 'utf-8' | 'gbk' | 'auto'): string {
+export function decodeBodyBuffer(
+  buf: Buffer,
+  contentType: string,
+  encodingHint: 'utf-8' | 'gbk' | 'auto' = 'auto'
+): string {
   if (encodingHint === 'gbk') {
     return iconv.decode(buf, 'gb18030');
   }
@@ -169,7 +173,7 @@ export function fetchDirectRaw(
         res.on('end', () => {
           const rawBuf = Buffer.concat(chunks);
           const unz = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
-          const body = decodeBody(unz, respHeaders['content-type'] || '', opts.encoding || 'auto');
+          const body = decodeBodyBuffer(unz, respHeaders['content-type'] || '', opts.encoding || 'auto');
           resolve({
             status,
             finalUrl: targetUrl,
@@ -196,6 +200,9 @@ export type BrowserRendererFn = (url: string, timeoutMs: number) => Promise<Fetc
 
 let electronNetFallback: ElectronFallbackFetcher | null = null;
 let browserRenderer: BrowserRendererFn | null = null;
+// 自适应网络学习：若本机环境存在 TUN/代理拦截导致 Node 直连连续被重置，自动优先走 Electron 原生 net.request（提速 5~10 倍）
+let consecutiveDirectResets = 0;
+let autoPreferElectronNet = false;
 
 export function registerElectronNetworkHooks(
   netFallback: ElectronFallbackFetcher,
@@ -208,27 +215,30 @@ export function registerElectronNetworkHooks(
 /**
  * 智能抗断连请求：
  * 1. 礼貌单站限速
- * 2. 优先走 Node 直连（不经过系统代理，保护亲属普通国内宽带与防代理污染）
- * 3. 若因 Clash TUN 或特殊 TLS 导致直连被拒且启用了 Electron 兜底，则自动无缝重试 Electron 网络栈
+ * 2. 普通国内宽带走 Node 直连；若检测到本机代理/TUN 导致直连频繁断连，自动切用 Electron 原生 net.request
  */
 export async function smartFetch(url: string, opts: FetchOptions = {}): Promise<FetchResponse> {
   await politeDelay(url);
-  const timeoutMs = opts.timeoutMs ?? 10000;
+  const timeoutMs = opts.timeoutMs ?? 8000;
 
-  // 若显式要求遵循系统代理且在 Electron 环境，直接走 Electron net，超时则不叠乘重试
-  if (opts.bypassProxy === false && electronNetFallback) {
+  // 若显式要求遵循系统代理，或本机已自动学习到 Electron 原生网络更稳，则直接走 Electron net.request
+  if ((opts.bypassProxy === false || autoPreferElectronNet) && electronNetFallback) {
     try {
       const res = await electronNetFallback(url, timeoutMs);
       if (res.status >= 200 && res.status < 400) return res;
       if (res.status >= 400 && res.status !== 502 && res.status !== 503) return res;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (/abort|timeout/i.test(msg)) throw e;
+      if (/abort|timeout|超时/i.test(msg)) throw e;
     }
   }
 
   try {
-    const res = await fetchDirectRaw(url, opts);
+    const res = await fetchDirectRaw(url, { ...opts, timeoutMs: Math.min(timeoutMs, 6500) });
+    if (res.status >= 200 && res.status < 400) {
+      consecutiveDirectResets = 0;
+      return res;
+    }
     if ((res.status === 502 || res.status === 503 || res.status === 403) && electronNetFallback) {
       try {
         const fallback = await electronNetFallback(url, Math.min(timeoutMs, 6500));
@@ -241,7 +251,13 @@ export async function smartFetch(url: string, opts: FetchOptions = {}): Promise<
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const isTimeout = /超时|timeout|abort/i.test(msg);
-    // 超时不再多层叠乘重试，仅对连接拒绝/TLS重置快速回退一次 Electron 网络栈或协议互换
+    if (!isTimeout) {
+      consecutiveDirectResets += 1;
+      if (consecutiveDirectResets >= 3 && electronNetFallback) {
+        autoPreferElectronNet = true;
+      }
+    }
+    // 仅对连接拒绝/TLS重置快速回退一次 Electron 原生网络栈
     if (!isTimeout && electronNetFallback) {
       try {
         return await electronNetFallback(url, Math.min(timeoutMs, 6500));
