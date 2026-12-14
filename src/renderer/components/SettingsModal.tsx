@@ -238,7 +238,7 @@ export const SettingsModal: React.FC<Props> = ({
                 className="rounded"
               />
               <span className="text-slate-700">
-                遇到正文写得极不规范、本地规则认不出截止日期的公告时，自动请免费大模型看一眼
+                遇到正文不规范的截止日期自动让 AI 看一眼，同时在公告详情里解锁「让 AI 帮我逐条核对这篇公告」按钮
               </span>
             </label>
             {form.aiEnabled && (

@@ -15,13 +15,16 @@ import {
   AnnouncementFilter,
   AppSettings,
   AppUpdateInfo,
+  CandidateProfile,
   PublishAppOptions,
   PublishRulesOptions,
   RulesUpdateInfo,
   SourceConfig,
 } from '../shared/types';
+import { evaluateAnnouncementFit, hasConfiguredProfile } from '../shared/matcher';
 import { CrawlEngine } from './crawler/engine';
 import {
+  BinaryFetchResponse,
   decodeBodyBuffer,
   FetchResponse,
   registerElectronNetworkHooks,
@@ -229,7 +232,94 @@ function setupElectronCrawlerHooks(): void {
     }
   };
 
-  registerElectronNetworkHooks(netFallback, spaRenderer);
+  // Electron 原生流式二进制附件下载回退（同样免疫畸形中文响应头，供 Excel/Word/PDF 拆表使用）
+  const binaryFallback = (
+    url: string,
+    timeoutMs: number,
+    maxBytes: number,
+    referer?: string
+  ): Promise<BinaryFetchResponse> => {
+    const t0 = Date.now();
+    return new Promise<BinaryFetchResponse>((resolve, reject) => {
+      let settled = false;
+      let finalUrl = url;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+      let req: Electron.ClientRequest;
+      try {
+        req = net.request({ method: 'GET', url, redirect: 'follow' });
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          req.abort();
+        } catch {
+          // ignore
+        }
+        done(() => reject(new Error(`附件下载超时 (${timeoutMs}ms)`)));
+      }, timeoutMs);
+      req.setHeader(
+        'User-Agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+      );
+      if (referer) req.setHeader('Referer', referer);
+      req.on('redirect', (_s, _m, rUrl) => {
+        if (rUrl) finalUrl = rUrl;
+      });
+      req.on('response', (response) => {
+        const status = response.statusCode || 0;
+        const headers: Record<string, string> = {};
+        try {
+          for (const [k, v] of Object.entries(response.headers || {})) {
+            headers[k.toLowerCase()] = Array.isArray(v) ? v.join('; ') : String(v ?? '');
+          }
+        } catch {
+          // ignore
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        response.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            try {
+              req.abort();
+            } catch {
+              // ignore
+            }
+            done(() => reject(new Error('附件超出 6.5MB 自动解析上限')));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('end', () => {
+          done(() =>
+            resolve({
+              status,
+              finalUrl,
+              buffer: Buffer.concat(chunks),
+              headers,
+              latencyMs: Date.now() - t0,
+            })
+          );
+        });
+        response.on('error', (err) => done(() => reject(err)));
+      });
+      req.on('error', (err) => done(() => reject(err)));
+      try {
+        req.end();
+      } catch (e) {
+        done(() => reject(e));
+      }
+    });
+  };
+
+  registerElectronNetworkHooks(netFallback, spaRenderer, binaryFallback);
 }
 
 function sendToRenderer(channel: string, payload: unknown): void {
@@ -308,17 +398,47 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('announcements:export-excel', async (_, filter: AnnouncementFilter) => {
-    const list = db.queryAnnouncements(filter);
-    const { canceled, filePath } = await dialog.showSaveDialog({
-      title: '导出山东在报编制岗位表',
-      defaultPath: `齐鲁编制雷达-在报岗位-${new Date().toISOString().slice(0, 10)}.xlsx`,
-      filters: [{ name: 'Excel 表格', extensions: ['xlsx'] }],
-    });
-    if (canceled || !filePath) return { canceled: true };
-    db.exportToExcel(list, filePath);
-    shell.showItemInFolder(filePath);
-    return { canceled: false, filePath, count: list.length };
+  ipcMain.handle(
+    'announcements:export-excel',
+    async (_, filter: AnnouncementFilter, onlyQualified = false) => {
+      let list = db.queryAnnouncements(filter);
+      const profile = db.getCandidateProfile();
+      if (onlyQualified && hasConfiguredProfile(profile)) {
+        list = list.filter((a) => evaluateAnnouncementFit(a, profile).fitLevel !== 'mismatch');
+      }
+      const { canceled, filePath } = await dialog.showSaveDialog({
+        title: '导出山东在报编制岗位表',
+        defaultPath: `齐鲁编制雷达-在报岗位-${new Date().toISOString().slice(0, 10)}.xlsx`,
+        filters: [{ name: 'Excel 表格', extensions: ['xlsx'] }],
+      });
+      if (canceled || !filePath) return { canceled: true };
+      db.exportToExcel(list, filePath, profile);
+      shell.showItemInFolder(filePath);
+      return { canceled: false, filePath, count: list.length };
+    }
+  );
+
+  // 考生条件档案（本机单档案）
+  ipcMain.handle('profile:get', () => db.getCandidateProfile());
+  ipcMain.handle('profile:save', (_, patch: Partial<CandidateProfile>) => {
+    return db.saveCandidateProfile(patch);
+  });
+
+  // 后台岗位表自动拆解与单条复核
+  ipcMain.handle('enrich:start', async (_, limit?: number) => {
+    void crawler.enrichPendingAnnouncements({ limit: limit ?? 150 });
+    return crawler.getEnrichProgress();
+  });
+  ipcMain.handle('enrich:cancel', () => {
+    crawler.cancelEnrich();
+    return crawler.getEnrichProgress();
+  });
+  ipcMain.handle('enrich:progress', () => crawler.getEnrichProgress());
+  ipcMain.handle('enrich:single', async (_, id: string) => {
+    return crawler.enrichSingleAnnouncement(id);
+  });
+  ipcMain.handle('ai:review-eligibility', async (_, id: string) => {
+    return crawler.reviewAnnouncementWithAI(id);
   });
 
   ipcMain.handle('crawl:start', async (_, opts: { mode: 'full' | 'fast' | 'single'; singleSourceId?: string; onlyCity?: string }) => {
@@ -518,7 +638,8 @@ app.whenReady().then(async () => {
     () => rulesManager.getSources(),
     () => db.getSettings(),
     (p) => sendToRenderer('crawl:progress', p),
-    () => sendToRenderer('data:updated', {})
+    () => sendToRenderer('data:updated', {}),
+    (ep) => sendToRenderer('enrich:progress', ep)
   );
 
   updater = new HotUpdater(
@@ -581,16 +702,21 @@ app.whenReady().then(async () => {
       () => {},
       () => {}
     );
-    const prog = await liveCrawler.run({ mode: 'full' });
+    const prog = await liveCrawler.run({ mode: 'full', skipBackgroundEnrich: true });
+    // 顺手实测对抓到的在报公告自动拆解 Excel/Word/PDF 岗位表与正文门槛
+    const enrichProg = await liveCrawler.enrichPendingAnnouncements({ limit: 15 });
     const all = db.queryAnnouncements({ tab: 'all' });
     const active = db.queryAnnouncements({ tab: 'active' });
     const health = db.getAllSourceHealth();
+    const withReq = all.filter((a) => (a.requirements?.cardBadges?.length || 0) > 0).length;
+    const withAtt = all.filter((a) => (a.attachments?.length || 0) > 0).length;
+    const totalPositions = all.reduce((s, a) => s + (a.positions?.length || 0), 0);
     const outPath = path.join(app.getAppPath(), 'live-crawl-report.txt');
     const lines = [
-      `LIVE_CRAWL_OK: success=${prog.successSources}/${prog.totalSources} totalSaved=${all.length} active=${active.length}`,
-      ...all.slice(0, 12).map(
+      `LIVE_CRAWL_OK: success=${prog.successSources}/${prog.totalSources} totalSaved=${all.length} active=${active.length} withReq=${withReq} withAtt=${withAtt} parsedPositions=${totalPositions} enrichDone=${enrichProg.completed}/${enrichProg.total}`,
+      ...all.slice(0, 15).map(
         (a) =>
-          `  [${a.status}] [${a.city}${a.county ? '·' + a.county : ''}] [${a.primaryCategory}] ${a.title.slice(0, 40)} | 截止=${a.regEndAt || '无'} | ${a.sourceName}`
+          `  [${a.status}] [${a.city}${a.county ? '·' + a.county : ''}] [${a.primaryCategory}] ${a.title.slice(0, 36)} | 门槛=${(a.requirements?.cardBadges || []).join('/')} | 附件=${a.attachments?.length || 0} 岗位行=${a.positions?.length || 0}`
       ),
       '--- HEALTH ---',
       ...health.map(
@@ -614,6 +740,15 @@ app.whenReady().then(async () => {
         void silentCheckUpdatesAndPrompt();
       }, 3000);
     }
+    // 启动 5 秒后自动静默给本机已有在报公告补全门槛与附件岗位表（无缝升级旧版存量库）
+    setTimeout(() => {
+      if (!crawler.getProgress().running && !crawler.getEnrichProgress().running) {
+        const pending = db.getAnnouncementsNeedingEnrichment(1);
+        if (pending.length > 0) {
+          void crawler.enrichPendingAnnouncements({ limit: 80 });
+        }
+      }
+    }, 5000);
   }
 }).catch((err) => {
   const msg = err instanceof Error ? err.stack || err.message : String(err);

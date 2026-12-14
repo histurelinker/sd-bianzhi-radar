@@ -1,19 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   Bookmark,
   CheckCircle2,
   Download,
   ExternalLink,
   FileSpreadsheet,
+  Filter,
   MapPin,
   MessageCircle,
+  Paperclip,
   Radar,
   RefreshCw,
   Search,
   Settings,
   Sparkles,
   Square,
+  UserCheck,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import {
@@ -21,9 +26,12 @@ import {
   AnnouncementFilter,
   AppSettings,
   AppUpdateInfo,
+  CandidateProfile,
   CrawlProgress,
   DashboardStats,
   EmploymentCategory,
+  EnrichProgress,
+  MatchEvaluation,
   RulesBundle,
   RulesUpdateInfo,
   SourceConfig,
@@ -37,13 +45,22 @@ import {
   SHANDONG_REGIONS,
   STATUS_META,
 } from '@shared/shandong-regions';
+import {
+  calculateAgeYears,
+  DEFAULT_CANDIDATE_PROFILE,
+  EDU_LABEL,
+  evaluateAnnouncementFit,
+  hasConfiguredProfile,
+} from '@shared/matcher';
 import { DetailDrawer, formatCountdownText } from './components/DetailDrawer';
 import { MaintainerPanel } from './components/MaintainerPanel';
+import { ProfileModal } from './components/ProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
 import { WechatPanel } from './components/WechatPanel';
 
 type NavView = 'radar' | 'wechat' | 'maintainer';
+type FitFilterMode = 'qualified' | 'match_only' | 'mismatch' | 'all';
 
 const INITIAL_SETTINGS: AppSettings = {
   favoriteCities: ['济南', '青岛'],
@@ -67,11 +84,21 @@ export default function App() {
   const [nav, setNav] = useState<NavView>('radar');
   const [meta, setMeta] = useState({ appVersion: '1.0.0', rulesVersion: '2026.12.14.1' });
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
+  const [profile, setProfile] = useState<CandidateProfile>(DEFAULT_CANDIDATE_PROFILE);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [fitMode, setFitMode] = useState<FitFilterMode>('qualified');
   const [bundle, setBundle] = useState<RulesBundle | null>(null);
   const [healthList, setHealthList] = useState<SourceHealth[]>([]);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [items, setItems] = useState<Announcement[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [enrichProg, setEnrichProg] = useState<EnrichProgress>({
+    running: false,
+    total: 0,
+    completed: 0,
+    parsedPositions: 0,
+    currentTitle: '',
+  });
 
   // 筛选条件
   const [tab, setTab] = useState<NonNullable<AnnouncementFilter['tab']>>('active');
@@ -122,13 +149,14 @@ export default function App() {
   );
 
   const reloadData = useCallback(async () => {
-    const [m, st, list, b, h, s] = await Promise.all([
+    const [m, st, list, b, h, s, p] = await Promise.all([
       window.radarApi.getMeta(),
       window.radarApi.getStats(),
       window.radarApi.queryAnnouncements(currentFilter),
       window.radarApi.getRulesBundle(),
       window.radarApi.getSourceHealth(),
       window.radarApi.getSettings(),
+      window.radarApi.getCandidateProfile(),
     ]);
     setMeta({ appVersion: m.appVersion, rulesVersion: m.rulesVersion });
     setStats(st);
@@ -136,6 +164,7 @@ export default function App() {
     setBundle(b);
     setHealthList(h);
     setSettings(s);
+    setProfile(p);
   }, [currentFilter]);
 
   useEffect(() => {
@@ -155,13 +184,79 @@ export default function App() {
       }
     });
     const off4 = window.radarApi.onUpdateProgress((p) => setUpdateProgress(p));
+    const off5 = window.radarApi.onEnrichProgress((ep) => setEnrichProg(ep));
     return () => {
       off1();
       off2();
       off3();
       off4();
+      off5();
     };
   }, [reloadData]);
+
+  const profileActive = useMemo(() => hasConfiguredProfile(profile), [profile]);
+
+  const profileSummaryText = useMemo(() => {
+    if (!profileActive) return '';
+    const parts: string[] = [];
+    if (profile.education) parts.push(EDU_LABEL[profile.education]);
+    if (profile.majors.length) parts.push(profile.majors[0]);
+    const age = calculateAgeYears(profile.birthYearMonth);
+    if (age !== null) parts.push(`${age}岁`);
+    return parts.slice(0, 3).join(' · ') || '已开启筛选';
+  }, [profile, profileActive]);
+
+  // 毫秒级全列表资格比对 + 统计
+  const evaluatedRows = useMemo(() => {
+    return items.map((item) => ({
+      item,
+      eval: evaluateAnnouncementFit(item, profile),
+    }));
+  }, [items, profile]);
+
+  const fitCounts = useMemo(() => {
+    let match = 0;
+    let maybe = 0;
+    let mismatch = 0;
+    let unenriched = 0;
+    for (const r of evaluatedRows) {
+      if (r.eval.fitLevel === 'match') match += 1;
+      else if (r.eval.fitLevel === 'maybe') maybe += 1;
+      else if (r.eval.fitLevel === 'mismatch') mismatch += 1;
+      if (r.item.status !== 'expired' && (r.item.enrichmentVersion || 0) < 2) {
+        unenriched += 1;
+      }
+    }
+    return { match, maybe, mismatch, unenriched };
+  }, [evaluatedRows]);
+
+  const displayRows = useMemo(() => {
+    if (!profileActive) return evaluatedRows;
+    let list = evaluatedRows;
+    if (fitMode === 'qualified') {
+      list = evaluatedRows.filter((r) => r.eval.fitLevel !== 'mismatch');
+    } else if (fitMode === 'match_only') {
+      list = evaluatedRows.filter((r) => r.eval.fitLevel === 'match');
+    } else if (fitMode === 'mismatch') {
+      list = evaluatedRows.filter((r) => r.eval.fitLevel === 'mismatch');
+    }
+    // 开启个人条件时：默认把「🟢 符合可报」排在「🟡 待核对」前面，同档内保留原排序（紧迫度/最新/人数）
+    const rank: Record<MatchEvaluation['fitLevel'], number> = {
+      match: 0,
+      maybe: 1,
+      unset: 2,
+      mismatch: 3,
+    };
+    return [...list].sort((a, b) => {
+      const ra = rank[a.eval.fitLevel];
+      const rb = rank[b.eval.fitLevel];
+      if (ra !== rb) return ra - rb;
+      if (ra === 0 && a.eval.matchedPositionCount !== b.eval.matchedPositionCount) {
+        return b.eval.matchedPositionCount - a.eval.matchedPositionCount;
+      }
+      return 0;
+    });
+  }, [evaluatedRows, profileActive, fitMode]);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.id === selectedId) || null,
@@ -311,6 +406,20 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* 醒目的「我的条件」按钮 */}
+          <button
+            onClick={() => setProfileOpen(true)}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+              profileActive
+                ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+                : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700'
+            }`}
+            title="填写学历、专业、年龄和应届身份，自动标出你能报的岗位"
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            {profileActive ? `我的条件：${profileSummaryText}` : '填写我的条件'}
+          </button>
+
           {/* 发现更新醒目提醒按钮 */}
           {hasPendingUpdate ? (
             <button
@@ -383,6 +492,30 @@ export default function App() {
               进度 {crawlProg.completedSources}/{crawlProg.totalSources}
             </span>
             <span>新发现 {crawlProg.newFound} 条</span>
+          </div>
+        </div>
+      )}
+
+      {/* 后台静默拆解岗位表进度条（不挡列表操作） */}
+      {!crawlProg.running && enrichProg.running && (
+        <div className="shrink-0 bg-emerald-600 text-white px-5 py-1.5 flex items-center justify-between gap-4 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileSpreadsheet className="w-3.5 h-3.5 animate-pulse shrink-0" />
+            <span className="font-bold shrink-0">后台静默拆解岗位表与门槛中</span>
+            <span className="text-emerald-100 truncate">
+              正在解析：{enrichProg.currentTitle || '...'}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="font-mono">
+              {enrichProg.completed}/{enrichProg.total} 篇 · 已拆 {enrichProg.parsedPositions} 个岗位
+            </span>
+            <button
+              onClick={() => void window.radarApi.cancelEnrich()}
+              className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-800 text-[11px] font-semibold cursor-pointer"
+            >
+              暂停
+            </button>
           </div>
         </div>
       )}
@@ -540,11 +673,15 @@ export default function App() {
                   </select>
                   <button
                     onClick={async () => {
-                      const res = await window.radarApi.exportExcel(currentFilter);
-                      if (!res.canceled) showToast(`已导出 ${res.count} 条岗位到 Excel 表格`);
+                      const onlyQualified =
+                        profileActive && (fitMode === 'qualified' || fitMode === 'match_only');
+                      const res = await window.radarApi.exportExcel(currentFilter, onlyQualified);
+                      if (!res.canceled) {
+                        showToast(`已导出 ${res.count} 条岗位（含匹配结论与明细表）到 Excel`);
+                      }
                     }}
                     className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                    title="导出当前筛选结果为 Excel 表格"
+                    title="导出当前筛选结果为 Excel 表格（自动带适配结论与匹配岗位明细工作表）"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
                     导出表格
@@ -647,35 +784,161 @@ export default function App() {
                   </button>
                 )}
               </div>
+
+              {/* 个人资格红绿灯筛选条 */}
+              {profileActive ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50/70 border border-emerald-200/80 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-emerald-900 flex items-center gap-1 mr-1">
+                      <Filter className="w-3 h-3 text-emerald-600" />
+                      按我的条件筛：
+                    </span>
+                    <button
+                      onClick={() => setFitMode('qualified')}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        fitMode === 'qualified'
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100/60'
+                      }`}
+                    >
+                      可报 + 待核对（{fitCounts.match + fitCounts.maybe}）
+                    </button>
+                    <button
+                      onClick={() => setFitMode('match_only')}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        fitMode === 'match_only'
+                          ? 'bg-emerald-700 text-white shadow-xs'
+                          : 'bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100/60'
+                      }`}
+                    >
+                      只看明确可报（{fitCounts.match}）
+                    </button>
+                    {fitCounts.mismatch > 0 && (
+                      <button
+                        onClick={() =>
+                          setFitMode(fitMode === 'mismatch' ? 'qualified' : 'mismatch')
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                          fitMode === 'mismatch'
+                            ? 'bg-rose-600 text-white shadow-xs'
+                            : 'bg-white border border-rose-200 text-rose-700 hover:bg-rose-50'
+                        }`}
+                        title="点击核查被自动过滤掉的公告具体卡在哪一项，防误杀"
+                      >
+                        已为你过滤 {fitCounts.mismatch} 条不符合 · {fitMode === 'mismatch' ? '返回可报列表' : '点此复查'}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setFitMode('all')}
+                      className={`px-2 py-1 rounded-lg text-xs transition cursor-pointer ${
+                        fitMode === 'all'
+                          ? 'bg-slate-800 text-white font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      全部（{evaluatedRows.length}）
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {fitCounts.unenriched > 0 && !enrichProg.running && !crawlProg.running && (
+                      <button
+                        onClick={() => void window.radarApi.startEnrich(150)}
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        title="给本地已有但尚未解析的在报公告自动抓门槛与拆 Excel/Word/PDF 岗位表"
+                      >
+                        <FileSpreadsheet className="w-3 h-3" />
+                        补拆剩余 {fitCounts.unenriched} 条岗位表
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setProfileOpen(true)}
+                      className="text-[11px] text-emerald-800 underline hover:text-emerald-950 cursor-pointer"
+                    >
+                      调整条件
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-indigo-50/70 border border-indigo-200/80 px-3.5 py-2 text-xs">
+                  <div className="text-indigo-900 flex items-center gap-2">
+                    <UserCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>
+                      <strong>不点进官网就能看出合不合格：</strong>
+                      填一下你的学历、专业和年龄，软件会自动拆解岗位表附件并帮你筛掉不合条件的公告。
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {fitCounts.unenriched > 0 && !enrichProg.running && !crawlProg.running && (
+                      <button
+                        onClick={() => void window.radarApi.startEnrich(150)}
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-indigo-200 text-indigo-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        先补全 {fitCounts.unenriched} 条门槛标签
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setProfileOpen(true)}
+                      className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      30 秒填写我的条件
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 公告列表 */}
             <div className="flex-1 overflow-y-auto px-5 pb-5 space-y-2.5">
-              {items.length === 0 ? (
+              {displayRows.length === 0 ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center bg-white rounded-2xl border border-dashed border-slate-300 p-8 space-y-3">
                   <Radar className="w-10 h-10 text-blue-400" />
                   <div className="text-sm font-bold text-slate-800">
                     {stats && stats.totalActive + stats.expiredCount === 0
                       ? '还没有拉取最新公告，点一下右上角「极速刷新」或「全山东刷新」立刻开始！'
+                      : profileActive && evaluatedRows.length > 0
+                      ? '当前视图下没有符合这一档的公告'
                       : '当前筛选条件下暂无符合条件的公告'}
                   </div>
                   <p className="text-xs text-slate-500 max-w-md leading-relaxed">
-                    软件已内置全山东 {bundle?.sources.length || 290} 个官方、区县、高校、三甲医院与国企招聘源，点击刷新后会自动剔除过期和考后公示，只把现在还能报名的岗位排在最前面。
+                    {profileActive && evaluatedRows.length > 0
+                      ? `当前地区和分类共有 ${evaluatedRows.length} 条公告（可报 ${fitCounts.match} 条 · 待核对 ${fitCounts.maybe} 条 · 不符合 ${fitCounts.mismatch} 条），你可以切换上方档位或调整个人条件查看。`
+                      : `软件已内置全山东 ${bundle?.sources.length || 290} 个官方、区县、高校、三甲医院与国企招聘源，点击刷新后会自动剔除过期和考后公示，只把现在还能报名的岗位排在最前面。`}
                   </p>
-                  {!crawlProg.running && (
-                    <button
-                      onClick={() => void window.radarApi.startCrawl({ mode: 'fast' })}
-                      className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Zap className="w-4 h-4" />
-                      立即极速刷新最新在报岗位
-                    </button>
+                  {profileActive && evaluatedRows.length > 0 ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => setFitMode('all')}
+                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        显示全部 {evaluatedRows.length} 条公告
+                      </button>
+                      <button
+                        onClick={() => setProfileOpen(true)}
+                        className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+                      >
+                        修改我的条件
+                      </button>
+                    </div>
+                  ) : (
+                    !crawlProg.running && (
+                      <button
+                        onClick={() => void window.radarApi.startCrawl({ mode: 'fast' })}
+                        className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Zap className="w-4 h-4" />
+                        立即极速刷新最新在报岗位
+                      </button>
+                    )
                   )}
                 </div>
               ) : (
-                items.map((item) => {
+                displayRows.map(({ item, eval: ev }) => {
                   const stMeta = STATUS_META[item.status] || STATUS_META.open;
                   const selected = item.id === selectedId;
+                  const posCount = item.positions?.length || 0;
+                  const posAttCount = (item.attachments || []).filter((a) => a.isPositionTable).length;
+                  const badges = item.requirements?.cardBadges || [];
                   return (
                     <div
                       key={item.id}
@@ -688,12 +951,34 @@ export default function App() {
                       className={`rounded-xl bg-white border p-4 transition cursor-pointer ${
                         selected
                           ? 'border-blue-500 ring-2 ring-blue-500/15 shadow-sm'
+                          : profileActive && ev.fitLevel === 'match'
+                          ? 'border-emerald-300 hover:border-emerald-400 hover:shadow-xs'
                           : 'border-slate-200 hover:border-blue-300 hover:shadow-xs'
-                      } ${item.isRead ? 'opacity-85' : ''}`}
+                      } ${item.isRead ? 'opacity-90' : ''}`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {/* 个人资格红绿灯醒目标签 */}
+                            {profileActive && ev.fitLevel === 'match' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-bold">
+                                <CheckCircle2 className="w-3 h-3" />
+                                可报 · {ev.headline}
+                              </span>
+                            )}
+                            {profileActive && ev.fitLevel === 'maybe' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                                <AlertCircle className="w-3 h-3 text-amber-600" />
+                                待核对 · {ev.headline}
+                              </span>
+                            )}
+                            {profileActive && ev.fitLevel === 'mismatch' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-bold">
+                                <XCircle className="w-3 h-3 text-rose-600" />
+                                不符合 · {ev.headline}
+                              </span>
+                            )}
+
                             <span
                               className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
                               style={{
@@ -738,6 +1023,31 @@ export default function App() {
                             {item.title}
                           </h4>
 
+                          {/* 提炼出的关键门槛与岗位表标签行（不点进去一眼看清学历/年龄/应届/岗位表） */}
+                          {(badges.length > 0 || posCount > 0 || posAttCount > 0) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {badges.map((b, bi) => (
+                                <span
+                                  key={bi}
+                                  className="px-2 py-0.5 rounded-md bg-slate-100/90 border border-slate-200/80 text-slate-700 text-[11px] font-medium"
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                              {posCount > 0 ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold">
+                                  <FileSpreadsheet className="w-3 h-3" />
+                                  已拆岗位表（{posCount}岗）
+                                </span>
+                              ) : posAttCount > 0 ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 text-[11px]">
+                                  <Paperclip className="w-3 h-3" />
+                                  含岗位表附件
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+
                           <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
                             <span>{item.organization}</span>
                             {item.headcount && (
@@ -781,14 +1091,48 @@ export default function App() {
           {/* 右侧详情与笔记抽屉 */}
           <DetailDrawer
             item={selectedItem}
+            profile={profile}
+            aiConfigured={Boolean(settings.aiEnabled && settings.aiApiKey?.trim())}
             onClose={() => setSelectedId(null)}
             onUpdateState={(id, patch) => void handleUpdateState(id, patch)}
             onOpenExternal={(u) => void window.radarApi.openExternal(u)}
+            onOpenProfileModal={() => setProfileOpen(true)}
+            onEnrichSingle={async (id) => {
+              const updated = await window.radarApi.enrichSingle(id);
+              await reloadData();
+              const count = updated?.positions?.length || 0;
+              showToast(
+                count > 0
+                  ? `解析完成！已从该公告拆出 ${count} 个细分岗位`
+                  : '已重新核对公告正文门槛与附件清单'
+              );
+            }}
+            onReviewWithAI={async (id) => {
+              const rev = await window.radarApi.reviewWithAI(id);
+              await reloadData();
+              showToast(`AI 复核完成：${rev.summary}`);
+              return rev;
+            }}
           />
         </div>
       )}
 
       {/* 弹窗层 */}
+      <ProfileModal
+        open={profileOpen}
+        profile={profile}
+        onClose={() => setProfileOpen(false)}
+        onSave={async (next) => {
+          const saved = await window.radarApi.saveCandidateProfile(next);
+          setProfile(saved);
+          if (hasConfiguredProfile(saved)) {
+            setFitMode('qualified');
+            showToast('个人条件已保存，列表已为你按匹配度自动重排！');
+          } else {
+            showToast('已暂停个人条件筛选，恢复展示全部公告');
+          }
+        }}
+      />
       <SettingsModal
         open={settingsOpen}
         settings={settings}

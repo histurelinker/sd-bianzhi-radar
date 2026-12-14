@@ -78,6 +78,117 @@ export interface SupplementLink {
   detectedNewDeadline?: string;
 }
 
+export type EducationLevel = 'college' | 'bachelor' | 'master' | 'doctor';
+export type GradStatus = 'fresh_current' | 'fresh_grace' | 'experienced';
+export type PoliticalStatus = 'cpc' | 'league' | 'mass';
+
+export interface CandidateProfile {
+  enabled: boolean;
+  education: EducationLevel | '';
+  fullTime: boolean;
+  hasDegree: boolean;
+  majors: string[];
+  birthYearMonth: string; // YYYY-MM
+  gradStatus: GradStatus | '';
+  gradYear: number | null;
+  politicalStatus: PoliticalStatus | '';
+  // 可折叠选填进阶项（留空表示不卡该条件）
+  workYears: number | null;
+  certificates: string[];
+  hukouCity: string;
+  gender: '' | 'male' | 'female';
+  excludeKeywords: string[];
+}
+
+export interface AttachmentInfo {
+  title: string;
+  url: string;
+  ext: 'xlsx' | 'xls' | 'docx' | 'doc' | 'pdf' | 'zip' | 'image' | 'other';
+  isPositionTable: boolean;
+  parseStatus: 'pending' | 'parsed' | 'skipped' | 'unsupported' | 'failed';
+  parsedRowCount: number;
+  errorHint?: string;
+}
+
+export interface PositionRow {
+  rowIndex: number;
+  sourceName: string;
+  unit: string;
+  postName: string;
+  headcount: number | null;
+  education: string;
+  major: string;
+  age: string;
+  gradStatus: string;
+  political: string;
+  workExp: string;
+  other: string;
+  rawText: string;
+}
+
+export interface AnnouncementRequirements {
+  minEducation: EducationLevel | null;
+  educationText: string;
+  requireFullTime: boolean;
+  maxAge: number | null;
+  maxAgeMaster: number | null;
+  maxAgeDoctor: number | null;
+  ageText: string;
+  freshGradOnly: boolean;
+  freshGradYears: number[];
+  gradText: string;
+  politicalRequired: 'cpc' | null;
+  minWorkYears: number | null;
+  hukouRequired: string[];
+  genderRequired: 'male' | 'female' | null;
+  certsRequired: string[];
+  majorsMentioned: string[];
+  unlimitedMajor: boolean;
+  cardBadges: string[];
+  rawExcerpts: string[];
+  hasTableInBody: boolean;
+  parsedAt?: string;
+}
+
+export type FitLevel = 'match' | 'maybe' | 'mismatch' | 'unset';
+
+export interface PositionMatchResult {
+  position: PositionRow;
+  fit: 'match' | 'maybe' | 'mismatch';
+  passReasons: string[];
+  uncertainReasons: string[];
+  failReasons: string[];
+}
+
+export interface MatchEvaluation {
+  fitLevel: FitLevel;
+  headline: string;
+  passReasons: string[];
+  uncertainReasons: string[];
+  failReasons: string[];
+  matchedPositionCount: number;
+  maybePositionCount: number;
+  totalPositionCount: number;
+  positionResults: PositionMatchResult[];
+  matchedByExclusion?: string;
+}
+
+export interface AiEligibilityReview {
+  verdict: 'match' | 'maybe' | 'mismatch';
+  summary: string;
+  reasons: string[];
+  suggestedPositions: string[];
+  checkedAt: string;
+}
+
+export interface EnrichProgress {
+  running: boolean;
+  total: number;
+  completed: number;
+  parsedPositions: number;
+  currentTitle: string;
+}
+
 export interface Announcement {
   id: string;
   fingerprint: string;
@@ -101,6 +212,12 @@ export interface Announcement {
   isExtended: boolean;          // 是否被补充公告延长报名
   supplements: SupplementLink[];
   altSources: { name: string; url: string }[];
+  // v1.1.0 资格门槛与岗位表结构化缓存
+  requirements?: AnnouncementRequirements;
+  attachments?: AttachmentInfo[];
+  positions?: PositionRow[];
+  enrichmentVersion?: number;
+  aiReview?: AiEligibilityReview | null;
   // 本地用户状态
   isBookmarked: boolean;
   isRead: boolean;

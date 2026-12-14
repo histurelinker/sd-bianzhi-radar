@@ -25,8 +25,8 @@ if (!skipBuild) {
 
 const releaseDir = path.join(ROOT, 'release');
 const files = fs.readdirSync(releaseDir);
-const nsisFile = files.find((f) => f.endsWith('.exe') && f.includes('Setup-'));
-const portableFile = files.find((f) => f.endsWith('.exe') && f.includes('Portable-'));
+const nsisFile = files.find((f) => f.endsWith('.exe') && f.includes(`Setup-${version}-`));
+const portableFile = files.find((f) => f.endsWith('.exe') && f.includes(`Portable-${version}-`));
 
 if (!nsisFile) {
   throw new Error(`未在 ${releaseDir} 找到 NSIS 安装包 (.exe)`);

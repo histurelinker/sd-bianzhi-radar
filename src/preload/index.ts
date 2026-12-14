@@ -1,11 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
+  AiEligibilityReview,
   Announcement,
   AnnouncementFilter,
   AppSettings,
   AppUpdateInfo,
+  CandidateProfile,
   CrawlProgress,
   DashboardStats,
+  EnrichProgress,
   PublishAppOptions,
   PublishRulesOptions,
   RulesBundle,
@@ -30,8 +33,16 @@ export interface RadarBridgeApi {
     patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
   ) => Promise<boolean>;
   exportExcel: (
-    filter: AnnouncementFilter
+    filter: AnnouncementFilter,
+    onlyQualified?: boolean
   ) => Promise<{ canceled: boolean; filePath?: string; count?: number }>;
+  getCandidateProfile: () => Promise<CandidateProfile>;
+  saveCandidateProfile: (patch: Partial<CandidateProfile>) => Promise<CandidateProfile>;
+  startEnrich: (limit?: number) => Promise<EnrichProgress>;
+  cancelEnrich: () => Promise<EnrichProgress>;
+  getEnrichProgress: () => Promise<EnrichProgress>;
+  enrichSingle: (id: string) => Promise<Announcement | null>;
+  reviewWithAI: (id: string) => Promise<AiEligibilityReview>;
   startCrawl: (opts: {
     mode: 'full' | 'fast' | 'single';
     singleSourceId?: string;
@@ -65,6 +76,7 @@ export interface RadarBridgeApi {
   ) => Promise<{ version: string; rolloutAll: boolean; logTail: string }>;
   openExternal: (url: string) => Promise<boolean>;
   onCrawlProgress: (cb: (p: CrawlProgress) => void) => () => void;
+  onEnrichProgress: (cb: (p: EnrichProgress) => void) => () => void;
   onDataUpdated: (cb: () => void) => () => void;
   onUpdateAvailable: (
     cb: (payload: { rulesUpdate: RulesUpdateInfo | null; appUpdate: AppUpdateInfo | null }) => void
@@ -77,7 +89,15 @@ const api: RadarBridgeApi = {
   queryAnnouncements: (filter) => ipcRenderer.invoke('announcements:query', filter),
   getStats: () => ipcRenderer.invoke('announcements:stats'),
   updateAnnouncementState: (id, patch) => ipcRenderer.invoke('announcements:update-state', id, patch),
-  exportExcel: (filter) => ipcRenderer.invoke('announcements:export-excel', filter),
+  exportExcel: (filter, onlyQualified = false) =>
+    ipcRenderer.invoke('announcements:export-excel', filter, onlyQualified),
+  getCandidateProfile: () => ipcRenderer.invoke('profile:get'),
+  saveCandidateProfile: (patch) => ipcRenderer.invoke('profile:save', patch),
+  startEnrich: (limit) => ipcRenderer.invoke('enrich:start', limit),
+  cancelEnrich: () => ipcRenderer.invoke('enrich:cancel'),
+  getEnrichProgress: () => ipcRenderer.invoke('enrich:progress'),
+  enrichSingle: (id) => ipcRenderer.invoke('enrich:single', id),
+  reviewWithAI: (id) => ipcRenderer.invoke('ai:review-eligibility', id),
   startCrawl: (opts) => ipcRenderer.invoke('crawl:start', opts),
   cancelCrawl: () => ipcRenderer.invoke('crawl:cancel'),
   getCrawlProgress: () => ipcRenderer.invoke('crawl:progress'),
@@ -99,6 +119,11 @@ const api: RadarBridgeApi = {
     const fn = (_: unknown, p: CrawlProgress) => cb(p);
     ipcRenderer.on('crawl:progress', fn);
     return () => ipcRenderer.removeListener('crawl:progress', fn);
+  },
+  onEnrichProgress: (cb) => {
+    const fn = (_: unknown, p: EnrichProgress) => cb(p);
+    ipcRenderer.on('enrich:progress', fn);
+    return () => ipcRenderer.removeListener('enrich:progress', fn);
   },
   onDataUpdated: (cb) => {
     const fn = () => cb();

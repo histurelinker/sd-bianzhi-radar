@@ -3,14 +3,25 @@ import path from 'node:path';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import * as XLSX from 'xlsx';
 import {
+  AiEligibilityReview,
   Announcement,
   AnnouncementFilter,
+  AnnouncementRequirements,
   AppSettings,
+  AttachmentInfo,
+  CandidateProfile,
   DashboardStats,
+  PositionRow,
   SourceConfig,
   SourceHealth,
 } from '../../shared/types';
 import { CATEGORY_META, STATUS_META } from '../../shared/shandong-regions';
+import {
+  DEFAULT_CANDIDATE_PROFILE,
+  evaluateAnnouncementFit,
+  hasConfiguredProfile,
+} from '../../shared/matcher';
+import { classifyNoticeStage, isDirectoryIndexUrl } from '../parser/classifier';
 import { computeRegistrationStatus } from '../parser/deadline';
 import { formatDateYmd } from '../parser/holidays';
 
@@ -39,6 +50,7 @@ export class RadarDatabase {
   private dirty = false;
   private closed = false;
   private cachedSettings: AppSettings = { ...DEFAULT_SETTINGS };
+  private cachedProfile: CandidateProfile = { ...DEFAULT_CANDIDATE_PROFILE };
 
   constructor(dbPath: string, wasmPath: string) {
     this.dbPath = dbPath;
@@ -88,7 +100,12 @@ export class RadarDatabase {
         user_note TEXT NOT NULL DEFAULT '',
         first_seen_at TEXT NOT NULL,
         last_checked_at TEXT NOT NULL,
-        ai_enhanced INTEGER NOT NULL DEFAULT 0
+        ai_enhanced INTEGER NOT NULL DEFAULT 0,
+        requirements_json TEXT NOT NULL DEFAULT '{}',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        positions_json TEXT NOT NULL DEFAULT '[]',
+        enrichment_version INTEGER NOT NULL DEFAULT 0,
+        ai_review_json TEXT NOT NULL DEFAULT ''
       );
       CREATE INDEX IF NOT EXISTS idx_ann_fp ON announcements(fingerprint);
       CREATE INDEX IF NOT EXISTS idx_ann_city ON announcements(city);
@@ -113,8 +130,50 @@ export class RadarDatabase {
       );
     `);
 
+    // 兼容旧版 v1.0.x radar.db：安全补齐 v1.1.0 资格门槛与岗位表缓存字段
+    this.ensureColumn('announcements', 'requirements_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('announcements', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('announcements', 'positions_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('announcements', 'enrichment_version', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('announcements', 'ai_review_json', "TEXT NOT NULL DEFAULT ''");
+
+    // 启动自动修正历史噪音记录与 90 天旧帖状态
+    this.cleanupLegacyNoise();
+    this.recalculateAllStatuses();
+
     this.dirty = true;
     this.saveToDisk();
+  }
+
+  private ensureColumn(table: string, col: string, ddl: string): void {
+    const info = this.execAll(`PRAGMA table_info(${table})`);
+    const exists = info.some((r) => String(r.name) === col);
+    if (!exists) {
+      this.db.run(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+      this.dirty = true;
+    }
+  }
+
+  /**
+   * 自动清理历史误抓的非招聘政务新闻、目录导航链接（收藏/已报名记录受保护绝不误删）
+   */
+  cleanupLegacyNoise(): number {
+    if (this.closed || !this.db) return 0;
+    const rows = this.execAll(
+      'SELECT id, title, url, is_bookmarked, is_applied FROM announcements WHERE is_bookmarked = 0 AND is_applied = 0'
+    );
+    let removed = 0;
+    for (const r of rows) {
+      const title = String(r.title || '');
+      const url = String(r.url || '');
+      const stage = classifyNoticeStage(title);
+      if (stage === 'irrelevant' || stage === 'post_exam_noise' || isDirectoryIndexUrl(url)) {
+        this.db.run('DELETE FROM announcements WHERE id = ?', [String(r.id)]);
+        removed += 1;
+        this.dirty = true;
+      }
+    }
+    return removed;
   }
 
   saveToDisk(): void {
@@ -143,6 +202,38 @@ export class RadarDatabase {
   }
 
   private rowToAnnouncement(row: Record<string, unknown>): Announcement {
+    let requirements: AnnouncementRequirements | undefined;
+    try {
+      const rawReq = String(row.requirements_json || '').trim();
+      if (rawReq && rawReq !== '{}') {
+        requirements = JSON.parse(rawReq) as AnnouncementRequirements;
+      }
+    } catch {
+      requirements = undefined;
+    }
+
+    let attachments: AttachmentInfo[] = [];
+    try {
+      attachments = JSON.parse(String(row.attachments_json || '[]')) as AttachmentInfo[];
+    } catch {
+      attachments = [];
+    }
+
+    let positions: PositionRow[] = [];
+    try {
+      positions = JSON.parse(String(row.positions_json || '[]')) as PositionRow[];
+    } catch {
+      positions = [];
+    }
+
+    let aiReview: AiEligibilityReview | null = null;
+    try {
+      const rawRev = String(row.ai_review_json || '').trim();
+      if (rawRev) aiReview = JSON.parse(rawRev) as AiEligibilityReview;
+    } catch {
+      aiReview = null;
+    }
+
     return {
       id: String(row.id),
       fingerprint: String(row.fingerprint),
@@ -166,6 +257,11 @@ export class RadarDatabase {
       isExtended: Boolean(row.is_extended),
       supplements: JSON.parse(String(row.supplements_json || '[]')),
       altSources: JSON.parse(String(row.alt_sources_json || '[]')),
+      requirements,
+      attachments,
+      positions,
+      enrichmentVersion: Number(row.enrichment_version || 0),
+      aiReview,
       isBookmarked: Boolean(row.is_bookmarked),
       isRead: Boolean(row.is_read),
       isApplied: Boolean(row.is_applied),
@@ -197,14 +293,16 @@ export class RadarDatabase {
         reg_raw_text, status, categories_json, primary_category, headcount,
         summary, is_extended, supplements_json, alt_sources_json,
         is_bookmarked, is_read, is_applied, user_note,
-        first_seen_at, last_checked_at, ai_enhanced
+        first_seen_at, last_checked_at, ai_enhanced,
+        requirements_json, attachments_json, positions_json, enrichment_version, ai_review_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?,
+        ?, ?, ?, ?, ?
       )
       ON CONFLICT(id) DO UPDATE SET
         title=excluded.title,
@@ -228,7 +326,12 @@ export class RadarDatabase {
         supplements_json=excluded.supplements_json,
         alt_sources_json=excluded.alt_sources_json,
         last_checked_at=excluded.last_checked_at,
-        ai_enhanced=excluded.ai_enhanced`,
+        ai_enhanced=excluded.ai_enhanced,
+        requirements_json=CASE WHEN excluded.requirements_json != '{}' THEN excluded.requirements_json ELSE announcements.requirements_json END,
+        attachments_json=CASE WHEN excluded.attachments_json != '[]' OR excluded.enrichment_version >= announcements.enrichment_version THEN excluded.attachments_json ELSE announcements.attachments_json END,
+        positions_json=CASE WHEN excluded.positions_json != '[]' OR excluded.enrichment_version > announcements.enrichment_version THEN excluded.positions_json ELSE announcements.positions_json END,
+        enrichment_version=MAX(announcements.enrichment_version, excluded.enrichment_version),
+        ai_review_json=CASE WHEN excluded.ai_review_json != '' THEN excluded.ai_review_json ELSE announcements.ai_review_json END`,
       [
         a.id, a.fingerprint, a.title, a.url, a.sourceId, a.sourceName, a.sourceLayer,
         a.city, a.county, a.organization, a.publishDate, a.regStartAt, a.regEndAt,
@@ -236,9 +339,19 @@ export class RadarDatabase {
         a.summary, a.isExtended ? 1 : 0, JSON.stringify(a.supplements || []), JSON.stringify(a.altSources || []),
         a.isBookmarked ? 1 : 0, a.isRead ? 1 : 0, a.isApplied ? 1 : 0, a.userNote || '',
         a.firstSeenAt, a.lastCheckedAt, a.aiEnhanced ? 1 : 0,
+        a.requirements ? JSON.stringify(a.requirements) : '{}',
+        JSON.stringify(a.attachments || []),
+        JSON.stringify(a.positions || []),
+        a.enrichmentVersion ?? 0,
+        a.aiReview ? JSON.stringify(a.aiReview) : '',
       ]
     );
     this.dirty = true;
+  }
+
+  getAnnouncementById(id: string): Announcement | null {
+    const rows = this.execAll('SELECT * FROM announcements WHERE id = ? LIMIT 1', [id]);
+    return rows.length ? this.rowToAnnouncement(rows[0]) : null;
   }
 
   getAnnouncementByUrl(url: string): Announcement | null {
@@ -249,6 +362,66 @@ export class RadarDatabase {
   getAnnouncementByFingerprint(fp: string): Announcement | null {
     const rows = this.execAll('SELECT * FROM announcements WHERE fingerprint = ? LIMIT 1', [fp]);
     return rows.length ? this.rowToAnnouncement(rows[0]) : null;
+  }
+
+  updateEnrichment(
+    id: string,
+    patch: {
+      requirements?: AnnouncementRequirements;
+      attachments?: AttachmentInfo[];
+      positions?: PositionRow[];
+      enrichmentVersion: number;
+    }
+  ): void {
+    if (this.closed || !this.db) return;
+    const fields: string[] = ['enrichment_version = ?'];
+    const params: (string | number | null)[] = [patch.enrichmentVersion];
+    if (patch.requirements !== undefined) {
+      fields.push('requirements_json = ?');
+      params.push(JSON.stringify(patch.requirements));
+    }
+    if (patch.attachments !== undefined) {
+      fields.push('attachments_json = ?');
+      params.push(JSON.stringify(patch.attachments));
+    }
+    if (patch.positions !== undefined) {
+      fields.push('positions_json = ?');
+      params.push(JSON.stringify(patch.positions));
+    }
+    params.push(id);
+    this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
+    this.dirty = true;
+  }
+
+  saveAiReview(id: string, review: AiEligibilityReview): void {
+    if (this.closed || !this.db) return;
+    this.db.run('UPDATE announcements SET ai_review_json = ? WHERE id = ?', [
+      JSON.stringify(review),
+      id,
+    ]);
+    this.dirty = true;
+    this.saveToDisk();
+  }
+
+  /**
+   * 找出仍处于报名期、但尚未完成正文门槛或附件岗位表拆解的公告
+   */
+  getAnnouncementsNeedingEnrichment(limit = 120): Announcement[] {
+    const rows = this.execAll(
+      `SELECT * FROM announcements
+       WHERE status IN ('urgent','open','upcoming','rolling','needs_verify')
+         AND (enrichment_version < 2)
+       ORDER BY CASE status
+         WHEN 'urgent' THEN 0
+         WHEN 'open' THEN 1
+         WHEN 'upcoming' THEN 2
+         WHEN 'rolling' THEN 3
+         ELSE 4
+       END, publish_date DESC
+       LIMIT ?`,
+      [limit]
+    );
+    return rows.map((r) => this.rowToAnnouncement(r));
   }
 
   updateUserState(
@@ -283,16 +456,29 @@ export class RadarDatabase {
 
   recalculateAllStatuses(now: Date = new Date()): void {
     if (this.closed || !this.db) return;
-    const rows = this.execAll('SELECT id, reg_start_at, reg_end_at, status FROM announcements');
+    const rows = this.execAll(
+      'SELECT id, reg_start_at, reg_end_at, status, publish_date, reg_raw_text FROM announcements'
+    );
+    const ninetyDaysMs = 90 * 24 * 3600 * 1000;
     for (const r of rows) {
       const oldStatus = String(r.status);
+      const regStartAt = r.reg_start_at ? String(r.reg_start_at) : null;
+      const regEndAt = r.reg_end_at ? String(r.reg_end_at) : null;
+      const publishDate = String(r.publish_date || '');
+      const rawText = String(r.reg_raw_text || '');
       const isRolling = oldStatus === 'rolling';
-      const next = computeRegistrationStatus(
-        r.reg_start_at ? String(r.reg_start_at) : null,
-        r.reg_end_at ? String(r.reg_end_at) : null,
-        isRolling,
-        now
-      );
+
+      let next = computeRegistrationStatus(regStartAt, regEndAt, isRolling, now);
+
+      // 修复旧帖复活漏洞：没有明确截止日期且非长期有效时，若原本已判过期或发文距今已超 90 天，必须保持 expired！
+      if (!regEndAt && !isRolling && next === 'needs_verify') {
+        const pubMs = publishDate ? new Date(`${publishDate}T00:00:00`).getTime() : NaN;
+        const over90Days = !Number.isNaN(pubMs) && now.getTime() - pubMs > ninetyDaysMs;
+        if (oldStatus === 'expired' || over90Days || rawText.includes('已超90天')) {
+          next = 'expired';
+        }
+      }
+
       if (next !== oldStatus) {
         this.db.run('UPDATE announcements SET status = ? WHERE id = ?', [next, String(r.id)]);
         this.dirty = true;
@@ -516,33 +702,126 @@ export class RadarDatabase {
     return merged;
   }
 
-  exportToExcel(list: Announcement[], outFilePath: string): void {
-    const sheetData = list.map((a) => ({
-      报名状态: STATUS_META[a.status]?.label || a.status,
-      地市: a.city,
-      区县: a.county || '市直/通用',
-      编制类别: a.categories.map((c) => CATEGORY_META[c]?.shortLabel || c).join(' / '),
-      公告标题: a.title,
-      招录单位: a.organization,
-      招录人数: a.headcount ?? '',
-      报名开始: a.regStartAt || '',
-      报名截止: a.regEndAt || (a.status === 'rolling' ? '长期/招满即止' : '待核实'),
-      是否延期: a.isExtended ? '是' : '否',
-      发文日期: a.publishDate,
-      信息来源: a.sourceName,
-      我的状态: `${a.isApplied ? '已报名 ' : ''}${a.isBookmarked ? '已收藏' : ''}`.trim(),
-      个人备注: a.userNote || '',
-      官方原文链接: a.url,
-    }));
+  getCandidateProfile(): CandidateProfile {
+    if (this.closed || !this.db) return { ...this.cachedProfile };
+    const rows = this.execAll("SELECT value FROM kv_store WHERE key = 'candidate_profile' LIMIT 1");
+    if (!rows.length) return { ...DEFAULT_CANDIDATE_PROFILE };
+    try {
+      this.cachedProfile = { ...DEFAULT_CANDIDATE_PROFILE, ...JSON.parse(String(rows[0].value)) };
+      return { ...this.cachedProfile };
+    } catch {
+      return { ...DEFAULT_CANDIDATE_PROFILE };
+    }
+  }
+
+  saveCandidateProfile(patch: Partial<CandidateProfile>): CandidateProfile {
+    const merged = { ...this.getCandidateProfile(), ...patch };
+    this.cachedProfile = { ...merged };
+    if (this.closed || !this.db) return merged;
+    this.db.run(
+      "INSERT INTO kv_store (key, value) VALUES ('candidate_profile', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [JSON.stringify(merged)]
+    );
+    this.dirty = true;
+    this.saveToDisk();
+    return merged;
+  }
+
+  exportToExcel(list: Announcement[], outFilePath: string, profile?: CandidateProfile): void {
+    const activeProfile = profile ?? this.getCandidateProfile();
+    const profileActive = hasConfiguredProfile(activeProfile);
+    const fitLabelMap: Record<string, string> = {
+      match: '✅ 符合可报',
+      maybe: '🟡 需核对',
+      mismatch: '❌ 不符合',
+      unset: '未开启条件比对',
+    };
+
+    const matchedDetailRows: Record<string, string | number>[] = [];
+
+    const sheetData = list.map((a) => {
+      const ev = evaluateAnnouncementFit(a, activeProfile);
+      const reasonText =
+        ev.fitLevel === 'mismatch'
+          ? ev.failReasons.join('；')
+          : ev.fitLevel === 'match'
+          ? ev.passReasons.join('；')
+          : ev.uncertainReasons.join('；');
+
+      const matchedPosts = ev.positionResults.filter((r) => r.fit === 'match' || r.fit === 'maybe');
+      const postSample = matchedPosts
+        .slice(0, 3)
+        .map((r) => `${r.position.postName}${r.position.major ? `(${r.position.major.slice(0, 18)})` : ''}`)
+        .join('；');
+
+      for (const pr of matchedPosts) {
+        matchedDetailRows.push({
+          适配结论: pr.fit === 'match' ? '✅ 符合可报' : '🟡 待核对',
+          地市: a.city,
+          区县: a.county || '市直',
+          所属公告: a.title,
+          招聘单位: pr.position.unit || a.organization,
+          岗位名称: pr.position.postName,
+          招录人数: pr.position.headcount ?? '',
+          学历要求: pr.position.education,
+          专业要求: pr.position.major,
+          年龄要求: pr.position.age,
+          其他条件: [pr.position.gradStatus, pr.position.political, pr.position.workExp, pr.position.other]
+            .filter(Boolean)
+            .join('；'),
+          判断说明: [...pr.passReasons, ...pr.uncertainReasons].join('；'),
+          报名截止: a.regEndAt || (a.status === 'rolling' ? '长期/招满即止' : '待核实'),
+          官方原文链接: a.url,
+        });
+      }
+
+      return {
+        适配结论: profileActive ? fitLabelMap[ev.fitLevel] || ev.fitLevel : '未设置个人条件',
+        匹配岗位数:
+          ev.totalPositionCount > 0
+            ? `${ev.matchedPositionCount}/${ev.totalPositionCount}`
+            : '',
+        判断说明与卡点: reasonText,
+        门槛摘要: a.requirements?.cardBadges?.join(' / ') || '',
+        报名状态: STATUS_META[a.status]?.label || a.status,
+        地市: a.city,
+        区县: a.county || '市直/通用',
+        编制类别: a.categories.map((c) => CATEGORY_META[c]?.shortLabel || c).join(' / '),
+        公告标题: a.title,
+        招录单位: a.organization,
+        招录人数: a.headcount ?? '',
+        匹配岗位预览: postSample,
+        报名开始: a.regStartAt || '',
+        报名截止: a.regEndAt || (a.status === 'rolling' ? '长期/招满即止' : '待核实'),
+        是否延期: a.isExtended ? '是' : '否',
+        发文日期: a.publishDate,
+        信息来源: a.sourceName,
+        我的状态: `${a.isApplied ? '已报名 ' : ''}${a.isBookmarked ? '已收藏' : ''}`.trim(),
+        个人备注: a.userNote || '',
+        官方原文链接: a.url,
+      };
+    });
 
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(sheetData);
     ws['!cols'] = [
-      { wch: 12 }, { wch: 8 }, { wch: 10 }, { wch: 18 }, { wch: 46 },
-      { wch: 24 }, { wch: 9 }, { wch: 18 }, { wch: 18 }, { wch: 8 },
-      { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 22 }, { wch: 52 },
+      { wch: 14 }, { wch: 10 }, { wch: 30 }, { wch: 24 }, { wch: 11 },
+      { wch: 8 }, { wch: 10 }, { wch: 18 }, { wch: 44 }, { wch: 22 },
+      { wch: 9 }, { wch: 30 }, { wch: 17 }, { wch: 17 }, { wch: 8 },
+      { wch: 12 }, { wch: 22 }, { wch: 12 }, { wch: 22 }, { wch: 50 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, '山东在报编制岗位');
+
+    if (matchedDetailRows.length > 0) {
+      const wsDetail = XLSX.utils.json_to_sheet(matchedDetailRows);
+      wsDetail['!cols'] = [
+        { wch: 12 }, { wch: 8 }, { wch: 10 }, { wch: 36 }, { wch: 22 },
+        { wch: 22 }, { wch: 8 }, { wch: 18 }, { wch: 28 }, { wch: 14 },
+        { wch: 28 }, { wch: 30 }, { wch: 17 }, { wch: 48 },
+      ];
+      XLSX.utils.book_append_sheet(wb, wsDetail, '匹配岗位明细表');
+    }
+
     XLSX.writeFile(wb, outFilePath);
   }
 }

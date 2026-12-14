@@ -1,28 +1,45 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Bookmark,
   Building2,
   CalendarClock,
   CheckCircle2,
   ExternalLink,
+  FileSpreadsheet,
+  FileText,
   Link2,
   MapPin,
+  Paperclip,
+  RefreshCw,
+  Search,
   Sparkles,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
-import { Announcement } from '@shared/types';
+import {
+  AiEligibilityReview,
+  Announcement,
+  CandidateProfile,
+} from '@shared/types';
 import { CATEGORY_META, LAYER_LABELS, STATUS_META } from '@shared/shandong-regions';
+import { evaluateAnnouncementFit, hasConfiguredProfile } from '@shared/matcher';
 
 interface Props {
   item: Announcement | null;
+  profile: CandidateProfile;
+  aiConfigured: boolean;
   onClose: () => void;
   onUpdateState: (
     id: string,
     patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
   ) => void;
   onOpenExternal: (url: string) => void;
+  onOpenProfileModal: () => void;
+  onEnrichSingle: (id: string) => Promise<void>;
+  onReviewWithAI: (id: string) => Promise<AiEligibilityReview | null>;
 }
 
 export function formatCountdownText(item: Announcement): string {
@@ -50,19 +67,97 @@ export function formatCountdownText(item: Announcement): string {
   return '正在报名中';
 }
 
-export const DetailDrawer: React.FC<Props> = ({ item, onClose, onUpdateState, onOpenExternal }) => {
+export const DetailDrawer: React.FC<Props> = ({
+  item,
+  profile,
+  aiConfigured,
+  onClose,
+  onUpdateState,
+  onOpenExternal,
+  onOpenProfileModal,
+  onEnrichSingle,
+  onReviewWithAI,
+}) => {
   const [note, setNote] = useState('');
+  const [posTab, setPosTab] = useState<'qualified' | 'all'>('qualified');
+  const [posSearch, setPosSearch] = useState('');
+  const [enriching, setEnriching] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   useEffect(() => {
     setNote(item?.userNote || '');
-  }, [item?.id, item?.userNote]);
+    setPosSearch('');
+    setAiError(null);
+    setPosTab(hasConfiguredProfile(profile) ? 'qualified' : 'all');
+  }, [item?.id, item?.userNote, profile]);
 
-  if (!item) return null;
+  const evaluation = useMemo(
+    () => (item ? evaluateAnnouncementFit(item, profile) : null),
+    [item, profile]
+  );
+
+  const visiblePositions = useMemo(() => {
+    if (!item || !item.positions || item.positions.length === 0) return [];
+    const profileActive = hasConfiguredProfile(profile);
+    const list =
+      profileActive && evaluation && evaluation.positionResults.length > 0
+        ? evaluation.positionResults
+        : item.positions.map((p) => ({
+            position: p,
+            fit: 'maybe' as const,
+            passReasons: [],
+            uncertainReasons: [],
+            failReasons: [],
+          }));
+
+    let filtered = list;
+    if (profileActive && posTab === 'qualified') {
+      const q = list.filter((r) => r.fit === 'match' || r.fit === 'maybe');
+      // 如果表里没有符合的，仍允许看空提示并一键切“全部岗位”
+      filtered = q;
+    }
+    if (posSearch.trim()) {
+      const kw = posSearch.trim().toLowerCase();
+      filtered = filtered.filter((r) =>
+        `${r.position.unit} ${r.position.postName} ${r.position.major} ${r.position.education} ${r.position.other}`
+          .toLowerCase()
+          .includes(kw)
+      );
+    }
+    return filtered;
+  }, [item, profile, evaluation, posTab, posSearch]);
+
+  if (!item || !evaluation) return null;
 
   const stMeta = STATUS_META[item.status] || STATUS_META.open;
+  const profileActive = hasConfiguredProfile(profile);
+  const totalPositions = item.positions?.length || 0;
+  const qualifiedCount = evaluation.matchedPositionCount + evaluation.maybePositionCount;
+
+  const handleReEnrich = async () => {
+    setEnriching(true);
+    try {
+      await onEnrichSingle(item.id);
+    } finally {
+      setEnriching(false);
+    }
+  };
+
+  const handleAiReview = async () => {
+    setAiBusy(true);
+    setAiError(null);
+    try {
+      await onReviewWithAI(item.id);
+    } catch (e) {
+      setAiError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
 
   return (
-    <aside className="w-[440px] shrink-0 border-l border-slate-200 bg-white flex flex-col h-full shadow-lg">
+    <aside className="w-[480px] shrink-0 border-l border-slate-200 bg-white flex flex-col h-full shadow-lg">
       <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
         <div className="space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -95,13 +190,135 @@ export const DetailDrawer: React.FC<Props> = ({ item, onClose, onUpdateState, on
       </div>
 
       <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        {/* 1. 个人资格智能核对结论卡 */}
+        {profileActive ? (
+          <div
+            className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+              evaluation.fitLevel === 'match'
+                ? 'bg-emerald-50/80 border-emerald-300'
+                : evaluation.fitLevel === 'mismatch'
+                ? 'bg-rose-50/80 border-rose-300'
+                : 'bg-amber-50/80 border-amber-300'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-extrabold text-sm">
+                {evaluation.fitLevel === 'match' ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="text-emerald-900">符合可报 · {evaluation.headline}</span>
+                  </>
+                ) : evaluation.fitLevel === 'mismatch' ? (
+                  <>
+                    <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span className="text-rose-900">大概率不符合 · {evaluation.headline}</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span className="text-amber-900">需再核对 · {evaluation.headline}</span>
+                  </>
+                )}
+              </div>
+              <button
+                onClick={onOpenProfileModal}
+                className="text-[11px] underline text-slate-600 hover:text-slate-900 shrink-0 cursor-pointer"
+              >
+                修改条件
+              </button>
+            </div>
+
+            {evaluation.failReasons.length > 0 && (
+              <ul className="space-y-1 text-rose-800">
+                {evaluation.failReasons.map((r, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="font-bold">✗</span>
+                    <span>{r}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {evaluation.passReasons.length > 0 && (
+              <ul className="space-y-1 text-emerald-900">
+                {evaluation.passReasons.map((r, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="font-bold">✓</span>
+                    <span>{r}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {evaluation.uncertainReasons.length > 0 && (
+              <ul className="space-y-1 text-amber-900">
+                {evaluation.uncertainReasons.map((r, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="font-bold">!</span>
+                    <span>{r}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {/* 可选按需一键 AI 深度复核 */}
+            {aiConfigured && (
+              <div className="pt-2 border-t border-black/5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-600">觉得条件绕口？可让 AI 逐条复核全文</span>
+                <button
+                  disabled={aiBusy}
+                  onClick={() => void handleAiReview()}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <Sparkles className={`w-3 h-3 ${aiBusy ? 'animate-spin' : ''}`} />
+                  {aiBusy ? 'AI 核对中...' : item.aiReview ? '重新 AI 复核' : '让 AI 帮我复核'}
+                </button>
+              </div>
+            )}
+            {aiError && <div className="text-[11px] text-rose-700">{aiError}</div>}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-emerald-300 bg-emerald-50/50 p-3 flex items-center justify-between gap-2 text-xs">
+            <span className="text-emerald-900">填一下你的学历、专业和年龄，软件立刻帮你核对能不能报</span>
+            <button
+              onClick={onOpenProfileModal}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0 cursor-pointer"
+            >
+              填写我的条件
+            </button>
+          </div>
+        )}
+
+        {/* AI 复核结果展示（如已点过） */}
+        {item.aiReview && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 space-y-1.5 text-xs">
+            <div className="font-bold text-indigo-900 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+              AI 逐条复核结论：{item.aiReview.summary}
+            </div>
+            {item.aiReview.reasons.length > 0 && (
+              <ul className="list-disc pl-4 space-y-0.5 text-indigo-900/90">
+                {item.aiReview.reasons.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            )}
+            {item.aiReview.suggestedPositions.length > 0 && (
+              <div className="text-[11px] text-indigo-800 pt-1">
+                <span className="font-bold">推荐关注岗位：</span>
+                {item.aiReview.suggestedPositions.join('、')}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 主操作大按钮 */}
         <button
           onClick={() => onOpenExternal(item.url)}
           className="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition cursor-pointer"
         >
           <ExternalLink className="w-4 h-4" />
-          打开官方原文查看岗位表并报名
+          打开官方原文查看详情并报名
         </button>
 
         {/* 快捷状态切换 */}
@@ -131,6 +348,256 @@ export const DetailDrawer: React.FC<Props> = ({ item, onClose, onUpdateState, on
           </button>
         </div>
 
+        {/* 2. 已自动拆出的岗位表明细（软件内直接看，不用下 Excel！） */}
+        {totalPositions > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                已自动拆出岗位表明细（共 {totalPositions} 个岗位）
+              </div>
+              {profileActive && (
+                <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-slate-200 text-[11px]">
+                  <button
+                    onClick={() => setPosTab('qualified')}
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                      posTab === 'qualified'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    可报/待核 ({qualifiedCount})
+                  </button>
+                  <button
+                    onClick={() => setPosTab('all')}
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                      posTab === 'all'
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    全部 ({totalPositions})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {totalPositions >= 4 && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <input
+                  value={posSearch}
+                  onChange={(e) => setPosSearch(e.target.value)}
+                  placeholder="在岗位表内搜索单位、岗位名或专业..."
+                  className="w-full pl-7 pr-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                />
+              </div>
+            )}
+
+            {visiblePositions.length === 0 ? (
+              <div className="text-center py-4 bg-white rounded-lg border border-dashed border-slate-200 text-xs text-slate-500 space-y-1.5">
+                <div>当前表内未找到符合你条件的岗位</div>
+                {profileActive && posTab === 'qualified' && (
+                  <button
+                    onClick={() => setPosTab('all')}
+                    className="text-blue-600 underline cursor-pointer"
+                  >
+                    点此查看全部 {totalPositions} 个岗位核对卡点
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {visiblePositions.slice(0, 80).map((pr) => (
+                  <div
+                    key={`${pr.position.sourceName}-${pr.position.rowIndex}`}
+                    className={`rounded-lg border p-2.5 bg-white text-[11px] space-y-1 ${
+                      profileActive && pr.fit === 'match'
+                        ? 'border-emerald-300 bg-emerald-50/30'
+                        : profileActive && pr.fit === 'mismatch'
+                        ? 'border-slate-200 opacity-75'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-bold text-slate-900">
+                        {profileActive && (
+                          <span className="mr-1">
+                            {pr.fit === 'match' ? '✅' : pr.fit === 'maybe' ? '🟡' : '❌'}
+                          </span>
+                        )}
+                        {pr.position.postName}
+                        {pr.position.unit && pr.position.unit !== pr.position.postName && (
+                          <span className="font-normal text-slate-500 ml-1">
+                            · {pr.position.unit}
+                          </span>
+                        )}
+                      </div>
+                      {pr.position.headcount && (
+                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold">
+                          招{pr.position.headcount}人
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-slate-700 space-y-0.5">
+                      {pr.position.major && (
+                        <div>
+                          <span className="text-slate-400">专业：</span>
+                          {pr.position.major}
+                        </div>
+                      )}
+                      {(pr.position.education || pr.position.age) && (
+                        <div>
+                          {pr.position.education && (
+                            <span className="mr-2">
+                              <span className="text-slate-400">学历：</span>
+                              {pr.position.education}
+                            </span>
+                          )}
+                          {pr.position.age && (
+                            <span>
+                              <span className="text-slate-400">年龄：</span>
+                              {pr.position.age}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {(pr.position.gradStatus || pr.position.political || pr.position.workExp || pr.position.other) && (
+                        <div className="text-slate-500">
+                          <span className="text-slate-400">其他：</span>
+                          {[pr.position.gradStatus, pr.position.political, pr.position.workExp, pr.position.other]
+                            .filter(Boolean)
+                            .join('；')}
+                        </div>
+                      )}
+                    </div>
+                    {profileActive && (pr.failReasons.length > 0 || pr.passReasons.length > 0 || pr.uncertainReasons.length > 0) && (
+                      <div
+                        className={`pt-1 border-t border-slate-100 ${
+                          pr.fit === 'match'
+                            ? 'text-emerald-700'
+                            : pr.fit === 'mismatch'
+                            ? 'text-rose-700'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {pr.fit === 'mismatch'
+                          ? `卡点：${pr.failReasons.join('；')}`
+                          : pr.fit === 'match'
+                          ? `命中：${pr.passReasons.join('；')}`
+                          : `待核：${pr.uncertainReasons.join('；')}`}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {visiblePositions.length > 80 && (
+                  <div className="text-center text-[11px] text-slate-400 py-1">
+                    已显示前 80 条，可用上方搜索框或点击「导出表格」查看全部 {visiblePositions.length} 条
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 3. 公告附件直达与拆表状态 */}
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-bold text-slate-800 flex items-center gap-1.5">
+              <Paperclip className="w-3.5 h-3.5 text-blue-600" />
+              岗位表与公告附件
+              {item.attachments && item.attachments.length > 0 && (
+                <span className="text-[11px] font-normal text-slate-400">
+                  （{item.attachments.length} 个）
+                </span>
+              )}
+            </div>
+            <button
+              disabled={enriching}
+              onClick={() => void handleReEnrich()}
+              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${enriching ? 'animate-spin' : ''}`} />
+              {enriching ? '正在拆解...' : '重新解析门槛与附件'}
+            </button>
+          </div>
+
+          {item.attachments && item.attachments.length > 0 ? (
+            <div className="space-y-1.5">
+              {item.attachments.map((att, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => onOpenExternal(att.url)}
+                  className="w-full text-left p-2 rounded-lg bg-slate-50 hover:bg-blue-50/70 border border-slate-200/80 transition cursor-pointer space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-800 truncate flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                      {att.title}
+                    </span>
+                    <span
+                      className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                        att.parseStatus === 'parsed'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : att.parseStatus === 'pending'
+                          ? 'bg-blue-100 text-blue-700'
+                          : att.parseStatus === 'skipped'
+                          ? 'bg-slate-200 text-slate-600'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {att.parseStatus === 'parsed'
+                        ? att.parsedRowCount > 0
+                          ? `已拆 ${att.parsedRowCount} 岗`
+                          : '已读文字'
+                        : att.parseStatus === 'pending'
+                        ? '待自动拆表'
+                        : att.parseStatus === 'skipped'
+                        ? '报名辅助表'
+                        : '点此直接看'}
+                    </span>
+                  </div>
+                  {att.errorHint && (
+                    <div className="text-[11px] text-amber-700 pl-5">{att.errorHint}</div>
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-500">
+              暂未发现独立下载附件（部分官网需点上方按钮进入原页面查看内嵌内容或登录后下载）。
+            </div>
+          )}
+        </div>
+
+        {/* 4. 正文提炼门槛标签与原文依据 */}
+        {item.requirements && (item.requirements.cardBadges.length > 0 || item.requirements.rawExcerpts.length > 0) && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2 text-xs">
+            <div className="font-bold text-slate-800">正文提取的报名门槛摘要</div>
+            {item.requirements.cardBadges.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {item.requirements.cardBadges.map((b, i) => (
+                  <span
+                    key={i}
+                    className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold"
+                  >
+                    {b}
+                  </span>
+                ))}
+              </div>
+            )}
+            {item.requirements.rawExcerpts.length > 0 && (
+              <div className="space-y-1 text-[11px] text-slate-600 pt-1 border-t border-slate-200/70">
+                {item.requirements.rawExcerpts.map((ex, i) => (
+                  <div key={i} className="leading-relaxed">
+                    · {ex}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 关键信息卡 */}
         <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5 text-xs">
           <div className="flex items-center gap-2 text-slate-700">
@@ -158,7 +625,8 @@ export const DetailDrawer: React.FC<Props> = ({ item, onClose, onUpdateState, on
             <span className="text-slate-500 w-16 shrink-0">报名时段</span>
             <div className="space-y-1">
               <div className="font-semibold text-slate-900">
-                {item.regStartAt || '见原文'} 至 {item.regEndAt || (item.status === 'rolling' ? '长期/招满即止' : '请核对原文')}
+                {item.regStartAt || '见原文'} 至{' '}
+                {item.regEndAt || (item.status === 'rolling' ? '长期/招满即止' : '请核对原文')}
               </div>
               <div className="text-[11px] text-slate-500 leading-relaxed">
                 原文摘录：{item.regRawText}

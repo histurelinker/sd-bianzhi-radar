@@ -3,17 +3,27 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import * as XLSX from 'xlsx';
 import { SHANDONG_REGIONS } from '../shared/shandong-regions';
-import { RulesBundle } from '../shared/types';
+import { Announcement, CandidateProfile, RulesBundle } from '../shared/types';
+import { expandUserMajors, matchMajorRequirement } from '../shared/major-taxonomy';
+import { DEFAULT_CANDIDATE_PROFILE, evaluateAnnouncementFit } from '../shared/matcher';
 import {
   buildNoticeFingerprint,
   classifyEmploymentCategories,
   classifyNoticeStage,
   extractHeadcount,
   inferCityAndCounty,
+  isDirectoryIndexUrl,
 } from '../main/parser/classifier';
 import { extractRegistrationDeadline, htmlToStructuredLines } from '../main/parser/deadline';
 import { addChineseWorkdays, formatDateYmd } from '../main/parser/holidays';
+import { extractAnnouncementRequirements } from '../main/parser/requirements';
+import {
+  extractAttachmentLinks,
+  extractHtmlPositionTables,
+  parseExcelBuffer,
+} from '../main/parser/attachments';
 import { compareDotVersions, RulesManager, sha256Buffer } from '../main/rules-manager';
 import { RadarDatabase } from '../main/storage/db';
 import { buildMirrorCandidateUrls, evaluateRolloutVisibility } from '../main/updater/hot-updater';
@@ -267,5 +277,270 @@ test('SQLite 本地持久化：写入、筛选排序、收藏笔记与 Excel 导
   db.recalculateAllStatuses();
   db.updateUserState('a1', { isRead: true });
   assert.ok(db.getSettings().updateRepo.length > 0);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('专业大类防误杀匹配：具体专业自动兼容所属一级大类、学科门类与不限专业', () => {
+  const expanded = expandUserMajors(['软件工程']);
+  assert.ok(expanded.categoryTerms.includes('计算机类'));
+  assert.ok(expanded.disciplineTerms.includes('工学'));
+
+  assert.equal(matchMajorRequirement('计算机类、电子信息类', expanded, true).status, 'match');
+  assert.equal(matchMajorRequirement('080902 软件工程', expanded, true).status, 'match');
+  assert.equal(matchMajorRequirement('专业不限', expanded, true).status, 'match');
+  assert.equal(matchMajorRequirement('工学门类', expanded, true).status, 'match');
+  assert.equal(matchMajorRequirement('临床医学、护理学', expanded, true).status, 'mismatch');
+  assert.equal(matchMajorRequirement('详见附件岗位汇总表', expanded, false).status, 'uncertain');
+  assert.equal(matchMajorRequirement('符合岗位要求的相关专业', expanded, true).status, 'uncertain');
+});
+
+test('正文门槛提取、附件链接识别与 Excel/HTML 岗位表拆解（含双行合并表头与纵向合并单位列）', () => {
+  const sampleHtml = `
+    <div class="TRS_Editor">
+      <p>招聘条件：1.具有大学本科及以上学历，相应学位；2.年龄在35周岁以下，硕士、博士研究生放宽至40周岁；3.限2026届应届毕业生。</p>
+      <table>
+        <tr><th>招聘单位</th><th>岗位名称</th><th>人数</th><th>学历要求</th><th>专业要求</th><th>其他条件</th></tr>
+        <tr><td>济南信息中心</td><td>软件开发岗</td><td>3</td><td>本科及以上</td><td>计算机类</td><td>中共党员优先</td></tr>
+        <tr><td></td><td>财务审计岗</td><td>2</td><td>硕士研究生及以上</td><td>会计学、审计学</td><td>需初级会计证</td></tr>
+        <tr><td>合计</td><td></td><td>5</td><td></td><td></td><td></td></tr>
+      </table>
+      <a href="/files/2026岗位汇总表.xlsx">附件1：2026年公开招聘岗位汇总表.xlsx</a>
+      <a href="/files/报名登记表.doc">附件2：公开招聘报名登记表.doc</a>
+    </div>
+  `;
+  const lines = htmlToStructuredLines(sampleHtml);
+  const htmlPositions = extractHtmlPositionTables(sampleHtml);
+  assert.equal(htmlPositions.length, 2);
+  assert.equal(htmlPositions[0].postName, '软件开发岗');
+  assert.equal(htmlPositions[1].unit, '济南信息中心'); // 自动继承上一行纵向合并单位
+
+  const atts = extractAttachmentLinks(sampleHtml, 'http://jnhrss.jinan.gov.cn/art/1.html');
+  assert.equal(atts.length, 2);
+  assert.equal(atts[0].isPositionTable, true);
+  assert.equal(atts[0].parseStatus, 'pending');
+  assert.equal(atts[1].isPositionTable, false);
+  assert.equal(atts[1].parseStatus, 'skipped');
+
+  const req = extractAnnouncementRequirements('2026年济南某单位公开招聘公告', lines, true);
+  assert.equal(req.minEducation, 'bachelor');
+  assert.equal(req.maxAge, 35);
+  assert.equal(req.maxAgeMaster, 40);
+  assert.equal(req.freshGradOnly, true);
+  assert.ok(req.cardBadges.some((b) => b.includes('本科')));
+
+  // 构造带双行合并表头的真实 Excel 缓冲区并测试 parseExcelBuffer
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['2026年公开招聘岗位汇总表'],
+    ['招聘单位', '招聘岗位', '计划数', '资格条件', '', ''],
+    ['', '', '', '学历要求', '专业要求', '其他要求'],
+    ['青岛大数据局', '数据治理岗', '4', '本科及以上', '计算机类、数学类', '35周岁以下'],
+    ['', '法务专员', '1', '本科及以上', '法学类', '须取得法律职业资格证'],
+    ['合计', '', '5', '', '', ''],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, '岗位表');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const parsed = parseExcelBuffer(buf, '2026岗位表.xlsx');
+  assert.equal(parsed.positions.length, 2);
+  assert.equal(parsed.positions[0].postName, '数据治理岗');
+  assert.equal(parsed.positions[0].major, '计算机类、数学类');
+  assert.equal(parsed.positions[1].unit, '青岛大数据局');
+
+  // 端到端个人条件匹配测试
+  const profile: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'bachelor',
+    majors: ['软件工程'],
+    birthYearMonth: '2001-05',
+    gradStatus: 'fresh_current',
+    gradYear: 2026,
+    politicalStatus: 'league',
+  };
+
+  const ann: Announcement = {
+    id: 't1',
+    fingerprint: '青岛::大数据',
+    title: '2026年青岛大数据局招聘公告',
+    url: 'https://hrss.qingdao.gov.cn/art/1.html',
+    sourceId: 'city-qd-hrss',
+    sourceName: '青岛人社局',
+    sourceLayer: 'city',
+    city: '青岛',
+    county: '',
+    organization: '青岛大数据局',
+    publishDate: '2026-12-14',
+    regStartAt: '2026-12-14 09:00',
+    regEndAt: '2026-12-25 17:00',
+    regRawText: '12月14日至25日',
+    status: 'open',
+    categories: ['public_official'],
+    primaryCategory: 'public_official',
+    headcount: 5,
+    summary: '招5人',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    requirements: req,
+    attachments: atts,
+    positions: parsed.positions,
+    enrichmentVersion: 2,
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-14T09:00:00Z',
+    lastCheckedAt: '2026-12-14T09:00:00Z',
+  };
+
+  const ev = evaluateAnnouncementFit(ann, profile, new Date('2026-12-15T10:00:00Z'));
+  assert.equal(ev.fitLevel, 'match');
+  assert.equal(ev.matchedPositionCount, 1);
+  assert.equal(ev.totalPositionCount, 2);
+
+  // 测试仅限博士公告会被本科生准确标红并写出原因
+  const phdReq = extractAnnouncementRequirements(
+    '青岛大学附属医院2026年公开招聘高层次人才及博士研究生工作人员公告',
+    ['招聘对象为具有博士研究生学历学位的高层次人才，年龄45周岁以下。'],
+    false
+  );
+  assert.equal(phdReq.minEducation, 'doctor');
+  const phdEv = evaluateAnnouncementFit(
+    { ...ann, title: '青大附院博士研究生招聘公告', requirements: phdReq, positions: [], attachments: [] },
+    profile
+  );
+  assert.equal(phdEv.fitLevel, 'mismatch');
+  assert.ok(phdEv.failReasons[0].includes('博士'));
+
+  // 测试择业期内往届生面对限应届公告绝不误杀（标 maybe 提醒核对）
+  const graceEv = evaluateAnnouncementFit(ann, { ...profile, gradStatus: 'fresh_grace' });
+  assert.notEqual(graceEv.fitLevel, 'mismatch');
+});
+
+test('旧帖防复活修复、非招聘噪音清理与双工作表 Excel 导出', async () => {
+  // 噪音拦截验证
+  assert.equal(
+    classifyNoticeStage('“向蓝向新向未来”2026年青岛国企春季招聘会成功举办'),
+    'irrelevant'
+  );
+  assert.equal(
+    classifyNoticeStage('关于遴选第十五届山东省师范类高校学生从业技能大赛承办单位的通知'),
+    'irrelevant'
+  );
+  assert.equal(
+    classifyNoticeStage('关于加强社区工作者、村干部失业保险管理服务的通知'),
+    'irrelevant'
+  );
+  assert.equal(isDirectoryIndexUrl('http://jnhrss.jinan.gov.cn/col/col18625/index.html'), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-v11-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const wasmPath = path.resolve(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+  const db = new RadarDatabase(dbPath, wasmPath);
+  await db.init();
+
+  // 插入一条 2025 年超 90 天且已过期的旧公告，验证 recalculateAllStatuses 绝不会将其复活成 needs_verify
+  db.upsertAnnouncement({
+    id: 'old90',
+    fingerprint: '省直::旧帖',
+    title: '2025年度山东省博士后招聘简章',
+    url: 'http://hrss.shandong.gov.cn/articles/202501/old.shtml',
+    sourceId: 'prov-hrss-notice',
+    sourceName: '省人社厅',
+    sourceLayer: 'provincial',
+    city: '省直',
+    county: '',
+    organization: '省人社厅',
+    publishDate: '2025-01-17',
+    regStartAt: null,
+    regEndAt: null,
+    regRawText: '发布于 2025-01-17（已超90天且未标长期有效）',
+    status: 'expired',
+    categories: ['public_official'],
+    primaryCategory: 'public_official',
+    headcount: null,
+    summary: '旧帖',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2025-01-17T00:00:00Z',
+    lastCheckedAt: '2026-12-14T00:00:00Z',
+  });
+
+  // 插入一条在报带岗位表的公告并保存个人档案
+  db.saveCandidateProfile({
+    enabled: true,
+    education: 'bachelor',
+    majors: ['软件工程'],
+    birthYearMonth: '2000-01',
+    gradStatus: 'experienced',
+    politicalStatus: 'mass',
+  });
+
+  db.upsertAnnouncement({
+    id: 'active1',
+    fingerprint: '济南::软件测试',
+    title: '2026年济南市属事业单位招聘公告',
+    url: 'http://jnhrss.jinan.gov.cn/art/active1.html',
+    sourceId: 'city-jn-hrss-sydw',
+    sourceName: '济南人社局',
+    sourceLayer: 'city',
+    city: '济南',
+    county: '',
+    organization: '济南大数据局',
+    publishDate: '2026-12-14',
+    regStartAt: '2026-12-14 09:00',
+    regEndAt: '2026-12-28 17:00',
+    regRawText: '12月14日至28日',
+    status: 'open',
+    categories: ['public_official'],
+    primaryCategory: 'public_official',
+    headcount: 3,
+    summary: '招3人',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '岗位表.xlsx',
+        unit: '济南大数据局',
+        postName: '系统开发岗',
+        headcount: 3,
+        education: '本科及以上',
+        major: '计算机类',
+        age: '35周岁以下',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '济南大数据局 系统开发岗 本科及以上 计算机类',
+      },
+    ],
+    enrichmentVersion: 2,
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-14T00:00:00Z',
+    lastCheckedAt: '2026-12-14T00:00:00Z',
+  });
+
+  db.recalculateAllStatuses(new Date('2026-12-15T00:00:00Z'));
+  const oldAfter = db.getAnnouncementById('old90');
+  assert.equal(oldAfter?.status, 'expired', '超90天旧帖绝不能复活为 needs_verify');
+
+  // 验证双工作表 Excel 导出
+  const outXlsx = path.join(tmpDir, 'export-v11.xlsx');
+  db.exportToExcel(db.queryAnnouncements({ tab: 'active' }), outXlsx);
+  const wbRead = XLSX.readFile(outXlsx);
+  assert.ok(wbRead.SheetNames.includes('山东在报编制岗位'));
+  assert.ok(wbRead.SheetNames.includes('匹配岗位明细表'));
+
+  db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

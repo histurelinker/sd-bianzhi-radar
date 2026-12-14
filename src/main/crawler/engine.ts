@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import {
+  AiEligibilityReview,
   Announcement,
   AppSettings,
   CrawlProgress,
+  EnrichProgress,
   SourceConfig,
   SourceHealth,
 } from '../../shared/types';
+import { evaluateAnnouncementFit, hasConfiguredProfile } from '../../shared/matcher';
 import {
   buildNoticeFingerprint,
   classifyEmploymentCategories,
@@ -13,6 +16,7 @@ import {
   extractHeadcount,
   extractOrganization,
   inferCityAndCounty,
+  isDirectoryIndexUrl,
 } from '../parser/classifier';
 import {
   computeRegistrationStatus,
@@ -20,7 +24,19 @@ import {
   extractRegistrationDeadline,
   htmlToStructuredLines,
 } from '../parser/deadline';
-import { refineAmbiguousNoticeWithAI } from '../parser/ai-enhancer';
+import {
+  refineAmbiguousNoticeWithAI,
+  reviewAnnouncementEligibilityWithAI,
+} from '../parser/ai-enhancer';
+import {
+  extractAnnouncementRequirements,
+  mergeRequirements,
+} from '../parser/requirements';
+import {
+  downloadAndParseAttachments,
+  extractAttachmentLinks,
+  extractHtmlPositionTables,
+} from '../parser/attachments';
 import { crawlSourceListings, DiscoveredLink } from './adapters';
 import { smartFetch } from './http-client';
 import { RadarDatabase } from '../storage/db';
@@ -60,10 +76,12 @@ export interface CrawlRunOptions {
   mode: 'full' | 'fast' | 'single';
   singleSourceId?: string;
   onlyCity?: string;
+  skipBackgroundEnrich?: boolean;
 }
 
 export class CrawlEngine {
   private cancelled = false;
+  private enrichCancelled = false;
   private progress: CrawlProgress = {
     running: false,
     phase: 'idle',
@@ -77,28 +95,56 @@ export class CrawlEngine {
     currentSourceName: '',
     startedAt: null,
   };
+  private enrichProgress: EnrichProgress = {
+    running: false,
+    total: 0,
+    completed: 0,
+    parsedPositions: 0,
+    currentTitle: '',
+  };
 
   constructor(
     private db: RadarDatabase,
     private getSources: () => SourceConfig[],
     private getSettings: () => AppSettings,
     private onProgress: (p: CrawlProgress) => void,
-    private onBatchUpdated: () => void
+    private onBatchUpdated: () => void,
+    private onEnrichProgress?: (p: EnrichProgress) => void
   ) {}
 
   getProgress(): CrawlProgress {
     return { ...this.progress };
   }
 
+  getEnrichProgress(): EnrichProgress {
+    return { ...this.enrichProgress };
+  }
+
   cancel(): void {
     if (this.progress.running) {
       this.cancelled = true;
+    }
+    if (this.enrichProgress.running) {
+      this.enrichCancelled = true;
+    }
+  }
+
+  cancelEnrich(): void {
+    if (this.enrichProgress.running) {
+      this.enrichCancelled = true;
     }
   }
 
   private emitProgress(patch: Partial<CrawlProgress>): void {
     this.progress = { ...this.progress, ...patch };
     this.onProgress({ ...this.progress });
+  }
+
+  private emitEnrichProgress(patch: Partial<EnrichProgress>): void {
+    this.enrichProgress = { ...this.enrichProgress, ...patch };
+    if (this.onEnrichProgress) {
+      this.onEnrichProgress({ ...this.enrichProgress });
+    }
   }
 
   /**
@@ -199,6 +245,11 @@ export class CrawlEngine {
       currentSourceName: '',
     });
 
+    // 第 2 阶段：首屏出炉后后台静默拆解在报公告的 Excel/Word/PDF 岗位表（不阻塞主刷新）
+    if (!this.cancelled && !options.skipBackgroundEnrich) {
+      void this.enrichPendingAnnouncements({ limit: 80 });
+    }
+
     return this.getProgress();
   }
 
@@ -290,12 +341,14 @@ export class CrawlEngine {
     settings: AppSettings
   ): Promise<Announcement | null> {
     try {
+      if (isDirectoryIndexUrl(link.url)) return null;
       const resp = await smartFetch(link.url, {
         timeoutMs: 6500,
         bypassProxy: settings.bypassProxyForDomestic,
         encoding: source.encoding || 'auto',
       });
       if (resp.status < 200 || resp.status >= 400 || !resp.body) return null;
+      if (isDirectoryIndexUrl(resp.finalUrl)) return null;
 
       const lines = htmlToStructuredLines(resp.body);
       const plainText = lines.join('\n');
@@ -311,6 +364,20 @@ export class CrawlEngine {
       const geo = inferCityAndCounty(link.title, plainText, source.city, source.county);
       const headcount = extractHeadcount(link.title, plainText);
       const organization = extractOrganization(link.title, source.name);
+
+      // 第 1 阶段零延迟提炼：正文门槛 + 网页内嵌岗位表 + 附件清单
+      const htmlPositions = extractHtmlPositionTables(resp.body);
+      const attachments = extractAttachmentLinks(resp.body, resp.finalUrl);
+      const requirements = extractAnnouncementRequirements(
+        link.title,
+        lines,
+        htmlPositions.length > 0
+      );
+      const hasPendingPosAtt = attachments.some(
+        (a) => a.isPositionTable && a.parseStatus === 'pending'
+      );
+      // 若已过期或无需拆附件则一步到位标记为 enrichmentVersion=2；否则标记为 1 交第 2 阶段后台静默拆表
+      const enrichmentVersion = deadline.status === 'expired' || !hasPendingPosAtt ? 2 : 1;
 
       let primaryCategory = catRes.primaryCategory;
       let categories = catRes.categories;
@@ -368,6 +435,11 @@ export class CrawlEngine {
         isExtended: false,
         supplements: [],
         altSources: [],
+        requirements,
+        attachments,
+        positions: htmlPositions,
+        enrichmentVersion,
+        aiReview: null,
         isBookmarked: false,
         isRead: false,
         isApplied: false,
@@ -379,6 +451,184 @@ export class CrawlEngine {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 第 2 阶段：后台静默补全正文门槛与拆解 Excel / Word / 文字版 PDF 岗位表
+   * 优先处理重点关注城市与正文未一票否决的在报公告，全程不卡首屏
+   */
+  async enrichPendingAnnouncements(opts: { limit?: number } = {}): Promise<EnrichProgress> {
+    if (this.enrichProgress.running) return this.getEnrichProgress();
+    this.enrichCancelled = false;
+
+    const settings = this.getSettings();
+    const profile = this.db.getCandidateProfile();
+    const profileActive = hasConfiguredProfile(profile);
+    const favCities = new Set(settings.favoriteCities || []);
+
+    const candidates = this.db.getAnnouncementsNeedingEnrichment(opts.limit ?? 120);
+    if (candidates.length === 0) {
+      return this.getEnrichProgress();
+    }
+
+    // 优先级排序：未在公告级被淘汰的 > 重点城市 > 急报/在报 > 其他
+    candidates.sort((a, b) => {
+      const aRej = profileActive && a.requirements && evaluateAnnouncementFit(a, profile).fitLevel === 'mismatch' ? 1 : 0;
+      const bRej = profileActive && b.requirements && evaluateAnnouncementFit(b, profile).fitLevel === 'mismatch' ? 1 : 0;
+      if (aRej !== bRej) return aRej - bRej;
+      const aFav = favCities.has(a.city) ? 0 : 1;
+      const bFav = favCities.has(b.city) ? 0 : 1;
+      if (aFav !== bFav) return aFav - bFav;
+      return (b.publishDate || '').localeCompare(a.publishDate || '');
+    });
+
+    this.emitEnrichProgress({
+      running: true,
+      total: candidates.length,
+      completed: 0,
+      parsedPositions: 0,
+      currentTitle: candidates[0].title,
+    });
+
+    let cursor = 0;
+    let completed = 0;
+    let parsedPositions = 0;
+    const workerCount = Math.min(4, candidates.length);
+
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!this.enrichCancelled) {
+        const idx = cursor++;
+        if (idx >= candidates.length) break;
+        const item = candidates[idx];
+        this.emitEnrichProgress({ currentTitle: item.title });
+        try {
+          const addedRows = await this.enrichOneInternal(item, settings, false);
+          parsedPositions += addedRows;
+        } catch {
+          // 单条补全失败绝不中断整个后台队列
+          this.db.updateEnrichment(item.id, { enrichmentVersion: 2 });
+        }
+        completed += 1;
+        this.emitEnrichProgress({ completed, parsedPositions });
+        if (completed % 4 === 0) {
+          this.db.saveToDisk();
+          this.onBatchUpdated();
+        }
+      }
+    });
+
+    await Promise.all(workers);
+    this.db.saveToDisk();
+    this.onBatchUpdated();
+    this.emitEnrichProgress({
+      running: false,
+      currentTitle: '',
+    });
+    return this.getEnrichProgress();
+  }
+
+  /**
+   * 单条公告手动强制重新拆解正文门槛与岗位表附件（供详情抽屉“重新解析岗位表”按钮使用）
+   */
+  async enrichSingleAnnouncement(id: string): Promise<Announcement | null> {
+    const item = this.db.getAnnouncementById(id);
+    if (!item) return null;
+    const settings = this.getSettings();
+    await this.enrichOneInternal(item, settings, true);
+    this.db.saveToDisk();
+    this.onBatchUpdated();
+    return this.db.getAnnouncementById(id);
+  }
+
+  private async enrichOneInternal(
+    item: Announcement,
+    settings: AppSettings,
+    forceRefetch: boolean
+  ): Promise<number> {
+    let requirements = item.requirements;
+    let attachments = item.attachments || [];
+    let positions = item.positions || [];
+
+    // 1. 若是旧版 v1.0.x 存量公告或强制重抓，先抓公告网页正文提炼门槛、网页表格与附件列表
+    if (forceRefetch || (item.enrichmentVersion || 0) < 1 || !requirements) {
+      const resp = await smartFetch(item.url, {
+        timeoutMs: 8000,
+        bypassProxy: settings.bypassProxyForDomestic,
+        encoding: 'auto',
+      });
+      if (resp.status >= 200 && resp.status < 400 && resp.body) {
+        const lines = htmlToStructuredLines(resp.body);
+        const htmlPositions = extractHtmlPositionTables(resp.body);
+        attachments = extractAttachmentLinks(resp.body, resp.finalUrl);
+        requirements = extractAnnouncementRequirements(item.title, lines, htmlPositions.length > 0);
+        positions = htmlPositions;
+      }
+    }
+
+    // 2. 若有待拆解的岗位表附件，后台下载并拆表（Excel / Word / 文字版 PDF）
+    const pendingAtts = attachments.filter((a) => a.isPositionTable && (forceRefetch || a.parseStatus === 'pending'));
+    if (pendingAtts.length > 0) {
+      const prepared = forceRefetch
+        ? attachments.map((a) =>
+            a.isPositionTable && a.ext !== 'zip' && a.ext !== 'image' && a.ext !== 'other'
+              ? { ...a, parseStatus: 'pending' as const, parsedRowCount: 0, errorHint: undefined }
+              : a
+          )
+        : attachments;
+
+      const attRes = await downloadAndParseAttachments(
+        prepared,
+        item.url,
+        settings.bypassProxyForDomestic
+      );
+      attachments = attRes.attachments;
+      if (attRes.positions.length > 0) {
+        // 优先保留附件拆出的完整岗位表，同时不丢网页表
+        positions = positions.length > 0 ? [...positions, ...attRes.positions].slice(0, 600) : attRes.positions;
+      }
+      if (attRes.extraTextLines.length > 0 && requirements) {
+        const extraReq = extractAnnouncementRequirements(item.title, attRes.extraTextLines, positions.length > 0);
+        requirements = mergeRequirements(requirements, extraReq);
+      }
+    }
+
+    this.db.updateEnrichment(item.id, {
+      requirements,
+      attachments,
+      positions,
+      enrichmentVersion: 2,
+    });
+    return positions.length;
+  }
+
+  /**
+   * 详情抽屉可选按需「让 AI 帮我逐条核对这篇公告」
+   */
+  async reviewAnnouncementWithAI(id: string): Promise<AiEligibilityReview> {
+    const item = this.db.getAnnouncementById(id);
+    if (!item) throw new Error('未找到该公告记录');
+    const settings = this.getSettings();
+    const profile = this.db.getCandidateProfile();
+
+    // 先尽量拿一遍最新正文供 AI 阅读（失败则退回本地摘要与门槛摘录）
+    let plainText = [item.summary, item.regRawText, ...(item.requirements?.rawExcerpts || [])].join('\n');
+    try {
+      const resp = await smartFetch(item.url, {
+        timeoutMs: 8000,
+        bypassProxy: settings.bypassProxyForDomestic,
+        encoding: 'auto',
+      });
+      if (resp.status >= 200 && resp.status < 400 && resp.body) {
+        plainText = htmlToStructuredLines(resp.body).join('\n');
+      }
+    } catch {
+      // fallback to local summary
+    }
+
+    const review = await reviewAnnouncementEligibilityWithAI(item, plainText, profile, settings);
+    this.db.saveAiReview(id, review);
+    this.onBatchUpdated();
+    return review;
   }
 
   /**
@@ -400,6 +650,16 @@ export class CrawlEngine {
         primaryCategory: incoming.primaryCategory,
         headcount: incoming.headcount ?? byUrl.headcount,
         summary: incoming.summary || byUrl.summary,
+        requirements: incoming.requirements || byUrl.requirements,
+        attachments:
+          (byUrl.attachments?.length || 0) > 0 && (byUrl.enrichmentVersion || 0) >= 2
+            ? byUrl.attachments
+            : incoming.attachments,
+        positions:
+          (byUrl.positions?.length || 0) > 0
+            ? byUrl.positions
+            : incoming.positions,
+        enrichmentVersion: Math.max(byUrl.enrichmentVersion || 0, incoming.enrichmentVersion || 0),
         lastCheckedAt: incoming.lastCheckedAt,
         aiEnhanced: incoming.aiEnhanced || byUrl.aiEnhanced,
       };
@@ -428,6 +688,12 @@ export class CrawlEngine {
           regEndAt: incoming.regEndAt || byFp.regEndAt,
           regRawText: incoming.regRawText || byFp.regRawText,
           status: incoming.regEndAt ? incoming.status : byFp.status,
+          requirements: incoming.requirements || byFp.requirements,
+          attachments: incoming.attachments?.length ? incoming.attachments : byFp.attachments,
+          positions: incoming.positions?.length ? incoming.positions : byFp.positions,
+          enrichmentVersion: incoming.attachments?.some((a) => a.isPositionTable && a.parseStatus === 'pending')
+            ? 1
+            : Math.max(byFp.enrichmentVersion || 0, incoming.enrichmentVersion || 0),
           altSources,
           lastCheckedAt: incoming.lastCheckedAt,
         };
@@ -439,10 +705,13 @@ export class CrawlEngine {
         }
         const kept: Announcement = {
           ...byFp,
-          // 若原记录缺截止时间而补漏源提取到了，互补补全
+          // 若原记录缺截止时间或门槛而补漏源提取到了，互补补全
           regStartAt: byFp.regStartAt || incoming.regStartAt,
           regEndAt: byFp.regEndAt || incoming.regEndAt,
           status: byFp.regEndAt ? byFp.status : incoming.status,
+          requirements: byFp.requirements || incoming.requirements,
+          attachments: byFp.attachments?.length ? byFp.attachments : incoming.attachments,
+          positions: byFp.positions?.length ? byFp.positions : incoming.positions,
           altSources,
           lastCheckedAt: incoming.lastCheckedAt,
         };
