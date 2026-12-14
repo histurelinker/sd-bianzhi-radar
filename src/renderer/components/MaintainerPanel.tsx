@@ -1,0 +1,402 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  Download,
+  Edit3,
+  Plus,
+  RefreshCw,
+  Send,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { CmsAdapterType, RulesBundle, SourceConfig, SourceHealth, SourceLayer } from '@shared/types';
+import { ALL_CITIES, LAYER_LABELS } from '@shared/shandong-regions';
+
+interface Props {
+  bundle: RulesBundle | null;
+  healthList: SourceHealth[];
+  onTestSingle: (sourceId: string) => void;
+  onUpsertSource: (src: SourceConfig) => Promise<void>;
+  onDeleteSource: (sourceId: string) => Promise<void>;
+  onExportLocal: () => Promise<void>;
+  onImportLocal: () => Promise<void>;
+  onPublishRules: (changelog: string) => Promise<void>;
+}
+
+const EMPTY_FORM: SourceConfig = {
+  id: '',
+  name: '',
+  layer: 'city',
+  city: '济南',
+  county: '',
+  url: 'https://',
+  adapter: 'auto',
+  enabled: true,
+  priority: 2,
+};
+
+export const MaintainerPanel: React.FC<Props> = ({
+  bundle,
+  healthList,
+  onTestSingle,
+  onUpsertSource,
+  onDeleteSource,
+  onExportLocal,
+  onImportLocal,
+  onPublishRules,
+}) => {
+  const [layerFilter, setLayerFilter] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<string>('');
+  const [kw, setKw] = useState('');
+  const [editing, setEditing] = useState<SourceConfig | null>(null);
+  const [changelog, setChangelog] = useState('');
+  const [publishing, setPublishing] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  const healthMap = useMemo(() => {
+    const m = new Map<string, SourceHealth>();
+    for (const h of healthList) m.set(h.sourceId, h);
+    return m;
+  }, [healthList]);
+
+  const sources = bundle?.sources || [];
+
+  const summary = useMemo(() => {
+    let ok = 0;
+    let warn = 0;
+    let err = 0;
+    let idle = 0;
+    for (const s of sources) {
+      const st = healthMap.get(s.id)?.status || 'idle';
+      if (st === 'ok') ok++;
+      else if (st === 'warn') warn++;
+      else if (st === 'error') err++;
+      else idle++;
+    }
+    return { ok, warn, err, idle };
+  }, [sources, healthMap]);
+
+  const filtered = sources.filter((s) => {
+    if (layerFilter && s.layer !== layerFilter) return false;
+    const st = healthMap.get(s.id)?.status || 'idle';
+    if (statusFilter && st !== statusFilter) return false;
+    if (kw.trim()) {
+      const q = kw.trim().toLowerCase();
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.city.toLowerCase().includes(q) ||
+        (s.county || '').toLowerCase().includes(q) ||
+        s.url.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const handleSaveForm = async () => {
+    if (!editing || !editing.name.trim() || !editing.url.trim()) return;
+    const toSave: SourceConfig = {
+      ...editing,
+      id: editing.id.trim() || `custom-${Date.now()}`,
+      name: editing.name.trim(),
+      url: editing.url.trim(),
+    };
+    await onUpsertSource(toSave);
+    setEditing(null);
+    setNotice(`已保存「${toSave.name}」，您可以点上方按钮一键热更新推送给所有亲属设备！`);
+  };
+
+  const handlePublish = async () => {
+    const msg = changelog.trim() || '修复部分改版官网地址并补充新招聘源';
+    setPublishing(true);
+    setNotice('');
+    try {
+      await onPublishRules(msg);
+      setChangelog('');
+      setNotice('规则热更新已成功发布！其他已安装的亲属电脑打开软件或自动巡检时将立刻弹窗提示更新。');
+    } catch (e) {
+      setNotice(`发布失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  return (
+    <div className="p-6 max-w-7xl mx-auto space-y-5">
+      {/* 一键推送热更新区 */}
+      <div className="rounded-2xl bg-gradient-to-r from-slate-900 to-blue-900 text-white p-5 space-y-3 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold flex items-center gap-2">
+              <Activity className="w-5 h-5 text-sky-400" />
+              维护者中心 · 网站源健康体检与一键热更新发布
+            </h2>
+            <p className="text-xs text-slate-300 mt-1">
+              当前规则库版本：<span className="font-mono text-sky-300">v{bundle?.version}</span> ｜ 共 {sources.length} 个监控源（正常 {summary.ok} / 暂无新帖 {summary.warn} / 报错 {summary.err} / 未测 {summary.idle}）
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setEditing({ ...EMPTY_FORM })}
+              className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              新增招聘网站
+            </button>
+            <button
+              onClick={onExportLocal}
+              className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出规则包
+            </button>
+            <button
+              onClick={onImportLocal}
+              className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs flex items-center gap-1 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              导入规则包
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-white/15">
+          <input
+            value={changelog}
+            onChange={(e) => setChangelog(e.target.value)}
+            placeholder="填写本次规则更新说明（例如：修复日照人社局网址、新增烟台某医院招聘页）"
+            className="flex-1 rounded-xl bg-white/10 border border-white/20 px-3.5 py-2 text-xs text-white placeholder:text-slate-300 focus:outline-none focus:bg-white/15"
+          />
+          <button
+            disabled={publishing}
+            onClick={handlePublish}
+            className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-emerald-700 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {publishing ? '正在推送至云端更新源...' : '一键发布规则热更新（自动通知所有设备）'}
+          </button>
+        </div>
+        {notice && <div className="text-xs text-amber-200 bg-black/25 rounded-lg px-3 py-2">{notice}</div>}
+      </div>
+
+      {/* 筛选栏 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          value={kw}
+          onChange={(e) => setKw(e.target.value)}
+          placeholder="搜索网站名、地市、区县或网址..."
+          className="w-64 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs focus:outline-none focus:border-blue-500"
+        />
+        <select
+          value={layerFilter}
+          onChange={(e) => setLayerFilter(e.target.value)}
+          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+        >
+          <option value="">全部层级 ({sources.length})</option>
+          {Object.entries(LAYER_LABELS).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+        >
+          <option value="">全部体检状态</option>
+          <option value="ok">正常抓到公告 ({summary.ok})</option>
+          <option value="warn">连通但暂无新招聘 ({summary.warn})</option>
+          <option value="error">访问异常需检查 ({summary.err})</option>
+          <option value="idle">尚未刷新测试 ({summary.idle})</option>
+        </select>
+      </div>
+
+      {/* 源表 */}
+      <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <tr>
+                <th className="px-4 py-2.5">启用</th>
+                <th className="px-4 py-2.5">站点名称与网址</th>
+                <th className="px-4 py-2.5">地区 / 层级</th>
+                <th className="px-4 py-2.5">模板</th>
+                <th className="px-4 py-2.5">健康状态</th>
+                <th className="px-4 py-2.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filtered.map((s) => {
+                const h = healthMap.get(s.id);
+                const st = h?.status || 'idle';
+                const badgeClass =
+                  st === 'ok'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : st === 'warn'
+                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                    : st === 'error'
+                    ? 'bg-red-50 text-red-700 border-red-200'
+                    : 'bg-slate-100 text-slate-500 border-slate-200';
+                return (
+                  <tr key={s.id} className="hover:bg-slate-50/80">
+                    <td className="px-4 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={s.enabled}
+                        onChange={(e) => onUpsertSource({ ...s, enabled: e.target.checked })}
+                        className="rounded cursor-pointer"
+                      />
+                    </td>
+                    <td className="px-4 py-2.5 max-w-sm">
+                      <div className="font-semibold text-slate-900 truncate">{s.name}</div>
+                      <div className="text-[11px] text-slate-400 truncate font-mono">{s.url}</div>
+                    </td>
+                    <td className="px-4 py-2.5 whitespace-nowrap text-slate-600">
+                      {s.city}
+                      {s.county ? `·${s.county}` : ''} / {LAYER_LABELS[s.layer] || s.layer}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">{s.adapter}</td>
+                    <td className="px-4 py-2.5">
+                      <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] ${badgeClass}`}>
+                        {st === 'ok' && `正常 · 抓到 ${h?.foundCount} 条 (${h?.latencyMs}ms)`}
+                        {st === 'warn' && `连通 · 0条在招 (${h?.latencyMs}ms)`}
+                        {st === 'error' && `异常 · ${h?.errorMessage || '超时'}`}
+                        {st === 'idle' && '未检测'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
+                      <button
+                        onClick={() => onTestSingle(s.id)}
+                        className="p-1.5 rounded-lg hover:bg-blue-50 text-blue-600 cursor-pointer"
+                        title="单独立即测活并刷新此网站"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => setEditing({ ...s })}
+                        className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
+                        title="编辑此站点规则"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => onDeleteSource(s.id)}
+                        className="p-1.5 rounded-lg hover:bg-red-50 text-red-500 cursor-pointer"
+                        title="删除站点"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* 新增 / 编辑站点弹窗 */}
+      {editing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 space-y-3.5 shadow-2xl border border-slate-200">
+            <h3 className="text-sm font-bold text-slate-900">
+              {editing.id ? '编辑招聘网站规则' : '新增招聘网站'}
+            </h3>
+            <div className="space-y-2.5 text-xs">
+              <div>
+                <label className="text-slate-600 block mb-1">网站名称</label>
+                <input
+                  value={editing.name}
+                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                  placeholder="例如：青岛市市立医院人才招聘"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="text-slate-600 block mb-1">招聘栏目网址</label>
+                <input
+                  value={editing.url}
+                  onChange={(e) => setEditing({ ...editing, url: e.target.value })}
+                  placeholder="https://..."
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-600 block mb-1">层级</label>
+                  <select
+                    value={editing.layer}
+                    onChange={(e) => setEditing({ ...editing, layer: e.target.value as SourceLayer })}
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2"
+                  >
+                    {Object.entries(LAYER_LABELS).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-slate-600 block mb-1">所属地市</label>
+                  <select
+                    value={editing.city}
+                    onChange={(e) => setEditing({ ...editing, city: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2"
+                  >
+                    {ALL_CITIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-600 block mb-1">所属区县（可选）</label>
+                  <input
+                    value={editing.county || ''}
+                    onChange={(e) => setEditing({ ...editing, county: e.target.value })}
+                    placeholder="如：历下区"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="text-slate-600 block mb-1">解析模板</label>
+                  <select
+                    value={editing.adapter}
+                    onChange={(e) => setEditing({ ...editing, adapter: e.target.value as CmsAdapterType })}
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2"
+                  >
+                    <option value="auto">智能自动识别</option>
+                    <option value="dahan_jcms">大汉 JCMS</option>
+                    <option value="dahan_js_fragment">大汉新版 JS 片段</option>
+                    <option value="trs_wcm">拓尔思 TRS</option>
+                    <option value="inspur_channel">浪潮集约化</option>
+                    <option value="boda_vsb">高校/医院 博达VSB</option>
+                    <option value="spa_browser">动态网页隐身渲染</option>
+                    <option value="generic_html">通用网页列表</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setEditing(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSaveForm}
+                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                保存规则
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

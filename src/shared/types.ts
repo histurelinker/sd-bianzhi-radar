@@ -1,0 +1,217 @@
+export type SourceLayer =
+  | 'provincial'
+  | 'city'
+  | 'county'
+  | 'university'
+  | 'hospital'
+  | 'soe'
+  | 'aggregator';
+
+export type CmsAdapterType =
+  | 'auto'
+  | 'dahan_jcms'
+  | 'dahan_js_fragment'
+  | 'trs_wcm'
+  | 'inspur_channel'
+  | 'boda_vsb'
+  | 'spa_browser'
+  | 'generic_html';
+
+export type EmploymentCategory =
+  | 'civil_servant'     // 公务员 / 选调生
+  | 'public_official'   // 正式事业编
+  | 'control_quota'     // 控制总量备案制（山东特色）
+  | 'talent_intro'      // 人才引进 / 优才计划
+  | 'soe_direct'        // 央企 / 国企直签
+  | 'grassroots'        // 基层专项（三支一扶/社工/军队文职等）
+  | 'contract_dispatch'; // 编外 / 合同制 / 劳务派遣
+
+export type RegistrationStatus =
+  | 'urgent'        // 48小时内即将截止
+  | 'open'          // 正在报名中
+  | 'upcoming'      // 即将开始报名
+  | 'rolling'       // 长期有效 / 招满即止
+  | 'needs_verify'  // 截止时间待人工核实（如日期在图片中）
+  | 'expired';      // 已截止
+
+export interface SourceConfig {
+  id: string;
+  name: string;
+  layer: SourceLayer;
+  city: string;           // '省直' | '济南' | '青岛' ...
+  county?: string;        // '历下区' ...
+  url: string;
+  extraUrls?: string[];   // 补充入口（如备选栏目页）
+  adapter: CmsAdapterType;
+  enabled: boolean;
+  priority: 1 | 2 | 3;    // 1=核心秒刷, 2=市级/医院/高校/国企, 3=区县长尾
+  defaultCategory?: EmploymentCategory;
+  linkPattern?: string;   // 可选正则，进一步收敛文章链接
+  excludePattern?: string;
+  encoding?: 'utf-8' | 'gbk' | 'auto';
+  requiresBrowser?: boolean;
+  notes?: string;
+}
+
+export interface WechatCheckItem {
+  id: string;
+  city: string;
+  accountName: string;
+  focus: string;
+  category: string;
+  tip?: string;
+}
+
+export interface RulesBundle {
+  version: string;          // e.g. "2026.12.14.1"
+  updatedAt: string;        // ISO string
+  changelog: string;
+  minAppVersion: string;
+  sources: SourceConfig[];
+  wechatDirectory: WechatCheckItem[];
+}
+
+export interface SupplementLink {
+  title: string;
+  url: string;
+  publishDate?: string;
+  detectedNewDeadline?: string;
+}
+
+export interface Announcement {
+  id: string;
+  fingerprint: string;
+  title: string;
+  url: string;
+  sourceId: string;
+  sourceName: string;
+  sourceLayer: SourceLayer;
+  city: string;
+  county: string;
+  organization: string;
+  publishDate: string;          // YYYY-MM-DD
+  regStartAt: string | null;    // ISO or YYYY-MM-DD HH:mm
+  regEndAt: string | null;      // ISO or YYYY-MM-DD HH:mm
+  regRawText: string;           // 正文提取出的原句
+  status: RegistrationStatus;
+  categories: EmploymentCategory[];
+  primaryCategory: EmploymentCategory;
+  headcount: number | null;     // 招录人数（如有）
+  summary: string;              // 通俗摘要
+  isExtended: boolean;          // 是否被补充公告延长报名
+  supplements: SupplementLink[];
+  altSources: { name: string; url: string }[];
+  // 本地用户状态
+  isBookmarked: boolean;
+  isRead: boolean;
+  isApplied: boolean;
+  userNote: string;
+  firstSeenAt: string;
+  lastCheckedAt: string;
+  aiEnhanced?: boolean;
+}
+
+export interface SourceHealth {
+  sourceId: string;
+  lastRunAt: string | null;
+  lastOkAt: string | null;
+  status: 'idle' | 'ok' | 'warn' | 'error';
+  httpStatus: number | null;
+  latencyMs: number | null;
+  foundCount: number;
+  activeCount: number;
+  errorMessage: string | null;
+  consecutiveFailures: number;
+}
+
+export interface CrawlProgress {
+  running: boolean;
+  phase: 'idle' | 'tier1' | 'tier2' | 'tier3' | 'done' | 'cancelled';
+  phaseLabel: string;
+  totalSources: number;
+  completedSources: number;
+  successSources: number;
+  failedSources: number;
+  newFound: number;
+  activeFound: number;
+  currentSourceName: string;
+  startedAt: string | null;
+}
+
+export interface AppSettings {
+  favoriteCities: string[];           // 重点关注城市（优先 20 秒极速刷新）
+  bypassProxyForDomestic: boolean;    // 强制国内官网直连（绕过代理）
+  concurrency: number;                // 并发数（默认 12）
+  autoCheckUpdateOnStart: boolean;    // 启动自动检查规则与软件更新
+  autoCrawlIntervalHours: number;     // 0=关闭，默认 4 小时自动后台刷新
+  notifyOnUrgentOrNew: boolean;       // 发现紧急或新公告时弹窗提醒
+  maintainerMode: boolean;            // 维护者模式（默认关闭，防亲属误触）
+  updateRepo: string;                 // e.g. "histurelinker/sd-bianzhi-radar"
+  customMirrorBase: string;           // 可选自定义国内镜像/Cloudflare 域名
+  githubPublishToken: string;         // 维护者一键发布可选 Token（平时留空用本机 gh）
+  aiEnabled: boolean;                 // 可选免费大模型疑难公告增强
+  aiBaseUrl: string;
+  aiApiKey: string;
+  aiModel: string;
+}
+
+export interface RulesUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  changelog: string;
+  publishedAt: string;
+  downloadUrls: string[];
+  sha256: string;
+  sourceCount: number;
+  mirrorUsed?: string;
+}
+
+export interface AppUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  changelog: string;
+  publishedAt: string;
+  installerUrls: string[];
+  installerFileName: string;
+  sha256: string;
+  sizeBytes?: number;
+  mirrorUsed?: string;
+}
+
+export interface UpdateDownloadProgress {
+  kind: 'rules' | 'app';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  mirrorUrl: string;
+  stage: 'downloading' | 'verifying' | 'installing' | 'done' | 'error';
+  message: string;
+}
+
+export interface AnnouncementFilter {
+  search?: string;
+  city?: string;                // '' = 全省
+  county?: string;              // '' = 全部区县
+  categories?: EmploymentCategory[];
+  tab?: 'active' | 'urgent' | 'upcoming' | 'rolling' | 'needs_verify' | 'saved' | 'expired' | 'all';
+  sortBy?: 'urgency' | 'newest' | 'headcount';
+  onlyUnread?: boolean;
+}
+
+export interface DashboardStats {
+  totalActive: number;      // urgent + open + upcoming + rolling + needs_verify
+  urgentCount: number;
+  openCount: number;
+  upcomingCount: number;
+  rollingCount: number;
+  needsVerifyCount: number;
+  todayNewCount: number;
+  bookmarkedCount: number;
+  appliedCount: number;
+  expiredCount: number;
+  totalSources: number;
+  enabledSources: number;
+  healthySources: number;
+}

@@ -1,0 +1,113 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import {
+  Announcement,
+  AnnouncementFilter,
+  AppSettings,
+  AppUpdateInfo,
+  CrawlProgress,
+  DashboardStats,
+  RulesBundle,
+  RulesUpdateInfo,
+  SourceConfig,
+  SourceHealth,
+  UpdateDownloadProgress,
+} from '../shared/types';
+
+export interface RadarBridgeApi {
+  getMeta: () => Promise<{
+    appVersion: string;
+    rulesVersion: string;
+    rulesUpdatedAt: string;
+    rulesChangelog: string;
+    userDataDir: string;
+  }>;
+  queryAnnouncements: (filter: AnnouncementFilter) => Promise<Announcement[]>;
+  getStats: () => Promise<DashboardStats>;
+  updateAnnouncementState: (
+    id: string,
+    patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
+  ) => Promise<boolean>;
+  exportExcel: (
+    filter: AnnouncementFilter
+  ) => Promise<{ canceled: boolean; filePath?: string; count?: number }>;
+  startCrawl: (opts: {
+    mode: 'full' | 'fast' | 'single';
+    singleSourceId?: string;
+    onlyCity?: string;
+  }) => Promise<CrawlProgress>;
+  cancelCrawl: () => Promise<CrawlProgress>;
+  getCrawlProgress: () => Promise<CrawlProgress>;
+  getRulesBundle: () => Promise<RulesBundle>;
+  getSourceHealth: () => Promise<SourceHealth[]>;
+  upsertSource: (src: SourceConfig) => Promise<RulesBundle>;
+  deleteSource: (sourceId: string) => Promise<RulesBundle>;
+  exportLocalRules: () => Promise<{ canceled: boolean; filePath?: string }>;
+  importLocalRules: (
+    rawOrPath?: string
+  ) => Promise<{ canceled: boolean; version?: string; sourceCount?: number }>;
+  getSettings: () => Promise<AppSettings>;
+  saveSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+  checkAllUpdates: () => Promise<{
+    rulesUpdate: RulesUpdateInfo | null;
+    rulesError: string | null;
+    appUpdate: AppUpdateInfo | null;
+    appError: string | null;
+  }>;
+  applyRulesUpdate: (info: RulesUpdateInfo) => Promise<{ version: string; sourceCount: number }>;
+  installAppUpdate: (info: AppUpdateInfo) => Promise<{ started: boolean; installerPath: string }>;
+  publishRulesUpdate: (changelog: string) => Promise<{ version: string; sha256: string }>;
+  openExternal: (url: string) => Promise<boolean>;
+  onCrawlProgress: (cb: (p: CrawlProgress) => void) => () => void;
+  onDataUpdated: (cb: () => void) => () => void;
+  onUpdateAvailable: (
+    cb: (payload: { rulesUpdate: RulesUpdateInfo | null; appUpdate: AppUpdateInfo | null }) => void
+  ) => () => void;
+  onUpdateProgress: (cb: (p: UpdateDownloadProgress) => void) => () => void;
+}
+
+const api: RadarBridgeApi = {
+  getMeta: () => ipcRenderer.invoke('app:get-meta'),
+  queryAnnouncements: (filter) => ipcRenderer.invoke('announcements:query', filter),
+  getStats: () => ipcRenderer.invoke('announcements:stats'),
+  updateAnnouncementState: (id, patch) => ipcRenderer.invoke('announcements:update-state', id, patch),
+  exportExcel: (filter) => ipcRenderer.invoke('announcements:export-excel', filter),
+  startCrawl: (opts) => ipcRenderer.invoke('crawl:start', opts),
+  cancelCrawl: () => ipcRenderer.invoke('crawl:cancel'),
+  getCrawlProgress: () => ipcRenderer.invoke('crawl:progress'),
+  getRulesBundle: () => ipcRenderer.invoke('rules:get-bundle'),
+  getSourceHealth: () => ipcRenderer.invoke('rules:get-health'),
+  upsertSource: (src) => ipcRenderer.invoke('rules:upsert-source', src),
+  deleteSource: (sourceId) => ipcRenderer.invoke('rules:delete-source', sourceId),
+  exportLocalRules: () => ipcRenderer.invoke('rules:export-local'),
+  importLocalRules: (rawOrPath) => ipcRenderer.invoke('rules:import-local', rawOrPath),
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
+  checkAllUpdates: () => ipcRenderer.invoke('updater:check-all'),
+  applyRulesUpdate: (info) => ipcRenderer.invoke('updater:apply-rules', info),
+  installAppUpdate: (info) => ipcRenderer.invoke('updater:install-app', info),
+  publishRulesUpdate: (changelog) => ipcRenderer.invoke('updater:publish-rules', changelog),
+  openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
+  onCrawlProgress: (cb) => {
+    const fn = (_: unknown, p: CrawlProgress) => cb(p);
+    ipcRenderer.on('crawl:progress', fn);
+    return () => ipcRenderer.removeListener('crawl:progress', fn);
+  },
+  onDataUpdated: (cb) => {
+    const fn = () => cb();
+    ipcRenderer.on('data:updated', fn);
+    return () => ipcRenderer.removeListener('data:updated', fn);
+  },
+  onUpdateAvailable: (cb) => {
+    const fn = (_: unknown, payload: { rulesUpdate: RulesUpdateInfo | null; appUpdate: AppUpdateInfo | null }) =>
+      cb(payload);
+    ipcRenderer.on('updater:available', fn);
+    return () => ipcRenderer.removeListener('updater:available', fn);
+  },
+  onUpdateProgress: (cb) => {
+    const fn = (_: unknown, p: UpdateDownloadProgress) => cb(p);
+    ipcRenderer.on('updater:progress', fn);
+    return () => ipcRenderer.removeListener('updater:progress', fn);
+  },
+};
+
+contextBridge.exposeInMainWorld('radarApi', api);

@@ -1,0 +1,272 @@
+import http from 'node:http';
+import https from 'node:https';
+import zlib from 'node:zlib';
+import iconv from 'iconv-lite';
+
+export interface FetchResponse {
+  status: number;
+  finalUrl: string;
+  body: string;
+  headers: Record<string, string>;
+  latencyMs: number;
+  notModified?: boolean;
+}
+
+export interface FetchOptions {
+  timeoutMs?: number;
+  bypassProxy?: boolean;
+  encoding?: 'utf-8' | 'gbk' | 'auto';
+  etag?: string;
+  lastModified?: string;
+  maxRedirects?: number;
+  extraHeaders?: Record<string, string>;
+}
+
+// 单主机礼貌限速表：同一政府站点两次请求至少间隔 350ms
+const hostLastHit = new Map<string, number>();
+
+async function politeDelay(urlStr: string): Promise<void> {
+  try {
+    const host = new URL(urlStr).hostname;
+    const now = Date.now();
+    const prev = hostLastHit.get(host) || 0;
+    const wait = Math.max(0, 350 - (now - prev));
+    hostLastHit.set(host, now + wait);
+    if (wait > 0) {
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  } catch {
+    // ignore malformed
+  }
+}
+
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// 复用 Keep-Alive 连接池，直连模式不走系统代理
+const directHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 40 });
+const directHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 40,
+  rejectUnauthorized: false, // 兼容部分地市/区县政府旧版或自签国密 HTTPS 证书
+});
+
+function decodeBody(buf: Buffer, contentType: string, encodingHint: 'utf-8' | 'gbk' | 'auto'): string {
+  if (encodingHint === 'gbk') {
+    return iconv.decode(buf, 'gb18030');
+  }
+  const ctLower = (contentType || '').toLowerCase();
+  if (ctLower.includes('gbk') || ctLower.includes('gb2312') || ctLower.includes('gb18030')) {
+    return iconv.decode(buf, 'gb18030');
+  }
+  const utf8Sample = buf.subarray(0, Math.min(buf.length, 4096)).toString('utf-8');
+  if (
+    encodingHint === 'auto' &&
+    /charset\s*=\s*["']?\s*(?:gbk|gb2312|gb18030)/i.test(utf8Sample)
+  ) {
+    return iconv.decode(buf, 'gb18030');
+  }
+  const text = buf.toString('utf-8');
+  // 容错：若出现大量 UTF-8 替换符 \uFFFD，则回退 GB18030
+  if (encodingHint === 'auto') {
+    const badCount = (text.slice(0, 4000).match(/\uFFFD/g) || []).length;
+    if (badCount >= 6) {
+      return iconv.decode(buf, 'gb18030');
+    }
+  }
+  return text;
+}
+
+function decompressBuffer(buf: Buffer, contentEncoding: string): Buffer {
+  const enc = (contentEncoding || '').toLowerCase();
+  try {
+    if (enc.includes('gzip')) return zlib.gunzipSync(buf);
+    if (enc.includes('deflate')) return zlib.inflateSync(buf);
+    if (enc.includes('br')) return zlib.brotliDecompressSync(buf);
+  } catch {
+    return buf;
+  }
+  return buf;
+}
+
+/**
+ * 直连 Node HTTP/HTTPS 请求（不继承系统 HTTP_PROXY，专门免疫科学上网代理引发的政府站 502/断连）
+ */
+export function fetchDirectRaw(
+  targetUrl: string,
+  opts: FetchOptions = {},
+  redirectDepth = 0
+): Promise<FetchResponse> {
+  const timeoutMs = opts.timeoutMs ?? 10000;
+  const maxRedirects = opts.maxRedirects ?? 4;
+  const t0 = Date.now();
+
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const headers: Record<string, string> = {
+      'User-Agent': DEFAULT_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      'Accept-Encoding': 'gzip, deflate',
+      Connection: 'keep-alive',
+      ...(opts.extraHeaders || {}),
+    };
+    if (opts.etag) headers['If-None-Match'] = opts.etag;
+    if (opts.lastModified) headers['If-Modified-Since'] = opts.lastModified;
+
+    const req = lib.request(
+      parsed,
+      {
+        method: 'GET',
+        headers,
+        agent: isHttps ? directHttpsAgent : directHttpAgent,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const respHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
+          else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join('; ');
+        }
+
+        if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < maxRedirects) {
+          res.resume();
+          const nextUrl = new URL(respHeaders.location, targetUrl).toString();
+          fetchDirectRaw(nextUrl, opts, redirectDepth + 1).then(resolve, reject);
+          return;
+        }
+
+        if (status === 304) {
+          res.resume();
+          resolve({
+            status: 304,
+            finalUrl: targetUrl,
+            body: '',
+            headers: respHeaders,
+            latencyMs: Date.now() - t0,
+            notModified: true,
+          });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalLen = 0;
+        const MAX_BYTES = 1_500_000;
+        res.on('data', (chunk: Buffer) => {
+          totalLen += chunk.length;
+          if (totalLen <= MAX_BYTES) chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const rawBuf = Buffer.concat(chunks);
+          const unz = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
+          const body = decodeBody(unz, respHeaders['content-type'] || '', opts.encoding || 'auto');
+          resolve({
+            status,
+            finalUrl: targetUrl,
+            body,
+            headers: respHeaders,
+            latencyMs: Date.now() - t0,
+          });
+        });
+        res.on('error', reject);
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// 允许由主进程注入 Electron net.fetch 与隐身渲染器，实现双通道容错与 SPA 动态页渲染
+export type ElectronFallbackFetcher = (url: string, timeoutMs: number) => Promise<FetchResponse>;
+export type BrowserRendererFn = (url: string, timeoutMs: number) => Promise<FetchResponse>;
+
+let electronNetFallback: ElectronFallbackFetcher | null = null;
+let browserRenderer: BrowserRendererFn | null = null;
+
+export function registerElectronNetworkHooks(
+  netFallback: ElectronFallbackFetcher,
+  spaRenderer: BrowserRendererFn
+): void {
+  electronNetFallback = netFallback;
+  browserRenderer = spaRenderer;
+}
+
+/**
+ * 智能抗断连请求：
+ * 1. 礼貌单站限速
+ * 2. 优先走 Node 直连（不经过系统代理，保护亲属普通国内宽带与防代理污染）
+ * 3. 若因 Clash TUN 或特殊 TLS 导致直连被拒且启用了 Electron 兜底，则自动无缝重试 Electron 网络栈
+ */
+export async function smartFetch(url: string, opts: FetchOptions = {}): Promise<FetchResponse> {
+  await politeDelay(url);
+  const timeoutMs = opts.timeoutMs ?? 10000;
+
+  // 若显式要求遵循系统代理且在 Electron 环境，直接走 Electron net，超时则不叠乘重试
+  if (opts.bypassProxy === false && electronNetFallback) {
+    try {
+      const res = await electronNetFallback(url, timeoutMs);
+      if (res.status >= 200 && res.status < 400) return res;
+      if (res.status >= 400 && res.status !== 502 && res.status !== 503) return res;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/abort|timeout/i.test(msg)) throw e;
+    }
+  }
+
+  try {
+    const res = await fetchDirectRaw(url, opts);
+    if ((res.status === 502 || res.status === 503 || res.status === 403) && electronNetFallback) {
+      try {
+        const fallback = await electronNetFallback(url, Math.min(timeoutMs, 6500));
+        if (fallback.status >= 200 && fallback.status < 400) return fallback;
+      } catch {
+        // keep original
+      }
+    }
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isTimeout = /超时|timeout|abort/i.test(msg);
+    // 超时不再多层叠乘重试，仅对连接拒绝/TLS重置快速回退一次 Electron 网络栈或协议互换
+    if (!isTimeout && electronNetFallback) {
+      try {
+        return await electronNetFallback(url, Math.min(timeoutMs, 6500));
+      } catch {
+        // continue
+      }
+    }
+    if (!isTimeout && url.startsWith('http://')) {
+      try {
+        return await fetchDirectRaw(url.replace(/^http:\/\//, 'https://'), {
+          ...opts,
+          timeoutMs: Math.min(timeoutMs, 5000),
+        });
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
+}
+
+export async function renderSpaPage(url: string, timeoutMs = 15000): Promise<FetchResponse> {
+  await politeDelay(url);
+  if (browserRenderer) {
+    return browserRenderer(url, timeoutMs);
+  }
+  return smartFetch(url, { timeoutMs });
+}

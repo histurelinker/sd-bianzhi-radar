@@ -1,0 +1,53 @@
+import crypto from 'node:crypto';
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const changelog = process.argv.slice(2).join(' ').trim() || '更新全山东招聘官网规则库';
+const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
+const manifestPath = path.join(ROOT, 'updates', 'rules-manifest.json');
+
+const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf-8'));
+
+// 自动递进规则库版本号（YYYY.MM.DD.seq）
+const now = new Date();
+const prefix = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
+let nextVersion = `${prefix}.1`;
+if (String(bundle.version || '').startsWith(prefix + '.')) {
+  const seq = Number(String(bundle.version).split('.')[3] || 0) + 1;
+  nextVersion = `${prefix}.${seq}`;
+}
+
+bundle.version = nextVersion;
+bundle.updatedAt = now.toISOString();
+bundle.changelog = changelog;
+
+const bundleRaw = JSON.stringify(bundle, null, 2);
+fs.writeFileSync(bundlePath, bundleRaw, 'utf-8');
+
+const sha256 = crypto.createHash('sha256').update(bundleRaw, 'utf-8').digest('hex');
+const manifest = {
+  version: bundle.version,
+  updatedAt: bundle.updatedAt,
+  changelog: bundle.changelog,
+  minAppVersion: bundle.minAppVersion || '1.0.0',
+  sourceCount: bundle.sources.length,
+  sha256,
+  bundlePath: 'resources/rules-bundle.json',
+};
+
+fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
+
+console.log(`规则库清单已生成：v${manifest.version} (共 ${manifest.sourceCount} 个站点, SHA-256: ${sha256.slice(0, 12)}...)`);
+
+if (!process.argv.includes('--no-push')) {
+  execSync('git add resources/rules-bundle.json updates/rules-manifest.json', { cwd: ROOT, stdio: 'inherit' });
+  execSync(`git commit -m "rules: v${manifest.version} ${changelog.replace(/"/g, '')}"`, { cwd: ROOT, stdio: 'inherit' });
+  execSync('git push origin main', { cwd: ROOT, stdio: 'inherit' });
+  console.log('已推送至 GitHub！所有已安装的亲属电脑下次检测更新时将自动弹出热更新提示。');
+}

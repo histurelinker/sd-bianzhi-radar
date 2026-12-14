@@ -1,0 +1,9 @@
+{
+  "version": "2026.12.14.1",
+  "updatedAt": "2026-12-14T02:31:12.620Z",
+  "changelog": "初始全量五层规则库：覆盖省级超级母源、全16地市、全136区县、47所省内公办高校、32家重点公立医院、28家央国企及银行、3个免登录补漏源与16市公众号核查目录",
+  "minAppVersion": "1.0.0",
+  "sourceCount": 290,
+  "sha256": "28cf8d972e486c81178ecf964a3d2233cf0f65c49e0f4de4da20a842a39fbfb0",
+  "bundlePath": "resources/rules-bundle.json"
+}

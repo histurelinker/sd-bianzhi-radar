@@ -1,0 +1,49 @@
+appId: com.histurelinker.sdbianzhiradar
+productName: 齐鲁编制雷达
+copyright: Copyright © 2026 齐鲁编制雷达
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist-renderer/**/*
+  - dist-electron/main/**/*
+  - dist-electron/preload/**/*
+  - dist-electron/shared/**/*
+  - resources/**/*
+  - package.json
+  - node_modules/**/*
+  - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!node_modules/**/*.map"
+extraResources:
+  - from: resources/rules-bundle.json
+    to: rules-bundle.json
+  - from: node_modules/sql.js/dist/sql-wasm.wasm
+    to: sql-wasm.wasm
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: "QiluBianzhiRadar-Setup-${version}-${arch}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 齐鲁编制雷达
+  deleteAppDataOnUninstall: false
+  installerLanguages:
+    - zh_CN
+  language: "2052"
+portable:
+  artifactName: "QiluBianzhiRadar-Portable-${version}-${arch}.${ext}"
+asar: true
+asarUnpack:
+  - "**/sql-wasm.wasm"
+compression: normal
