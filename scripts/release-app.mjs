@@ -10,6 +10,8 @@ const ROOT = path.resolve(__dirname, '..');
 const args = process.argv.slice(2);
 const noPush = args.includes('--no-push');
 const skipBuild = args.includes('--skip-build');
+const rolloutAll = !args.includes('--canary');
+const forceUpdate = args.includes('--force');
 const changelog = args.filter((a) => !a.startsWith('--')).join(' ').trim() || '功能升级与全山东采集规则优化';
 
 const pkgPath = path.join(ROOT, 'package.json');
@@ -43,11 +45,15 @@ const appManifest = {
   sha256,
   sizeBytes: stat.size,
   releaseTag: `v${version}`,
+  rolloutAll,
+  forceUpdate,
 };
 
 fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
 fs.writeFileSync(manifestPath, JSON.stringify(appManifest, null, 2), 'utf-8');
-console.log(`已更新 updates/app-manifest.json: v${version}, 安装包=${nsisFile} (${(stat.size / 1048576).toFixed(1)} MB)`);
+console.log(
+  `已更新 updates/app-manifest.json: v${version}, 安装包=${nsisFile} (${(stat.size / 1048576).toFixed(1)} MB), 全量推送=${rolloutAll}, 强提醒=${forceUpdate}`
+);
 
 // 同步生成规则库清单
 const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
@@ -65,6 +71,8 @@ fs.writeFileSync(
       sourceCount: bundle.sources.length,
       sha256: rulesSha,
       bundlePath: 'resources/rules-bundle.json',
+      rolloutAll,
+      forceUpdate,
     },
     null,
     2

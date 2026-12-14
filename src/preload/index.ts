@@ -6,6 +6,8 @@ import {
   AppUpdateInfo,
   CrawlProgress,
   DashboardStats,
+  PublishAppOptions,
+  PublishRulesOptions,
   RulesBundle,
   RulesUpdateInfo,
   SourceConfig,
@@ -55,7 +57,12 @@ export interface RadarBridgeApi {
   }>;
   applyRulesUpdate: (info: RulesUpdateInfo) => Promise<{ version: string; sourceCount: number }>;
   installAppUpdate: (info: AppUpdateInfo) => Promise<{ started: boolean; installerPath: string }>;
-  publishRulesUpdate: (changelog: string) => Promise<{ version: string; sha256: string }>;
+  publishRulesUpdate: (
+    opts: PublishRulesOptions
+  ) => Promise<{ version: string; sha256: string; rolloutAll: boolean }>;
+  publishAppUpdate: (
+    opts: PublishAppOptions
+  ) => Promise<{ version: string; rolloutAll: boolean; logTail: string }>;
   openExternal: (url: string) => Promise<boolean>;
   onCrawlProgress: (cb: (p: CrawlProgress) => void) => () => void;
   onDataUpdated: (cb: () => void) => () => void;
@@ -85,7 +92,8 @@ const api: RadarBridgeApi = {
   checkAllUpdates: () => ipcRenderer.invoke('updater:check-all'),
   applyRulesUpdate: (info) => ipcRenderer.invoke('updater:apply-rules', info),
   installAppUpdate: (info) => ipcRenderer.invoke('updater:install-app', info),
-  publishRulesUpdate: (changelog) => ipcRenderer.invoke('updater:publish-rules', changelog),
+  publishRulesUpdate: (opts) => ipcRenderer.invoke('updater:publish-rules', opts),
+  publishAppUpdate: (opts) => ipcRenderer.invoke('updater:publish-app', opts),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   onCrawlProgress: (cb) => {
     const fn = (_: unknown, p: CrawlProgress) => cb(p);

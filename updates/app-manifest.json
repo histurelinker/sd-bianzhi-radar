@@ -1,9 +1,11 @@
 {
-  "version": "1.0.0",
-  "publishedAt": "2026-12-14T02:55:32.538Z",
-  "changelog": "齐鲁编制雷达 v1.0.0 完整版首发：全山东290源五层覆盖（省直+16市+136区县+高校+医院+央国企）与双层免翻墙热更新",
-  "installerFileName": "QiluBianzhiRadar-Setup-1.0.0-x64.exe",
-  "sha256": "6b19ff1a964fe2afac4c24e94a40f339e089593821975aee484726de8db6831d",
-  "sizeBytes": 106002923,
-  "releaseTag": "v1.0.0"
+  "version": "1.0.1",
+  "publishedAt": "2026-12-14T03:16:09.156Z",
+  "changelog": "v1.0.1 全量升级：新增发布时「是否全量推送」开关、软件内零命令行一键发版，以及安装向导自选路径（默认推荐 D 盘且升级保留原目录）",
+  "installerFileName": "QiluBianzhiRadar-Setup-1.0.1-x64.exe",
+  "sha256": "69b5c3b29b49eea9e685be85bc92f8facb80e40ddb673ef88dda14ae5ab32d9c",
+  "sizeBytes": 106005392,
+  "releaseTag": "v1.0.1",
+  "rolloutAll": true,
+  "forceUpdate": false
 }

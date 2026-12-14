@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -8,6 +8,8 @@ import { promisify } from 'node:util';
 import {
   AppSettings,
   AppUpdateInfo,
+  PublishAppOptions,
+  PublishRulesOptions,
   RulesUpdateInfo,
   UpdateDownloadProgress,
 } from '../../shared/types';
@@ -24,6 +26,8 @@ interface RemoteRulesManifest {
   sha256: string;
   bundlePath?: string; // e.g. "resources/rules-bundle.json"
   releaseAssetUrl?: string;
+  rolloutAll?: boolean;
+  forceUpdate?: boolean;
 }
 
 interface RemoteAppManifest {
@@ -34,6 +38,33 @@ interface RemoteAppManifest {
   sha256: string;
   sizeBytes?: number;
   releaseTag?: string;
+  rolloutAll?: boolean;
+  forceUpdate?: boolean;
+}
+
+/**
+ * 评估该更新是否应向当前设备推送：
+ * - rolloutAll === true（全量升级）：全部已安装设备均会收到更新弹窗
+ * - rolloutAll === false（仅灰度测试）：仅维护者模式设备可见预览，不打扰亲属设备
+ */
+export function evaluateRolloutVisibility(
+  latestVersion: string,
+  currentVersion: string,
+  rolloutAll: boolean | undefined,
+  isMaintainerMode: boolean
+): { hasUpdate: boolean; isCanaryPreview: boolean; rolloutAll: boolean } {
+  const isAll = rolloutAll !== false;
+  const isNewer = compareDotVersions(latestVersion, currentVersion) > 0;
+  if (!isNewer) {
+    return { hasUpdate: false, isCanaryPreview: false, rolloutAll: isAll };
+  }
+  if (isAll) {
+    return { hasUpdate: true, isCanaryPreview: false, rolloutAll: true };
+  }
+  if (isMaintainerMode) {
+    return { hasUpdate: true, isCanaryPreview: true, rolloutAll: false };
+  }
+  return { hasUpdate: false, isCanaryPreview: false, rolloutAll: false };
 }
 
 /**
@@ -234,7 +265,12 @@ export class HotUpdater {
     );
     const { data, mirrorUsed } = await fetchJsonWithMirrors<RemoteRulesManifest>(manifestUrls, 9000);
     const currentVersion = this.rulesManager.getVersion();
-    const hasUpdate = compareDotVersions(data.version, currentVersion) > 0;
+    const vis = evaluateRolloutVisibility(
+      data.version,
+      currentVersion,
+      data.rolloutAll,
+      settings.maintainerMode
+    );
     const bundleRel = data.bundlePath || 'resources/rules-bundle.json';
     const downloadUrls = buildMirrorCandidateUrls(
       settings.updateRepo,
@@ -247,7 +283,7 @@ export class HotUpdater {
     }
 
     return {
-      hasUpdate,
+      hasUpdate: vis.hasUpdate,
       currentVersion,
       latestVersion: data.version,
       changelog: data.changelog || '已更新山东各地招聘官网规则与修复失效栏目',
@@ -255,6 +291,9 @@ export class HotUpdater {
       downloadUrls,
       sha256: data.sha256 || '',
       sourceCount: data.sourceCount || 0,
+      rolloutAll: vis.rolloutAll,
+      forceUpdate: Boolean(data.forceUpdate),
+      isCanaryPreview: vis.isCanaryPreview,
       mirrorUsed,
     };
   }
@@ -345,7 +384,12 @@ export class HotUpdater {
       settings.customMirrorBase
     );
     const { data, mirrorUsed } = await fetchJsonWithMirrors<RemoteAppManifest>(manifestUrls, 9000);
-    const hasUpdate = compareDotVersions(data.version, this.currentAppVersion) > 0;
+    const vis = evaluateRolloutVisibility(
+      data.version,
+      this.currentAppVersion,
+      data.rolloutAll,
+      settings.maintainerMode
+    );
     const tag = data.releaseTag || `v${data.version}`;
     const encodedFile = encodeURIComponent(data.installerFileName);
     const installerUrls = buildMirrorCandidateUrls(
@@ -356,7 +400,7 @@ export class HotUpdater {
     );
 
     return {
-      hasUpdate,
+      hasUpdate: vis.hasUpdate,
       currentVersion: this.currentAppVersion,
       latestVersion: data.version,
       changelog: data.changelog || '新版本已发布，包含功能优化与采集增强',
@@ -365,6 +409,9 @@ export class HotUpdater {
       installerFileName: data.installerFileName,
       sha256: data.sha256 || '',
       sizeBytes: data.sizeBytes,
+      rolloutAll: vis.rolloutAll,
+      forceUpdate: Boolean(data.forceUpdate),
+      isCanaryPreview: vis.isCanaryPreview,
       mirrorUsed,
     };
   }
@@ -452,11 +499,16 @@ export class HotUpdater {
   }
 
   /**
-   * 维护者一键发布当前规则库热更新到 GitHub（支持本机 gh CLI 免填 Token，或 GitHub Token API 推送）
+   * 维护者一键发布当前规则库热更新到 GitHub（支持勾选是否全量推送给全部已安装设备）
    */
-  async publishCurrentRules(changelog: string): Promise<{ version: string; sha256: string }> {
+  async publishCurrentRules(
+    opts: PublishRulesOptions
+  ): Promise<{ version: string; sha256: string; rolloutAll: boolean }> {
     const settings = this.getSettings();
     const repo = settings.updateRepo.trim();
+    const changelog = opts.changelog.trim() || '修复并更新全山东招聘官网规则库';
+    const rolloutAll = opts.rolloutAll !== false;
+    const forceUpdate = Boolean(opts.forceUpdate);
     const updated = this.rulesManager.saveLocalEdit(this.rulesManager.getSources(), changelog);
     const bundleJson = JSON.stringify(updated, null, 2);
     const bundleSha = sha256Buffer(bundleJson);
@@ -469,17 +521,18 @@ export class HotUpdater {
       sourceCount: updated.sources.length,
       sha256: bundleSha,
       bundlePath: 'resources/rules-bundle.json',
+      rolloutAll,
+      forceUpdate,
     };
     const manifestJson = JSON.stringify(manifest, null, 2);
 
-    // 优先使用 GitHub REST API（gh auth token 或设置的 Token），不依赖当前工作目录是否是 git 仓库
     let token = settings.githubPublishToken?.trim() || '';
     if (!token) {
       try {
         const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 8000 });
         token = stdout.trim();
       } catch {
-        throw new Error('未检测到本机 GitHub CLI 登录态，请在设置中填写 GitHub 发布 Token 或先运行 gh auth login');
+        throw new Error('未检测到本机 GitHub CLI 登录态，请在设置中填写 GitHub 发布 Token 或先登录 gh');
       }
     }
 
@@ -491,7 +544,6 @@ export class HotUpdater {
         'User-Agent': 'QiluBianzhiRadar-Publisher/1.0',
         'Content-Type': 'application/json',
       };
-      // 先获取现有文件 sha（用于更新覆盖）
       let existingSha: string | undefined;
       const getRes = await fetch(apiUrl, { headers });
       if (getRes.ok) {
@@ -515,9 +567,73 @@ export class HotUpdater {
       }
     };
 
-    await putGithubFile('resources/rules-bundle.json', bundleJson, `rules: publish v${updated.version} - ${changelog}`);
-    await putGithubFile('updates/rules-manifest.json', manifestJson, `rules-manifest: v${updated.version}`);
+    const tagLabel = rolloutAll ? '[全量推送]' : '[仅维护者灰度]';
+    await putGithubFile(
+      'resources/rules-bundle.json',
+      bundleJson,
+      `rules: publish v${updated.version} ${tagLabel} - ${changelog}`
+    );
+    await putGithubFile(
+      'updates/rules-manifest.json',
+      manifestJson,
+      `rules-manifest: v${updated.version} ${tagLabel}`
+    );
 
-    return { version: updated.version, sha256: bundleSha };
+    return { version: updated.version, sha256: bundleSha, rolloutAll };
+  }
+
+  /**
+   * 维护者在软件内一键打包并发布软件本体升级（零命令行！自动改版本号、打包、上传并按选项决定是否全量推送）
+   */
+  async publishAppUpdate(
+    opts: PublishAppOptions
+  ): Promise<{ version: string; rolloutAll: boolean; logTail: string }> {
+    const settings = this.getSettings();
+    const projectRoot = (settings.projectRoot || 'E:\\开发项目\\sd-bianzhi-radar').trim();
+    const pkgPath = path.join(projectRoot, 'package.json');
+    const releaseScript = path.join(projectRoot, 'scripts', 'release-app.mjs');
+    if (!fs.existsSync(pkgPath) || !fs.existsSync(releaseScript)) {
+      throw new Error(`未在 ${projectRoot} 找到开发工程目录，请先在设置中确认工程路径`);
+    }
+
+    const nextVer = opts.nextVersion.trim().replace(/^v/i, '');
+    if (!/^\d+\.\d+\.\d+$/.test(nextVer)) {
+      throw new Error('新版本号格式应为如 1.0.2（三位数字）');
+    }
+
+    // 同步当前维护者本地最新规则到工程 resources/rules-bundle.json
+    fs.writeFileSync(
+      path.join(projectRoot, 'resources', 'rules-bundle.json'),
+      JSON.stringify(this.rulesManager.getBundle(), null, 2),
+      'utf-8'
+    );
+
+    // 自动更新 package.json 版本号
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version: string };
+    pkg.version = nextVer;
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
+
+    const args = [
+      releaseScript,
+      opts.rolloutAll ? '--rollout-all' : '--canary',
+      ...(opts.forceUpdate ? ['--force'] : []),
+      opts.changelog.trim() || `齐鲁编制雷达 v${nextVer} 升级`,
+    ];
+
+    return new Promise((resolve, reject) => {
+      const child = spawn('node', args, { cwd: projectRoot, windowsHide: true });
+      const logs: string[] = [];
+      child.stdout.on('data', (d: Buffer) => logs.push(d.toString('utf-8')));
+      child.stderr.on('data', (d: Buffer) => logs.push(d.toString('utf-8')));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        const tail = logs.join('').slice(-600);
+        if (code === 0) {
+          resolve({ version: nextVer, rolloutAll: opts.rolloutAll, logTail: tail });
+        } else {
+          reject(new Error(`一键打包发布失败 (退出码 ${code})：\n${tail}`));
+        }
+      });
+    });
   }
 }

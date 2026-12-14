@@ -16,7 +16,7 @@ import { extractRegistrationDeadline, htmlToStructuredLines } from '../main/pars
 import { addChineseWorkdays, formatDateYmd } from '../main/parser/holidays';
 import { compareDotVersions, RulesManager, sha256Buffer } from '../main/rules-manager';
 import { RadarDatabase } from '../main/storage/db';
-import { buildMirrorCandidateUrls } from '../main/updater/hot-updater';
+import { buildMirrorCandidateUrls, evaluateRolloutVisibility } from '../main/updater/hot-updater';
 
 test('行政区划与五层规则库完整性：精准涵盖16地市、136区县、无重名ID', () => {
   assert.equal(SHANDONG_REGIONS.length, 16);
@@ -164,6 +164,23 @@ test('双层热更新：版本号对比、多镜像国内免翻墙线路生成�
   assert.equal(compareDotVersions('2026.12.14.2', '2026.12.14.1'), 1);
   assert.equal(compareDotVersions('1.1.0', '1.0.9'), 1);
   assert.equal(compareDotVersions('1.0.0', '1.0.0'), 0);
+
+  // 全量升级开关校验：勾选 rolloutAll=true 全员推送；未勾选 rolloutAll=false 仅维护者可见预览
+  assert.deepEqual(evaluateRolloutVisibility('1.0.1', '1.0.0', true, false), {
+    hasUpdate: true,
+    isCanaryPreview: false,
+    rolloutAll: true,
+  });
+  assert.deepEqual(evaluateRolloutVisibility('1.0.1', '1.0.0', false, false), {
+    hasUpdate: false,
+    isCanaryPreview: false,
+    rolloutAll: false,
+  });
+  assert.deepEqual(evaluateRolloutVisibility('1.0.1', '1.0.0', false, true), {
+    hasUpdate: true,
+    isCanaryPreview: true,
+    rolloutAll: false,
+  });
 
   const mirrors = buildMirrorCandidateUrls(
     'histurelinker/sd-bianzhi-radar',

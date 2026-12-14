@@ -5,5 +5,7 @@
   "minAppVersion": "1.0.0",
   "sourceCount": 290,
   "sha256": "28cf8d972e486c81178ecf964a3d2233cf0f65c49e0f4de4da20a842a39fbfb0",
-  "bundlePath": "resources/rules-bundle.json"
+  "bundlePath": "resources/rules-bundle.json",
+  "rolloutAll": true,
+  "forceUpdate": false
 }

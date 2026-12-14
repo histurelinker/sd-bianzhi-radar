@@ -15,6 +15,8 @@ import {
   AnnouncementFilter,
   AppSettings,
   AppUpdateInfo,
+  PublishAppOptions,
+  PublishRulesOptions,
   RulesUpdateInfo,
   SourceConfig,
 } from '../shared/types';
@@ -309,8 +311,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('updater:install-app', async (_, info: AppUpdateInfo) => {
     const installerPath = await updater.downloadAppInstaller(info);
-    // 启动 NSIS 安装向导自动覆盖升级（非阻塞独立进程），随后安全退出旧版本让安装包替换文件
-    const child = spawn(installerPath, [], {
+    // 保留当前已安装目录（如 D:\齐鲁编制雷达），升级向导默认回填原路径且仍允许用户自选更改
+    const installArgs = app.isPackaged ? [`/D=${path.dirname(process.execPath)}`] : [];
+    const child = spawn(installerPath, installArgs, {
       detached: true,
       stdio: 'ignore',
     });
@@ -322,8 +325,14 @@ function registerIpcHandlers(): void {
     return { started: true, installerPath };
   });
 
-  ipcMain.handle('updater:publish-rules', async (_, changelog: string) => {
-    return updater.publishCurrentRules(changelog);
+  ipcMain.handle('updater:publish-rules', async (_, opts: PublishRulesOptions | string) => {
+    const normalized: PublishRulesOptions =
+      typeof opts === 'string' ? { changelog: opts, rolloutAll: true, forceUpdate: false } : opts;
+    return updater.publishCurrentRules(normalized);
+  });
+
+  ipcMain.handle('updater:publish-app', async (_, opts: PublishAppOptions) => {
+    return updater.publishAppUpdate(opts);
   });
 
   ipcMain.handle('shell:open-external', async (_, url: string) => {

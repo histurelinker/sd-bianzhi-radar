@@ -38,6 +38,7 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: 齐鲁编制雷达
   deleteAppDataOnUninstall: false
+  include: build/installer.nsh
   installerLanguages:
     - zh_CN
   language: "2052"

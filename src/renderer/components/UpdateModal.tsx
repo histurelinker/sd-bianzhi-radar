@@ -25,6 +25,15 @@ export const UpdateModal: React.FC<Props> = ({
 }) => {
   if (!open || (!rulesUpdate?.hasUpdate && !appUpdate?.hasUpdate)) return null;
 
+  const isAnyForce = Boolean(
+    (rulesUpdate?.hasUpdate && rulesUpdate.forceUpdate) ||
+      (appUpdate?.hasUpdate && appUpdate.forceUpdate)
+  );
+  const isAnyCanary = Boolean(
+    (rulesUpdate?.hasUpdate && rulesUpdate.isCanaryPreview) ||
+      (appUpdate?.hasUpdate && appUpdate.isCanaryPreview)
+  );
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
       <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
@@ -32,9 +41,18 @@ export const UpdateModal: React.FC<Props> = ({
           <div className="flex items-center gap-2.5">
             <Sparkles className="w-5 h-5 text-amber-300" />
             <div>
-              <h2 className="text-base font-bold leading-tight">发现新版本更新</h2>
+              <h2 className="text-base font-bold leading-tight flex items-center gap-2">
+                {isAnyForce ? '收到重要全量升级推送' : '发现新版本更新'}
+                {isAnyCanary && (
+                  <span className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 text-[11px] font-bold">
+                    内部灰度测试版
+                  </span>
+                )}
+              </h2>
               <p className="text-xs text-blue-100 mt-0.5">
-                已从国内高速通道核验完成，可按需一键更新
+                {isAnyCanary
+                  ? '此版本未勾选全量推送，仅您开启了维护者模式的电脑可见，亲属设备不会收到弹窗'
+                  : '已从国内高速通道核验完成，点击下方按钮即可自动升级'}
               </p>
             </div>
           </div>

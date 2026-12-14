@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   updateRepo: 'histurelinker/sd-bianzhi-radar',
   customMirrorBase: '',
   githubPublishToken: '',
+  projectRoot: 'E:\\开发项目\\sd-bianzhi-radar',
   aiEnabled: false,
   aiBaseUrl: 'https://api.deepseek.com/v1',
   aiApiKey: '',

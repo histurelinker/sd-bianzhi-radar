@@ -149,6 +149,7 @@ export interface AppSettings {
   updateRepo: string;                 // e.g. "histurelinker/sd-bianzhi-radar"
   customMirrorBase: string;           // 可选自定义国内镜像/Cloudflare 域名
   githubPublishToken: string;         // 维护者一键发布可选 Token（平时留空用本机 gh）
+  projectRoot: string;                // 维护者本机工程目录（供软件内一键打包发版使用）
   aiEnabled: boolean;                 // 可选免费大模型疑难公告增强
   aiBaseUrl: string;
   aiApiKey: string;
@@ -164,6 +165,9 @@ export interface RulesUpdateInfo {
   downloadUrls: string[];
   sha256: string;
   sourceCount: number;
+  rolloutAll: boolean;
+  forceUpdate: boolean;
+  isCanaryPreview?: boolean;
   mirrorUsed?: string;
 }
 
@@ -177,7 +181,23 @@ export interface AppUpdateInfo {
   installerFileName: string;
   sha256: string;
   sizeBytes?: number;
+  rolloutAll: boolean;
+  forceUpdate: boolean;
+  isCanaryPreview?: boolean;
   mirrorUsed?: string;
+}
+
+export interface PublishRulesOptions {
+  changelog: string;
+  rolloutAll: boolean;
+  forceUpdate?: boolean;
+}
+
+export interface PublishAppOptions {
+  nextVersion: string;
+  changelog: string;
+  rolloutAll: boolean;
+  forceUpdate?: boolean;
 }
 
 export interface UpdateDownloadProgress {

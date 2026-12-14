@@ -5,14 +5,24 @@ import {
   Edit3,
   Plus,
   RefreshCw,
+  Rocket,
   Send,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { CmsAdapterType, RulesBundle, SourceConfig, SourceHealth, SourceLayer } from '@shared/types';
+import {
+  CmsAdapterType,
+  PublishAppOptions,
+  PublishRulesOptions,
+  RulesBundle,
+  SourceConfig,
+  SourceHealth,
+  SourceLayer,
+} from '@shared/types';
 import { ALL_CITIES, LAYER_LABELS } from '@shared/shandong-regions';
 
 interface Props {
+  appVersion: string;
   bundle: RulesBundle | null;
   healthList: SourceHealth[];
   onTestSingle: (sourceId: string) => void;
@@ -20,7 +30,8 @@ interface Props {
   onDeleteSource: (sourceId: string) => Promise<void>;
   onExportLocal: () => Promise<void>;
   onImportLocal: () => Promise<void>;
-  onPublishRules: (changelog: string) => Promise<void>;
+  onPublishRules: (opts: PublishRulesOptions) => Promise<void>;
+  onPublishApp: (opts: PublishAppOptions) => Promise<void>;
 }
 
 const EMPTY_FORM: SourceConfig = {
@@ -35,7 +46,14 @@ const EMPTY_FORM: SourceConfig = {
   priority: 2,
 };
 
+function suggestNextPatch(ver: string): string {
+  const parts = ver.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  if (parts.length < 3) return '1.0.2';
+  return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+}
+
 export const MaintainerPanel: React.FC<Props> = ({
+  appVersion,
   bundle,
   healthList,
   onTestSingle,
@@ -44,13 +62,26 @@ export const MaintainerPanel: React.FC<Props> = ({
   onExportLocal,
   onImportLocal,
   onPublishRules,
+  onPublishApp,
 }) => {
   const [layerFilter, setLayerFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [kw, setKw] = useState('');
   const [editing, setEditing] = useState<SourceConfig | null>(null);
+
+  // 规则热更新发布选项（含是否全量推送开关）
   const [changelog, setChangelog] = useState('');
+  const [rulesRolloutAll, setRulesRolloutAll] = useState(true);
+  const [rulesForce, setRulesForce] = useState(false);
   const [publishing, setPublishing] = useState(false);
+
+  // 软件本体一键打包发布选项（含是否全量推送开关，零命令行！）
+  const [nextAppVersion, setNextAppVersion] = useState(() => suggestNextPatch(appVersion));
+  const [appChangelog, setAppChangelog] = useState('');
+  const [appRolloutAll, setAppRolloutAll] = useState(true);
+  const [appForce, setAppForce] = useState(false);
+  const [publishingApp, setPublishingApp] = useState(false);
+
   const [notice, setNotice] = useState('');
 
   const healthMap = useMemo(() => {
@@ -110,13 +141,46 @@ export const MaintainerPanel: React.FC<Props> = ({
     setPublishing(true);
     setNotice('');
     try {
-      await onPublishRules(msg);
+      await onPublishRules({
+        changelog: msg,
+        rolloutAll: rulesRolloutAll,
+        forceUpdate: rulesForce,
+      });
       setChangelog('');
-      setNotice('规则热更新已成功发布！其他已安装的亲属电脑打开软件或自动巡检时将立刻弹窗提示更新。');
+      setNotice(
+        rulesRolloutAll
+          ? '规则热更新已【全量推送】上线！所有已安装的亲属电脑打开软件或自动巡检时将立刻弹窗提示更新。'
+          : '规则热更新已按【仅内部灰度】发布，目前只有维护者设备可见，未推送给亲属。'
+      );
     } catch (e) {
       setNotice(`发布失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const handlePublishApp = async () => {
+    const msg = appChangelog.trim() || `齐鲁编制雷达 v${nextAppVersion} 功能升级`;
+    setPublishingApp(true);
+    setNotice('正在后台自动编译、打包 Windows 安装包并上传至云端更新通道（约需 2~3 分钟，请勿关闭软件）...');
+    try {
+      await onPublishApp({
+        nextVersion: nextAppVersion,
+        changelog: msg,
+        rolloutAll: appRolloutAll,
+        forceUpdate: appForce,
+      });
+      setAppChangelog('');
+      setNextAppVersion(suggestNextPatch(nextAppVersion));
+      setNotice(
+        appRolloutAll
+          ? `软件新版 v${nextAppVersion} 已【全量推送】上线！所有已安装本软件的电脑下次打开都会自动弹窗提示升级。`
+          : `软件新版 v${nextAppVersion} 已按【仅内部灰度】发布，仅维护者设备可测，不会打扰亲属。`
+      );
+    } catch (e) {
+      setNotice(`软件发版失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setPublishingApp(false);
     }
   };
 
@@ -159,23 +223,104 @@ export const MaintainerPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-white/15">
-          <input
-            value={changelog}
-            onChange={(e) => setChangelog(e.target.value)}
-            placeholder="填写本次规则更新说明（例如：修复日照人社局网址、新增烟台某医院招聘页）"
-            className="flex-1 rounded-xl bg-white/10 border border-white/20 px-3.5 py-2 text-xs text-white placeholder:text-slate-300 focus:outline-none focus:bg-white/15"
-          />
-          <button
-            disabled={publishing}
-            onClick={handlePublish}
-            className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-emerald-700 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            {publishing ? '正在推送至云端更新源...' : '一键发布规则热更新（自动通知所有设备）'}
-          </button>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-white/15">
+          {/* 卡片 1：规则库秒级热更新 */}
+          <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-2.5">
+            <div className="text-xs font-bold text-emerald-300">① 发布「网址规则库」秒级热更新（免重启生效）</div>
+            <input
+              value={changelog}
+              onChange={(e) => setChangelog(e.target.value)}
+              placeholder="更新说明（如：修复日照人社局网址、新增某三甲医院）"
+              className="w-full rounded-lg bg-white/10 border border-white/20 px-3 py-1.5 text-xs text-white placeholder:text-slate-300 focus:outline-none focus:bg-white/15"
+            />
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-200">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={rulesRolloutAll}
+                  onChange={(e) => setRulesRolloutAll(e.target.checked)}
+                  className="rounded"
+                />
+                全量升级推送（选了就给全部已安装设备推送）
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rulesForce}
+                  disabled={!rulesRolloutAll}
+                  onChange={(e) => setRulesForce(e.target.checked)}
+                  className="rounded"
+                />
+                标注为重要必升
+              </label>
+            </div>
+            <button
+              disabled={publishing || publishingApp}
+              onClick={handlePublish}
+              className="w-full py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:bg-emerald-800 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {publishing
+                ? '正在推送规则热更新...'
+                : rulesRolloutAll
+                ? '一键发布规则热更新（全员推送）'
+                : '仅发灰度预览（不推给亲属）'}
+            </button>
+          </div>
+
+          {/* 卡片 2：软件本体一键打包升级（零命令行） */}
+          <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-2.5">
+            <div className="text-xs font-bold text-sky-300">② 一键打包并发布「软件本体」升级（免命令行）</div>
+            <div className="flex gap-2">
+              <input
+                value={nextAppVersion}
+                onChange={(e) => setNextAppVersion(e.target.value)}
+                placeholder="新版本号 如 1.0.2"
+                className="w-28 rounded-lg bg-white/10 border border-white/20 px-2.5 py-1.5 text-xs font-mono text-white placeholder:text-slate-300 focus:outline-none"
+              />
+              <input
+                value={appChangelog}
+                onChange={(e) => setAppChangelog(e.target.value)}
+                placeholder="本次软件升级说明（将直接展示在亲属弹窗里）"
+                className="flex-1 rounded-lg bg-white/10 border border-white/20 px-3 py-1.5 text-xs text-white placeholder:text-slate-300 focus:outline-none"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-200">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={appRolloutAll}
+                  onChange={(e) => setAppRolloutAll(e.target.checked)}
+                  className="rounded"
+                />
+                全量升级推送（选了就给全部已安装设备推送）
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={appForce}
+                  disabled={!appRolloutAll}
+                  onChange={(e) => setAppForce(e.target.checked)}
+                  className="rounded"
+                />
+                标注为重要必升
+              </label>
+            </div>
+            <button
+              disabled={publishing || publishingApp}
+              onClick={handlePublishApp}
+              className="w-full py-2 rounded-lg bg-sky-400 hover:bg-sky-300 disabled:bg-sky-800 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Rocket className="w-3.5 h-3.5" />
+              {publishingApp
+                ? '正在自动打包并上传新版本...'
+                : appRolloutAll
+                ? `一键发布 v${nextAppVersion} 软件升级（全员推送）`
+                : `一键发布 v${nextAppVersion} 灰度预览版`}
+            </button>
+          </div>
         </div>
-        {notice && <div className="text-xs text-amber-200 bg-black/25 rounded-lg px-3 py-2">{notice}</div>}
+        {notice && <div className="text-xs text-amber-200 bg-black/30 rounded-lg px-3 py-2 whitespace-pre-wrap">{notice}</div>}
       </div>
 
       {/* 筛选栏 */}

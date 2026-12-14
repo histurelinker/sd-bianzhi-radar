@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-const changelog = process.argv.slice(2).join(' ').trim() || '更新全山东招聘官网规则库';
+const args = process.argv.slice(2);
+const noPush = args.includes('--no-push');
+const rolloutAll = !args.includes('--canary');
+const forceUpdate = args.includes('--force');
+const changelog = args.filter((a) => !a.startsWith('--')).join(' ').trim() || '更新全山东招聘官网规则库';
 const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
 const manifestPath = path.join(ROOT, 'updates', 'rules-manifest.json');
 
@@ -38,14 +42,18 @@ const manifest = {
   sourceCount: bundle.sources.length,
   sha256,
   bundlePath: 'resources/rules-bundle.json',
+  rolloutAll,
+  forceUpdate,
 };
 
 fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
 
-console.log(`规则库清单已生成：v${manifest.version} (共 ${manifest.sourceCount} 个站点, SHA-256: ${sha256.slice(0, 12)}...)`);
+console.log(
+  `规则库清单已生成：v${manifest.version} (共 ${manifest.sourceCount} 个站点, 全量推送=${rolloutAll}, 强提醒=${forceUpdate}, SHA-256: ${sha256.slice(0, 12)}...)`
+);
 
-if (!process.argv.includes('--no-push')) {
+if (!noPush) {
   execSync('git add resources/rules-bundle.json updates/rules-manifest.json', { cwd: ROOT, stdio: 'inherit' });
   execSync(`git commit -m "rules: v${manifest.version} ${changelog.replace(/"/g, '')}"`, { cwd: ROOT, stdio: 'inherit' });
   execSync('git push origin main', { cwd: ROOT, stdio: 'inherit' });

@@ -56,6 +56,7 @@ const INITIAL_SETTINGS: AppSettings = {
   updateRepo: 'histurelinker/sd-bianzhi-radar',
   customMirrorBase: '',
   githubPublishToken: '',
+  projectRoot: 'E:\\开发项目\\sd-bianzhi-radar',
   aiEnabled: false,
   aiBaseUrl: 'https://api.deepseek.com/v1',
   aiApiKey: '',
@@ -394,6 +395,7 @@ export default function App() {
       ) : nav === 'maintainer' ? (
         <div className="flex-1 overflow-y-auto">
           <MaintainerPanel
+            appVersion={meta.appVersion}
             bundle={bundle}
             healthList={healthList}
             onTestSingle={(sid) => void window.radarApi.startCrawl({ mode: 'single', singleSourceId: sid })}
@@ -418,10 +420,23 @@ export default function App() {
                 showToast(`已导入规则库 v${res.version}（共 ${res.sourceCount} 个站点）`);
               }
             }}
-            onPublishRules={async (msg: string) => {
-              const res = await window.radarApi.publishRulesUpdate(msg);
+            onPublishRules={async (opts) => {
+              const res = await window.radarApi.publishRulesUpdate(opts);
               await reloadData();
-              showToast(`规则热更新 v${res.version} 已发布上线！`);
+              showToast(
+                res.rolloutAll
+                  ? `规则热更新 v${res.version} 已全量推送给所有设备！`
+                  : `规则灰度版 v${res.version} 已发布（仅维护者设备可见）`
+              );
+            }}
+            onPublishApp={async (opts) => {
+              const res = await window.radarApi.publishAppUpdate(opts);
+              await reloadData();
+              showToast(
+                res.rolloutAll
+                  ? `软件新版 v${res.version} 已全量推送给所有设备！`
+                  : `软件灰度版 v${res.version} 已发布（仅维护者设备可见）`
+              );
             }}
           />
         </div>
