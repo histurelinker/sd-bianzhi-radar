@@ -88,13 +88,35 @@ if (!noPush) {
   if (portableFile) uploadArgs.push(path.join(releaseDir, portableFile));
 
   const tag = `v${version}`;
-  const filesQuoted = uploadArgs.map((f) => `"${f}"`).join(' ');
   try {
     execSync(`gh release view ${tag}`, { cwd: ROOT, stdio: 'ignore' });
-    execSync(`gh release upload ${tag} ${filesQuoted} --clobber`, { cwd: ROOT, stdio: 'inherit' });
   } catch {
     execSync(
-      `gh release create ${tag} ${filesQuoted} --title "齐鲁编制雷达 ${tag}" --notes "${changelog.replace(/"/g, '\\"')}"`,
+      `gh release create ${tag} --title "齐鲁编制雷达 ${tag}" --notes "${changelog.replace(/"/g, '\\"')}"`,
+      { cwd: ROOT, stdio: 'inherit' }
+    );
+  }
+
+  // 使用 HTTP/1.1 上传 Release 资产，避免大文件在 HTTP/2 代理下卡顿
+  const relMeta = JSON.parse(
+    execSync(`gh api repos/histurelinker/sd-bianzhi-radar/releases/tags/${tag}`, { cwd: ROOT, encoding: 'utf-8' })
+  );
+  const uploadBase = String(relMeta.upload_url).replace('{?name,label}', '');
+  const token = execSync('gh auth token', { cwd: ROOT, encoding: 'utf-8' }).trim();
+  const existingAssets = relMeta.assets || [];
+
+  for (const filePath of uploadArgs) {
+    const fileName = path.basename(filePath);
+    const dup = existingAssets.find((a) => a.name === fileName);
+    if (dup) {
+      execSync(`gh api -X DELETE repos/histurelinker/sd-bianzhi-radar/releases/assets/${dup.id}`, {
+        cwd: ROOT,
+        stdio: 'ignore',
+      });
+    }
+    console.log(`正在上传 ${fileName}...`);
+    execSync(
+      `curl.exe -fS --http1.1 -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/octet-stream" --data-binary "@${filePath}" "${uploadBase}?name=${encodeURIComponent(fileName)}" -o NUL`,
       { cwd: ROOT, stdio: 'inherit' }
     );
   }
