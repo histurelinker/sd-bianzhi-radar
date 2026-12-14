@@ -1,11 +1,11 @@
 {
-  "version": "1.0.2",
-  "publishedAt": "2026-12-14T15:41:59.682Z",
-  "changelog": "v1.0.2 重要稳定性修复：彻底根治部分政府/医院官网返回不规范中文响应头引发的弹窗报错、修复双开/关闭时 Database closed 竞态、新增自适应网络加速提速 5~10 倍",
-  "installerFileName": "QiluBianzhiRadar-Setup-1.0.2-x64.exe",
-  "sha256": "00d3990e1b187f93456696e5f0ab0b59ba4510db80dd007d53065c2851229505",
-  "sizeBytes": 106007278,
-  "releaseTag": "v1.0.2",
+  "version": "1.1.0",
+  "publishedAt": "2026-12-14T19:13:26.580Z",
+  "changelog": "新增个人报考条件智能筛选与后台自动拆解Excel/Word/PDF岗位表，支持教育部专业大类防误杀匹配、列表红绿灯隐藏不符合并可随时复查、抽屉直看匹配岗位行、可选AI逐条复核及双表导出，并修复超90天旧帖复活与新闻噪音",
+  "installerFileName": "QiluBianzhiRadar-Setup-1.1.0-x64.exe",
+  "sha256": "0064c4b5088811eb27c062fd4212f59974142eb17e0c6134b0b73ef5b612c2b9",
+  "sizeBytes": 108270861,
+  "releaseTag": "v1.1.0",
   "rolloutAll": true,
-  "forceUpdate": true
+  "forceUpdate": false
 }
