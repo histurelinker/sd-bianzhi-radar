@@ -1,7 +1,7 @@
 {
-  "version": "1.2.0",
-  "publishedAt": "2026-12-15T05:32:40.227Z",
-  "changelog": "升级全新轻量秒更引擎：以后日常更新只需下载约 0.2~0.5 MB 小包（后台静默备好，点一下 1 秒重启切换，不再弹安装向导且支持异常自动回退）；彻底解决旧缓存导致的反复跳版本升级，一步直达最新版；同步瘦身完整安装包并合并网址库更新按钮",
+  "version": "1.2.1",
+  "publishedAt": "2026-12-15T07:26:29.898Z",
+  "changelog": "深层筛选引擎与岗位表解析升级：剔除保安/院长/博士/经验岗误推，救回误杀校招，支持五档分层与所见即所得导出",
   "installerFileName": "QiluBianzhiRadar-Setup-1.2.0-x64.exe",
   "installerVersion": "1.2.0",
   "sha256": "f1bd547f85d67f56a7f7746e899949b054d089477666cb69e6f04f7e309214b8",
@@ -9,12 +9,12 @@
   "releaseTag": "v1.2.0",
   "runtimeCompat": 1,
   "hotPatch": {
-    "version": "1.2.0",
+    "version": "1.2.1",
     "runtimeCompat": 1,
-    "fileName": "QiluBianzhiRadar-Patch-1.2.0.json.gz",
-    "releaseTag": "v1.2.0",
-    "sha256": "55b60022535b30af6e899dca34f1db3fdbe7a0bd6b13b3f2d1716c79daef115a",
-    "sizeBytes": 236469,
+    "fileName": "QiluBianzhiRadar-Patch-1.2.1.json.gz",
+    "releaseTag": "v1.2.1",
+    "sha256": "b3ec82553ee1fc3d69998cad4c67fd564c9d07d5549c9fb7033776472642c6b8",
+    "sizeBytes": 267614,
     "rulesVersion": "2026.12.14.1"
   },
   "rolloutAll": true,
