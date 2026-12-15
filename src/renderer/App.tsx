@@ -240,7 +240,9 @@ export default function App() {
       if (au) setAppUpdate(au);
       const hasNew = Boolean(ru?.hasUpdate || au?.hasUpdate);
       if (!hasNew) return;
-      const verKey = `${au?.hasUpdate ? au.latestVersion : ''}|${ru?.hasUpdate ? ru.latestVersion : ''}`;
+      const verKey = au?.hasUpdate
+        ? `app:${au.latestVersion}`
+        : `rules:${ru?.hasUpdate ? ru.latestVersion : ''}`;
       if (forceOpen || dismissedKeyRef.current !== verKey) {
         setUpdateModalOpen(true);
       }
@@ -541,7 +543,9 @@ export default function App() {
               className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 text-xs font-bold flex items-center gap-1.5 animate-pulse cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-              有新版本可更新
+              {appUpdate?.hasUpdate && appUpdate.stagedReady
+                ? `重启升至 v${appUpdate.latestVersion}`
+                : '有新版本可更新'}
             </button>
           ) : (
             <button
@@ -1281,7 +1285,9 @@ export default function App() {
         progress={updateProgress}
         busy={updatingBusy}
         onClose={() => {
-          dismissedKeyRef.current = `${appUpdate?.hasUpdate ? appUpdate.latestVersion : ''}|${rulesUpdate?.hasUpdate ? rulesUpdate.latestVersion : ''}`;
+          dismissedKeyRef.current = appUpdate?.hasUpdate
+            ? `app:${appUpdate.latestVersion}`
+            : `rules:${rulesUpdate?.hasUpdate ? rulesUpdate.latestVersion : ''}`;
           setUpdateModalOpen(false);
           setUpdateProgress(null);
         }}

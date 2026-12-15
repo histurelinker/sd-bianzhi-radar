@@ -1,6 +1,9 @@
 appId: com.histurelinker.sdbianzhiradar
 productName: 齐鲁编制雷达
 copyright: Copyright © 2026 齐鲁编制雷达
+electronLanguages:
+  - zh-CN
+  - en-US
 directories:
   output: release
   buildResources: build
@@ -9,12 +12,22 @@ files:
   - dist-electron/main/**/*
   - dist-electron/preload/**/*
   - dist-electron/shared/**/*
+  - "!dist-electron/**/*.map"
   - resources/**/*
   - package.json
   - node_modules/**/*
-  - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
-  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme,LICENSE,license,*.md}"
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples,docs}"
   - "!node_modules/**/*.map"
+  - "!node_modules/sql.js/dist/!(sql-wasm.js)"
+  - "!node_modules/pdf-parse/test/**/*"
+  - "!node_modules/pdf-parse/lib/pdf.js/v1.9.426/**/*"
+  - "!node_modules/pdf-parse/lib/pdf.js/v1.10.88/**/*"
+  - "!node_modules/pdf-parse/lib/pdf.js/v2.0.550/**/*"
+  - "!node_modules/xlsx/dist/!(cpexcel.js)"
+  - "!node_modules/xlsx/xlsx.mjs"
+  - "!node_modules/xlsx/types/**/*"
+  - "!node_modules/xlsx/bin/**/*"
 extraResources:
   - from: resources/rules-bundle.json
     to: rules-bundle.json
@@ -23,9 +36,6 @@ extraResources:
 win:
   target:
     - target: nsis
-      arch:
-        - x64
-    - target: portable
       arch:
         - x64
   icon: build/icon.ico
@@ -45,6 +55,4 @@ nsis:
 portable:
   artifactName: "QiluBianzhiRadar-Portable-${version}-${arch}.${ext}"
 asar: true
-asarUnpack:
-  - "**/sql-wasm.wasm"
-compression: normal
+compression: maximum

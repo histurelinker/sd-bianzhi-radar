@@ -21,6 +21,9 @@ import {
 export interface RadarBridgeApi {
   getMeta: () => Promise<{
     appVersion: string;
+    builtinAppVersion?: string;
+    isHotLoaded?: boolean;
+    runtimeCompat?: number;
     rulesVersion: string;
     rulesUpdatedAt: string;
     rulesChangelog: string;
@@ -67,7 +70,9 @@ export interface RadarBridgeApi {
     appError: string | null;
   }>;
   applyRulesUpdate: (info: RulesUpdateInfo) => Promise<{ version: string; sourceCount: number }>;
-  installAppUpdate: (info: AppUpdateInfo) => Promise<{ started: boolean; installerPath: string }>;
+  installAppUpdate: (
+    info: AppUpdateInfo
+  ) => Promise<{ started: boolean; mode?: 'hot_patch' | 'full_installer'; installerPath: string }>;
   publishRulesUpdate: (
     opts: PublishRulesOptions
   ) => Promise<{ version: string; sha256: string; rolloutAll: boolean }>;

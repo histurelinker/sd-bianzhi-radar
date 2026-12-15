@@ -57,14 +57,18 @@ if (!noPush) {
   execSync('git add resources/rules-bundle.json updates/rules-manifest.json', { cwd: ROOT, stdio: 'inherit' });
   execSync(`git commit -m "rules: v${manifest.version} ${changelog.replace(/"/g, '')}"`, { cwd: ROOT, stdio: 'inherit' });
   execSync('git push origin main', { cwd: ROOT, stdio: 'inherit' });
-  for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
-    try {
-      execSync(`curl.exe -sS -m 10 "https://purge.jsdelivr.net/gh/histurelinker/sd-bianzhi-radar@main/${rel}" -o NUL`, {
-        cwd: ROOT,
-        stdio: 'ignore',
-      });
-    } catch {
-      // ignore
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
+      const purgeUrl = `https://purge.jsdelivr.net/gh/histurelinker/sd-bianzhi-radar@main/${rel}`;
+      try {
+        await fetch(purgeUrl, { signal: AbortSignal.timeout(8000) });
+      } catch {
+        try {
+          execSync(`curl.exe -sS -m 10 "${purgeUrl}" -o NUL`, { cwd: ROOT, stdio: 'ignore' });
+        } catch {
+          // ignore
+        }
+      }
     }
   }
   console.log('已推送至 GitHub 并刷新 CDN 缓存！所有已安装的亲属电脑下次检测更新时将立即弹出热更新提示。');

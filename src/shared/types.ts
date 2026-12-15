@@ -297,12 +297,33 @@ export interface RulesUpdateInfo {
   mirrorUsed?: string;
 }
 
+export interface HotPatchMeta {
+  version: string;
+  runtimeCompat: number;
+  fileName: string;
+  releaseTag?: string;
+  sha256: string;
+  sizeBytes?: number;
+  rulesVersion?: string;
+}
+
 export interface AppUpdateInfo {
   hasUpdate: boolean;
   currentVersion: string;
   latestVersion: string;
   changelog: string;
   publishedAt: string;
+  /** 'hot_patch' = 约 0.3~0.5 MB 轻量代码秒更；'full_installer' = 约 60 MB 完整安装程序 */
+  updateMode: 'hot_patch' | 'full_installer';
+  /** 轻量热更包是否已在后台静默预下载并校验就绪（点一下 1 秒重启生效） */
+  stagedReady?: boolean;
+  /** 轻量热更包候选下载地址 */
+  patchUrls?: string[];
+  patchFileName?: string;
+  patchSha256?: string;
+  patchSizeBytes?: number;
+  runtimeCompat?: number;
+  includedRulesVersion?: string;
   installerUrls: string[];
   installerFileName: string;
   sha256: string;
@@ -324,6 +345,8 @@ export interface PublishAppOptions {
   changelog: string;
   rolloutAll: boolean;
   forceUpdate?: boolean;
+  /** false（默认）= 极速只发约 0.3~0.5 MB 轻量热更包；true = 同步重打完整安装程序 */
+  includeFullInstaller?: boolean;
 }
 
 export interface UpdateDownloadProgress {
@@ -332,7 +355,7 @@ export interface UpdateDownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
   mirrorUrl: string;
-  stage: 'downloading' | 'verifying' | 'installing' | 'done' | 'error';
+  stage: 'downloading' | 'verifying' | 'staged' | 'installing' | 'done' | 'error';
   message: string;
 }
 

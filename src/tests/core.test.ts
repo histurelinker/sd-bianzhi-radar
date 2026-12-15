@@ -24,9 +24,20 @@ import {
   extractHtmlPositionTables,
   parseExcelBuffer,
 } from '../main/parser/attachments';
+import zlib from 'node:zlib';
 import { compareDotVersions, RulesManager, sha256Buffer } from '../main/rules-manager';
 import { RadarDatabase } from '../main/storage/db';
-import { buildMirrorCandidateUrls, evaluateRolloutVisibility } from '../main/updater/hot-updater';
+import {
+  HotAppManager,
+  HotAppPatchArchive,
+  RUNTIME_COMPAT_VERSION,
+} from '../main/updater/hot-app-manager';
+import {
+  buildManifestMirrorTiers,
+  buildMirrorCandidateUrls,
+  evaluateRolloutVisibility,
+  fetchJsonTieredWithMirrors,
+} from '../main/updater/hot-updater';
 
 test('行政区划与五层规则库完整性：精准涵盖16地市、136区县、无重名ID', () => {
   assert.equal(SHANDONG_REGIONS.length, 16);
@@ -644,4 +655,147 @@ test('个人职称筛选：精准挡掉正高/副高/中级岗位，兼容“博
   assert.equal(relaxReq.minTitle, null);
   assert.equal(relaxReq.maxAge, 35);
   assert.equal(relaxReq.maxAgeAssociateSenior, 45);
+});
+
+test('分层无缓存查版选路：彻底隔离旧缓存 jsDelivr，多实时源取最高版本，全挂时才降级兜底', async () => {
+  const tiers = buildManifestMirrorTiers(
+    'histurelinker/sd-bianzhi-radar',
+    'updates/app-manifest.json',
+    '',
+    'app-manifest.json'
+  );
+  assert.ok(tiers.realtimeUrls.length >= 4);
+  assert.ok(
+    tiers.realtimeUrls.every((u) => !u.includes('jsdelivr.net')),
+    '第一梯队实时线路严禁混入带长缓存的 jsDelivr'
+  );
+  assert.ok(tiers.fallbackUrls.some((u) => u.includes('cdn.jsdelivr.net')));
+
+  // 场景 1：jsDelivr 即使 1ms 秒回旧版 v1.1.1，只要实时源可用就绝不被触碰，并取多条实时源中的最高版 v1.2.5
+  let fallbackTouched = false;
+  const res1 = await fetchJsonTieredWithMirrors<{ version: string; publishedAt?: string }>(
+    ['https://rt-stale.test/m.json', 'https://rt-latest.test/m.json'],
+    ['https://cdn.jsdelivr.net/stale.json'],
+    2000,
+    async (url) => {
+      if (url.includes('jsdelivr')) {
+        fallbackTouched = true;
+        return { version: '1.1.1' };
+      }
+      if (url.includes('rt-stale')) {
+        return { version: '1.2.1' };
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return { version: '1.2.5' };
+    },
+    300
+  );
+  assert.equal(fallbackTouched, false);
+  assert.equal(res1.data.version, '1.2.5');
+
+  // 场景 2：当所有第一梯队实时源均失败时，自动降级到第二梯队兜底
+  const res2 = await fetchJsonTieredWithMirrors<{ version: string }>(
+    ['https://rt-down-1.test/m.json', 'https://rt-down-2.test/m.json'],
+    ['https://cdn.jsdelivr.net/fallback.json'],
+    1000,
+    async (url) => {
+      if (url.includes('rt-down')) throw new Error('network error');
+      return { version: '1.2.0' };
+    },
+    100
+  );
+  assert.equal(res2.data.version, '1.2.0');
+});
+
+test('三层轻量热更管理器：校验解包、路径穿越拦截、崩溃2次自动拉黑回滚与大版本覆盖清理', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-hotapp-test-'));
+  const shellDir = path.join(tmpDir, 'shell');
+  const builtinRules = path.resolve(__dirname, '..', '..', 'resources', 'rules-bundle.json');
+  fs.mkdirSync(shellDir, { recursive: true });
+
+  const makeGzPatch = (
+    ver: string,
+    compat = RUNTIME_COMPAT_VERSION,
+    extraFiles?: Record<string, { encoding: 'utf8' | 'base64'; content: string }>
+  ): { buf: Buffer; sha: string } => {
+    const archive: HotAppPatchArchive = {
+      format: 'radar-hot-patch-v1',
+      version: ver,
+      runtimeCompat: compat,
+      builtAt: new Date().toISOString(),
+      rulesVersion: '2026.12.15.9',
+      files: {
+        'dist-electron/main/app-main.js': { encoding: 'utf8', content: 'exports.startRadarApp = () => {};' },
+        'dist-electron/preload/index.js': { encoding: 'utf8', content: '// preload' },
+        'dist-renderer/index.html': { encoding: 'utf8', content: '<html><body>ok</body></html>' },
+        'resources/rules-bundle.json': { encoding: 'utf8', content: fs.readFileSync(builtinRules, 'utf-8') },
+        ...(extraFiles || {}),
+      },
+    };
+    const buf = zlib.gzipSync(Buffer.from(JSON.stringify(archive), 'utf-8'), { level: 9 });
+    return { buf, sha: sha256Buffer(buf) };
+  };
+
+  try {
+    const userData = path.join(tmpDir, 'userdata');
+    const mgr = new HotAppManager(userData, '1.2.0', RUNTIME_COMPAT_VERSION);
+
+    // 1. 校验失败、底座不兼容、路径穿越必须全部被拒绝
+    const badPatch = makeGzPatch('1.2.1');
+    assert.throws(() => mgr.stagePatchArchive(badPatch.buf, '0000deadbeef', '1.2.1'));
+
+    const incompatPatch = makeGzPatch('1.2.1', RUNTIME_COMPAT_VERSION + 1);
+    assert.throws(() => mgr.stagePatchArchive(incompatPatch.buf, incompatPatch.sha, '1.2.1'));
+
+    const traversalPatch = makeGzPatch('1.2.1', RUNTIME_COMPAT_VERSION, {
+      '../escape.js': { encoding: 'utf8', content: 'bad' },
+    });
+    assert.throws(() => mgr.stagePatchArchive(traversalPatch.buf, traversalPatch.sha, '1.2.1'));
+
+    // 2. 正常解包预置 v1.2.1，模拟连续 2 次启动均未确认健康 -> 第 3 次自动拉黑并回退内置版 1.2.0
+    const p121 = makeGzPatch('1.2.1');
+    mgr.stagePatchArchive(p121.buf, p121.sha, '1.2.1');
+    assert.equal(mgr.getStagedPendingVersion(), '1.2.1');
+
+    const boot1 = mgr.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot1.isHotLoaded, true);
+    assert.equal(boot1.version, '1.2.1');
+    assert.equal(boot1.isTrial, true);
+
+    const boot2 = mgr.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot2.isHotLoaded, true);
+    assert.equal(boot2.version, '1.2.1');
+
+    const boot3 = mgr.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot3.isHotLoaded, false);
+    assert.equal(boot3.version, '1.2.0');
+    assert.equal(mgr.isBadVersion('1.2.1'), true);
+
+    // 3. 预置 v1.2.2 并正常确认健康转正
+    const p122 = makeGzPatch('1.2.2');
+    mgr.stagePatchArchive(p122.buf, p122.sha, '1.2.2');
+    const boot122 = mgr.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot122.version, '1.2.2');
+    mgr.confirmBootHealthy('1.2.2', true);
+    assert.equal(mgr.readState().activeVersion, '1.2.2');
+    assert.equal(mgr.readState().lastGoodVersion, '1.2.2');
+
+    // 4. 再预置 v1.2.3，模拟启动同步抛错 -> 立即回滚到上一个稳定热更版 v1.2.2
+    const p123 = makeGzPatch('1.2.3');
+    mgr.stagePatchArchive(p123.buf, p123.sha, '1.2.3');
+    const boot123 = mgr.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot123.version, '1.2.3');
+    const fb = mgr.markFailedAndGetFallback('1.2.3', shellDir, builtinRules);
+    assert.equal(fb.isHotLoaded, true);
+    assert.equal(fb.version, '1.2.2');
+    assert.equal(mgr.isBadVersion('1.2.3'), true);
+
+    // 5. 当用户安装更新的完整安装包 v1.3.0 时，自动淘汰旧热更 v1.2.2 并启用内置 v1.3.0
+    const mgr130 = new HotAppManager(userData, '1.3.0', RUNTIME_COMPAT_VERSION);
+    const boot130 = mgr130.resolveBootTarget(shellDir, builtinRules);
+    assert.equal(boot130.isHotLoaded, false);
+    assert.equal(boot130.version, '1.3.0');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

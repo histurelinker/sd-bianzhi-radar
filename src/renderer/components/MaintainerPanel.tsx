@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Download,
@@ -75,12 +75,17 @@ export const MaintainerPanel: React.FC<Props> = ({
   const [rulesForce, setRulesForce] = useState(false);
   const [publishing, setPublishing] = useState(false);
 
-  // 软件本体一键打包发布选项（含是否全量推送开关，零命令行！）
+  // 软件新版一键发布选项（默认极速只发约 0.3 MB 轻量热更包，10 秒上线；需要时可勾选重打完整安装包）
   const [nextAppVersion, setNextAppVersion] = useState(() => suggestNextPatch(appVersion));
   const [appChangelog, setAppChangelog] = useState('');
   const [appRolloutAll, setAppRolloutAll] = useState(true);
   const [appForce, setAppForce] = useState(false);
+  const [includeFullInstaller, setIncludeFullInstaller] = useState(false);
   const [publishingApp, setPublishingApp] = useState(false);
+
+  useEffect(() => {
+    setNextAppVersion(suggestNextPatch(appVersion));
+  }, [appVersion]);
 
   const [notice, setNotice] = useState('');
 
@@ -162,19 +167,24 @@ export const MaintainerPanel: React.FC<Props> = ({
   const handlePublishApp = async () => {
     const msg = appChangelog.trim() || `齐鲁编制雷达 v${nextAppVersion} 功能升级`;
     setPublishingApp(true);
-    setNotice('正在后台自动编译、打包 Windows 安装包并上传至云端更新通道（约需 2~3 分钟，请勿关闭软件）...');
+    setNotice(
+      includeFullInstaller
+        ? '正在后台编译并打包瘦身完整安装包（约 60 MB）与轻量热更包并上传（约需 1~2 分钟，请勿关闭软件）...'
+        : '正在后台极速编译并发布轻量代码热更包（约 0.3~0.5 MB，约 10 秒完成，请勿关闭软件）...'
+    );
     try {
       await onPublishApp({
         nextVersion: nextAppVersion,
         changelog: msg,
         rolloutAll: appRolloutAll,
         forceUpdate: appForce,
+        includeFullInstaller,
       });
       setAppChangelog('');
       setNextAppVersion(suggestNextPatch(nextAppVersion));
       setNotice(
         appRolloutAll
-          ? `软件新版 v${nextAppVersion} 已【全量推送】上线！所有已安装本软件的电脑下次打开都会自动弹窗提示升级。`
+          ? `软件新版 v${nextAppVersion}（${includeFullInstaller ? '含完整安装包 + 轻量热更' : '极速轻量秒更包'}）已【全量推送】上线！已安装设备会自动在后台静默备好并提示 1 秒重启生效。`
           : `软件新版 v${nextAppVersion} 已按【仅内部灰度】发布，仅维护者设备可测，不会打扰亲属。`
       );
     } catch (e) {
@@ -268,14 +278,16 @@ export const MaintainerPanel: React.FC<Props> = ({
             </button>
           </div>
 
-          {/* 卡片 2：软件本体一键打包升级（零命令行） */}
+          {/* 卡片 2：软件新版一键发布（默认极速 0.3 MB 轻量包，约 10 秒上线） */}
           <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-2.5">
-            <div className="text-xs font-bold text-sky-300">② 一键打包并发布「软件本体」升级（免命令行）</div>
+            <div className="text-xs font-bold text-sky-300">
+              ② 一键发布「软件新版」（默认极速轻量秒更，约 10 秒上线）
+            </div>
             <div className="flex gap-2">
               <input
                 value={nextAppVersion}
                 onChange={(e) => setNextAppVersion(e.target.value)}
-                placeholder="新版本号 如 1.0.2"
+                placeholder="新版本号 如 1.2.1"
                 className="w-28 rounded-lg bg-white/10 border border-white/20 px-2.5 py-1.5 text-xs font-mono text-white placeholder:text-slate-300 focus:outline-none"
               />
               <input
@@ -285,7 +297,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                 className="flex-1 rounded-lg bg-white/10 border border-white/20 px-3 py-1.5 text-xs text-white placeholder:text-slate-300 focus:outline-none"
               />
             </div>
-            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-200">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-200">
               <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-amber-200">
                 <input
                   type="checkbox"
@@ -293,7 +305,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                   onChange={(e) => setAppRolloutAll(e.target.checked)}
                   className="rounded"
                 />
-                全量升级推送（选了就给全部已安装设备推送）
+                全量升级推送
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
@@ -305,6 +317,18 @@ export const MaintainerPanel: React.FC<Props> = ({
                 />
                 标注为重要必升
               </label>
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer text-sky-200"
+                title="平时改页面、改筛选、修抓取逻辑无需勾选；只有升级底层引擎或新增依赖包时才需勾选"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeFullInstaller}
+                  onChange={(e) => setIncludeFullInstaller(e.target.checked)}
+                  className="rounded"
+                />
+                同步重打完整安装包（约 60 MB）
+              </label>
             </div>
             <button
               disabled={publishing || publishingApp}
@@ -313,10 +337,14 @@ export const MaintainerPanel: React.FC<Props> = ({
             >
               <Rocket className="w-3.5 h-3.5" />
               {publishingApp
-                ? '正在自动打包并上传新版本...'
+                ? includeFullInstaller
+                  ? '正在打包并上传完整安装包...'
+                  : '正在极速编译并发布轻量更新...'
                 : appRolloutAll
-                ? `一键发布 v${nextAppVersion} 软件升级（全员推送）`
-                : `一键发布 v${nextAppVersion} 灰度预览版`}
+                ? includeFullInstaller
+                  ? `打包发布 v${nextAppVersion} 完整安装包（全员推送）`
+                  : `极速发布 v${nextAppVersion} 轻量更新（约 10 秒上线）`
+                : `发布 v${nextAppVersion} 灰度预览版`}
             </button>
           </div>
         </div>
