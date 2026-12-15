@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -163,36 +163,89 @@ export default function App() {
     setItems(list);
     setBundle(b);
     setHealthList(h);
-    setSettings(s);
-    setProfile(p);
+    setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
+    setProfile((prev) => (JSON.stringify(prev) === JSON.stringify(p) ? prev : p));
   }, [currentFilter]);
+
+  const reloadDataRef = useRef(reloadData);
+  reloadDataRef.current = reloadData;
+  const autoCheckEnabledRef = useRef(settings.autoCheckUpdateOnStart);
+  autoCheckEnabledRef.current = settings.autoCheckUpdateOnStart;
+  const dismissedKeyRef = useRef<string>('');
+  const lastAutoCheckAtRef = useRef<number>(0);
+
+  const presentUpdateIfNeeded = useCallback(
+    (
+      ru: RulesUpdateInfo | null,
+      au: AppUpdateInfo | null,
+      forceOpen = false
+    ) => {
+      if (ru) setRulesUpdate(ru);
+      if (au) setAppUpdate(au);
+      const hasNew = Boolean(ru?.hasUpdate || au?.hasUpdate);
+      if (!hasNew) return;
+      const verKey = `${au?.hasUpdate ? au.latestVersion : ''}|${ru?.hasUpdate ? ru.latestVersion : ''}`;
+      if (forceOpen || dismissedKeyRef.current !== verKey) {
+        setUpdateModalOpen(true);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void reloadData();
   }, [reloadData]);
 
+  // 常驻事件监听 + 进入界面即刻自动检测 + 切回窗口自动复检（右下角自动弹窗，无需手动点击）
   useEffect(() => {
     const off1 = window.radarApi.onCrawlProgress((p) => setCrawlProg(p));
     const off2 = window.radarApi.onDataUpdated(() => {
-      void reloadData();
+      void reloadDataRef.current();
     });
     const off3 = window.radarApi.onUpdateAvailable(({ rulesUpdate: ru, appUpdate: au }) => {
-      if (ru) setRulesUpdate(ru);
-      if (au) setAppUpdate(au);
-      if (ru?.hasUpdate || au?.hasUpdate) {
-        setUpdateModalOpen(true);
-      }
+      presentUpdateIfNeeded(ru, au, false);
     });
     const off4 = window.radarApi.onUpdateProgress((p) => setUpdateProgress(p));
     const off5 = window.radarApi.onEnrichProgress((ep) => setEnrichProg(ep));
+
+    const runSilentAutoCheck = async (minCooldownMs: number) => {
+      const now = Date.now();
+      if (now - lastAutoCheckAtRef.current < minCooldownMs) return;
+      lastAutoCheckAtRef.current = now;
+      try {
+        const s = await window.radarApi.getSettings();
+        autoCheckEnabledRef.current = s.autoCheckUpdateOnStart;
+        if (!s.autoCheckUpdateOnStart) return;
+        const res = await window.radarApi.checkAllUpdates();
+        presentUpdateIfNeeded(res.rulesUpdate, res.appUpdate, false);
+      } catch {
+        // quiet on background auto-check failure
+      }
+    };
+
+    // 进入主界面 0.8 秒后由前端主动触发一次静默检测，彻底杜绝启动事件竞态漏弹
+    const startupTimer = setTimeout(() => {
+      void runSilentAutoCheck(0);
+    }, 800);
+
+    // 窗口一直挂在后台时，用户切回窗口（距上次检测超 10 分钟）自动复检并在右下角弹窗
+    const onWindowFocus = () => {
+      if (autoCheckEnabledRef.current) {
+        void runSilentAutoCheck(10 * 60 * 1000);
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+
     return () => {
+      clearTimeout(startupTimer);
+      window.removeEventListener('focus', onWindowFocus);
       off1();
       off2();
       off3();
       off4();
       off5();
     };
-  }, [reloadData]);
+  }, [presentUpdateIfNeeded]);
 
   const profileActive = useMemo(() => hasConfiguredProfile(profile), [profile]);
 
@@ -285,10 +338,12 @@ export default function App() {
   };
 
   const handleCheckUpdates = async (silentIfLatest = false) => {
+    lastAutoCheckAtRef.current = Date.now();
     const res = await window.radarApi.checkAllUpdates();
     setRulesUpdate(res.rulesUpdate);
     setAppUpdate(res.appUpdate);
     if (res.rulesUpdate?.hasUpdate || res.appUpdate?.hasUpdate) {
+      dismissedKeyRef.current = '';
       setUpdateModalOpen(true);
     } else if (!silentIfLatest) {
       if (res.rulesError && res.appError) {
@@ -1154,6 +1209,7 @@ export default function App() {
         progress={updateProgress}
         busy={updatingBusy}
         onClose={() => {
+          dismissedKeyRef.current = `${appUpdate?.hasUpdate ? appUpdate.latestVersion : ''}|${rulesUpdate?.hasUpdate ? rulesUpdate.latestVersion : ''}`;
           setUpdateModalOpen(false);
           setUpdateProgress(null);
         }}

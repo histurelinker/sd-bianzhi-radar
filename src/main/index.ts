@@ -348,10 +348,10 @@ function scheduleBackgroundTasks(): void {
     }, settings.autoCrawlIntervalHours * 3600 * 1000);
   }
 
-  // 每 4 小时静默检测规则库与软件本体更新，有新版本立即向界面推送提示框
+  // 每 30 分钟静默检测规则库与软件本体更新，有新版本立即向右下角推送弹窗
   autoUpdateTimer = setInterval(() => {
     void silentCheckUpdatesAndPrompt();
-  }, 4 * 3600 * 1000);
+  }, 30 * 60 * 1000);
 }
 
 async function silentCheckUpdatesAndPrompt(): Promise<void> {

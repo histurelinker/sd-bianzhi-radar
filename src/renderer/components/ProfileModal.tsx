@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -70,21 +70,25 @@ export const ProfileModal: React.FC<Props> = ({ open, profile, onClose, onSave }
   const [excludeInput, setExcludeInput] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
+  const wasOpenRef = useRef(false);
 
+  // 仅在弹窗从“关闭 → 打开”那一刻初始化表单，彻底杜绝后台刷新数据时清空用户正在输入的内容
   useEffect(() => {
-    if (!open) return;
-    setForm(profile);
-    setMajorsInput((profile.majors || []).join('、'));
-    setExcludeInput((profile.excludeKeywords || []).join('、'));
-    const hasAdv = Boolean(
-      profile.workYears !== null ||
-        (profile.certificates && profile.certificates.length > 0) ||
-        profile.hukouCity ||
-        profile.gender ||
-        (profile.excludeKeywords && profile.excludeKeywords.length > 0)
-    );
-    setShowAdvanced(hasAdv);
-  }, [profile, open]);
+    if (open && !wasOpenRef.current) {
+      setForm(profile);
+      setMajorsInput((profile.majors || []).join('、'));
+      setExcludeInput((profile.excludeKeywords || []).join('、'));
+      const hasAdv = Boolean(
+        profile.workYears !== null ||
+          (profile.certificates && profile.certificates.length > 0) ||
+          profile.hukouCity ||
+          profile.gender ||
+          (profile.excludeKeywords && profile.excludeKeywords.length > 0)
+      );
+      setShowAdvanced(hasAdv);
+    }
+    wasOpenRef.current = open;
+  }, [open, profile]);
 
   const parsedMajors = useMemo(
     () =>

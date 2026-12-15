@@ -234,24 +234,63 @@ async function downloadBufferSmart(
   }
 }
 
-async function fetchJsonWithMirrors<T>(
+/**
+ * 多线路并行拉取 JSON 清单（短宽限窗口竞速并取最高版本号），彻底免疫单一 CDN 缓存滞后，
+ * 同时不会因某个在大陆不可达的直连节点拖慢检查速度。
+ */
+async function fetchJsonWithMirrors<T extends { version?: string }>(
   urls: string[],
-  timeoutMs = 8000
+  timeoutMs = 7000
 ): Promise<{ data: T; mirrorUsed: string }> {
-  const errors: string[] = [];
-  for (const u of urls) {
-    try {
-      // 加时间戳防 CDN 旧缓存
-      const sep = u.includes('?') ? '&' : '?';
-      const buf = await downloadBufferSmart(`${u}${sep}_t=${Date.now()}`, timeoutMs);
-      const text = buf.toString('utf-8');
-      const data = JSON.parse(text) as T;
-      return { data, mirrorUsed: u };
-    } catch (err) {
-      errors.push(`${u}: ${err instanceof Error ? err.message : String(err)}`);
-    }
+  const candidates = urls.slice(0, 5);
+  if (candidates.length === 0) {
+    throw new Error('未配置可用的更新线路');
   }
-  throw new Error(`所有更新线路均暂不可达：\n${errors.slice(0, 3).join('\n')}`);
+
+  return new Promise((resolve, reject) => {
+    const successes: { data: T; mirrorUsed: string }[] = [];
+    const errors: string[] = [];
+    let settledCount = 0;
+    let finished = false;
+    let graceTimer: NodeJS.Timeout | null = null;
+
+    const finalize = () => {
+      if (finished) return;
+      finished = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      if (successes.length > 0) {
+        successes.sort((a, b) =>
+          compareDotVersions(String(b.data?.version || '0'), String(a.data?.version || '0'))
+        );
+        resolve(successes[0]);
+      } else {
+        reject(new Error(`所有更新线路均暂不可达：\n${errors.slice(0, 3).join('\n')}`));
+      }
+    };
+
+    const stamp = Date.now();
+    for (const u of candidates) {
+      const sep = u.includes('?') ? '&' : '?';
+      downloadBufferSmart(`${u}${sep}_t=${stamp}`, timeoutMs)
+        .then((buf) => {
+          const data = JSON.parse(buf.toString('utf-8')) as T;
+          successes.push({ data, mirrorUsed: u });
+          // 首条线路返回后仅额外等待 1.2 秒让其他高速线路补齐并取最高版本，兼顾速度与实时性
+          if (!graceTimer && !finished) {
+            graceTimer = setTimeout(finalize, 1200);
+          }
+        })
+        .catch((err) => {
+          errors.push(`${u}: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          settledCount += 1;
+          if (settledCount >= candidates.length) {
+            finalize();
+          }
+        });
+    }
+  });
 }
 
 export class HotUpdater {

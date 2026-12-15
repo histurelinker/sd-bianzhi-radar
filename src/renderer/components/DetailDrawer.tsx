@@ -90,7 +90,9 @@ export const DetailDrawer: React.FC<Props> = ({
     setPosSearch('');
     setAiError(null);
     setPosTab(hasConfiguredProfile(profile) ? 'qualified' : 'all');
-  }, [item?.id, item?.userNote, profile]);
+    // 仅在切换到另一条公告时重置草稿与表内搜索词，避免后台补拆岗位表时清空输入
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.id]);
 
   const evaluation = useMemo(
     () => (item ? evaluateAnnouncementFit(item, profile) : null),

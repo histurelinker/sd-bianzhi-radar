@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Save, Shield, Sparkles, Wrench, X } from 'lucide-react';
 import { AppSettings } from '@shared/types';
 import { SHANDONG_REGIONS } from '@shared/shandong-regions';
@@ -24,10 +24,14 @@ export const SettingsModal: React.FC<Props> = ({
 }) => {
   const [form, setForm] = useState<AppSettings>(settings);
   const [checking, setChecking] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    setForm(settings);
-  }, [settings, open]);
+    if (open && !wasOpenRef.current) {
+      setForm(settings);
+    }
+    wasOpenRef.current = open;
+  }, [open, settings]);
 
   if (!open) return null;
 
