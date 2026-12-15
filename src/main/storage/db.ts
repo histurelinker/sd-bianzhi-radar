@@ -41,6 +41,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   aiBaseUrl: 'https://api.deepseek.com/v1',
   aiApiKey: '',
   aiModel: 'deepseek-chat',
+  profileOnboardingDone: false,
 };
 
 export class RadarDatabase {
@@ -764,6 +765,7 @@ export class RadarDatabase {
           岗位名称: pr.position.postName,
           招录人数: pr.position.headcount ?? '',
           学历要求: pr.position.education,
+          职称或等级: pr.position.professionalTitle || '',
           专业要求: pr.position.major,
           年龄要求: pr.position.age,
           其他条件: [pr.position.gradStatus, pr.position.political, pr.position.workExp, pr.position.other]

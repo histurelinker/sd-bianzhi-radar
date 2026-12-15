@@ -5,7 +5,7 @@ import {
   CandidateProfile,
   EmploymentCategory,
 } from '../../shared/types';
-import { calculateAgeYears, EDU_LABEL } from '../../shared/matcher';
+import { calculateAgeYears, EDU_LABEL, TITLE_LABEL } from '../../shared/matcher';
 import { computeRegistrationStatus } from './deadline';
 
 export interface AiRefineResult {
@@ -96,6 +96,7 @@ export async function reviewAnnouncementEligibilityWithAI(
   const age = calculateAgeYears(profile.birthYearMonth);
   const profileLines = [
     `学历：${profile.education ? EDU_LABEL[profile.education] : '未填写'}${profile.fullTime ? '（全日制）' : '（非全日制）'}${profile.hasDegree ? '有学位证' : '无学位证'}`,
+    `个人职称：${profile.professionalTitle ? TITLE_LABEL[profile.professionalTitle] : '未填写'}`,
     `所学专业：${profile.majors.length ? profile.majors.join('、') : '未填写'}`,
     `年龄：${age !== null ? `${age}周岁（出生${profile.birthYearMonth}）` : '未填写'}`,
     `毕业状态：${

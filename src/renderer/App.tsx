@@ -54,12 +54,13 @@ import {
 } from '@shared/matcher';
 import { DetailDrawer, formatCountdownText } from './components/DetailDrawer';
 import { MaintainerPanel } from './components/MaintainerPanel';
+import { MinePanel } from './components/MinePanel';
 import { ProfileModal } from './components/ProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
 import { WechatPanel } from './components/WechatPanel';
 
-type NavView = 'radar' | 'wechat' | 'maintainer';
+type NavView = 'radar' | 'wechat' | 'mine' | 'maintainer';
 type FitFilterMode = 'qualified' | 'match_only' | 'mismatch' | 'all';
 
 const INITIAL_SETTINGS: AppSettings = {
@@ -78,6 +79,7 @@ const INITIAL_SETTINGS: AppSettings = {
   aiBaseUrl: 'https://api.deepseek.com/v1',
   aiApiKey: '',
   aiModel: 'deepseek-chat',
+  profileOnboardingDone: false,
 };
 
 export default function App() {
@@ -85,7 +87,8 @@ export default function App() {
   const [meta, setMeta] = useState({ appVersion: '1.0.0', rulesVersion: '2026.12.14.1' });
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
   const [profile, setProfile] = useState<CandidateProfile>(DEFAULT_CANDIDATE_PROFILE);
-  const [profileOpen, setProfileOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [mineInitSeq, setMineInitSeq] = useState(1);
   const [fitMode, setFitMode] = useState<FitFilterMode>('qualified');
   const [bundle, setBundle] = useState<RulesBundle | null>(null);
   const [healthList, setHealthList] = useState<SourceHealth[]>([]);
@@ -173,6 +176,59 @@ export default function App() {
   autoCheckEnabledRef.current = settings.autoCheckUpdateOnStart;
   const dismissedKeyRef = useRef<string>('');
   const lastAutoCheckAtRef = useRef<number>(0);
+  const onboardingCheckedRef = useRef<boolean>(false);
+
+  const openMineTab = useCallback(() => {
+    setMineInitSeq((n) => n + 1);
+    setNav('mine');
+  }, []);
+
+  const markOnboardingDone = useCallback(async () => {
+    setOnboardingOpen(false);
+    try {
+      const saved = await window.radarApi.saveSettings({ profileOnboardingDone: true });
+      setSettings(saved);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSaveProfile = useCallback(async (next: CandidateProfile) => {
+    const saved = await window.radarApi.saveCandidateProfile(next);
+    setProfile(saved);
+    setOnboardingOpen(false);
+    try {
+      const s = await window.radarApi.saveSettings({ profileOnboardingDone: true });
+      setSettings(s);
+    } catch {
+      // ignore
+    }
+    if (hasConfiguredProfile(saved)) {
+      setFitMode('qualified');
+      showToast('个人资料已保存，在报岗位看板已按你的条件自动重筛！');
+    } else {
+      showToast('已暂停个人条件筛选，恢复展示全部公告');
+    }
+  }, [showToast]);
+
+  // 首次进入软件且未填写过个人条件时，自动弹出引导填写弹窗（后续统一在顶部「我的」页面维护）
+  useEffect(() => {
+    if (onboardingCheckedRef.current) return;
+    onboardingCheckedRef.current = true;
+    void (async () => {
+      try {
+        const [s, p] = await Promise.all([
+          window.radarApi.getSettings(),
+          window.radarApi.getCandidateProfile(),
+        ]);
+        if (!s.profileOnboardingDone && !hasConfiguredProfile(p)) {
+          setOnboardingOpen(true);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }, []);
 
   const presentUpdateIfNeeded = useCallback(
     (
@@ -446,6 +502,23 @@ export default function App() {
               <MessageCircle className="w-3.5 h-3.5" />
               公众号查漏卡
             </button>
+            <button
+              onClick={openMineTab}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                nav === 'mine' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title={profileActive ? `已启用个人筛选：${profileSummaryText}` : '维护我的学历、职称、专业与报考条件'}
+            >
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>我的</span>
+              {profileActive ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              ) : (
+                <span className="px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 text-[10px] font-bold">
+                  待完善
+                </span>
+              )}
+            </button>
             {settings.maintainerMode && (
               <button
                 onClick={() => setNav('maintainer')}
@@ -461,20 +534,6 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
-          {/* 醒目的「我的条件」按钮 */}
-          <button
-            onClick={() => setProfileOpen(true)}
-            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
-              profileActive
-                ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
-                : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-700'
-            }`}
-            title="填写学历、专业、年龄和应届身份，自动标出你能报的岗位"
-          >
-            <UserCheck className="w-3.5 h-3.5" />
-            {profileActive ? `我的条件：${profileSummaryText}` : '填写我的条件'}
-          </button>
-
           {/* 发现更新醒目提醒按钮 */}
           {hasPendingUpdate ? (
             <button
@@ -579,6 +638,27 @@ export default function App() {
       {nav === 'wechat' ? (
         <div className="flex-1 overflow-y-auto">
           <WechatPanel items={bundle?.wechatDirectory || []} />
+        </div>
+      ) : nav === 'mine' ? (
+        <div className="flex-1 overflow-y-auto">
+          <MinePanel
+            profile={profile}
+            stats={stats}
+            matchedCount={fitCounts.match}
+            maybeCount={fitCounts.maybe}
+            mismatchCount={fitCounts.mismatch}
+            initToken={mineInitSeq}
+            onSaveProfile={handleSaveProfile}
+            onJumpToBoard={(mode) => {
+              if (mode === 'saved') {
+                setTab('saved');
+              } else {
+                setTab('active');
+                setFitMode(mode);
+              }
+              setNav('radar');
+            }}
+          />
         </div>
       ) : nav === 'maintainer' ? (
         <div className="flex-1 overflow-y-auto">
@@ -907,10 +987,10 @@ export default function App() {
                       </button>
                     )}
                     <button
-                      onClick={() => setProfileOpen(true)}
+                      onClick={openMineTab}
                       className="text-[11px] text-emerald-800 underline hover:text-emerald-950 cursor-pointer"
                     >
-                      调整条件
+                      去「我的」修改条件
                     </button>
                   </div>
                 </div>
@@ -920,7 +1000,7 @@ export default function App() {
                     <UserCheck className="w-4 h-4 text-indigo-600 shrink-0" />
                     <span>
                       <strong>不点进官网就能看出合不合格：</strong>
-                      填一下你的学历、专业和年龄，软件会自动拆解岗位表附件并帮你筛掉不合条件的公告。
+                      去顶部「我的」填好学历、职称、专业和年龄，软件会自动拆解岗位表附件并帮你筛掉不合条件的公告。
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -933,10 +1013,10 @@ export default function App() {
                       </button>
                     )}
                     <button
-                      onClick={() => setProfileOpen(true)}
+                      onClick={openMineTab}
                       className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
                     >
-                      30 秒填写我的条件
+                      去「我的」填写条件
                     </button>
                   </div>
                 </div>
@@ -969,10 +1049,10 @@ export default function App() {
                         显示全部 {evaluatedRows.length} 条公告
                       </button>
                       <button
-                        onClick={() => setProfileOpen(true)}
+                        onClick={openMineTab}
                         className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
                       >
-                        修改我的条件
+                        去「我的」修改条件
                       </button>
                     </div>
                   ) : (
@@ -1151,7 +1231,7 @@ export default function App() {
             onClose={() => setSelectedId(null)}
             onUpdateState={(id, patch) => void handleUpdateState(id, patch)}
             onOpenExternal={(u) => void window.radarApi.openExternal(u)}
-            onOpenProfileModal={() => setProfileOpen(true)}
+            onOpenProfileModal={openMineTab}
             onEnrichSingle={async (id) => {
               const updated = await window.radarApi.enrichSingle(id);
               await reloadData();
@@ -1172,21 +1252,13 @@ export default function App() {
         </div>
       )}
 
-      {/* 弹窗层 */}
+      {/* 首次进入软件的引导填写弹窗（后续维护统一在顶部「我的」页面） */}
       <ProfileModal
-        open={profileOpen}
+        open={onboardingOpen}
+        isFirstTime={true}
         profile={profile}
-        onClose={() => setProfileOpen(false)}
-        onSave={async (next) => {
-          const saved = await window.radarApi.saveCandidateProfile(next);
-          setProfile(saved);
-          if (hasConfiguredProfile(saved)) {
-            setFitMode('qualified');
-            showToast('个人条件已保存，列表已为你按匹配度自动重排！');
-          } else {
-            showToast('已暂停个人条件筛选，恢复展示全部公告');
-          }
-        }}
+        onSkipOrClose={() => void markOnboardingDone()}
+        onSave={handleSaveProfile}
       />
       <SettingsModal
         open={settingsOpen}

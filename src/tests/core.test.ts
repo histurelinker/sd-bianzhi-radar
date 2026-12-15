@@ -544,3 +544,104 @@ test('旧帖防复活修复、非招聘噪音清理与双工作表 Excel 导出'
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('个人职称筛选：精准挡掉正高/副高/中级岗位，兼容“博士或副高”替代与年龄放宽防误伤', () => {
+  // 1. 构造带“岗位等级”列的高校/医院真实样式 Excel
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['招聘单位', '岗位名称', '岗位等级', '人数', '学历要求', '专业要求', '其他条件'],
+    ['山东某大学', '学科带头人', '正高级', '1', '本科及以上', '计算机类', '50周岁以下'],
+    ['山东某医院', '临床骨干', '副高级', '2', '本科及以上', '计算机类', '45周岁以下'],
+    ['山东某医院', '信息科干事', '初级', '3', '本科及以上', '计算机类', '35周岁以下'],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, '岗位表');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const parsed = parseExcelBuffer(buf, '医院岗位表.xlsx');
+  assert.equal(parsed.positions.length, 3);
+  assert.equal(parsed.positions[0].professionalTitle, '正高级');
+  assert.equal(parsed.positions[1].professionalTitle, '副高级');
+
+  const baseAnn: Announcement = {
+    id: 'title-test-1',
+    fingerprint: '济南::职称测试',
+    title: '2026年山东某单位公开招聘公告',
+    url: 'http://example.gov.cn/1.html',
+    sourceId: 's1',
+    sourceName: '测试源',
+    sourceLayer: 'hospital',
+    city: '济南',
+    county: '',
+    organization: '山东某医院',
+    publishDate: '2026-12-15',
+    regStartAt: '2026-12-15 09:00',
+    regEndAt: '2026-12-28 17:00',
+    regRawText: '12月15日至28日',
+    status: 'open',
+    categories: ['control_quota'],
+    primaryCategory: 'control_quota',
+    headcount: 6,
+    summary: '招6人',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    positions: parsed.positions,
+    enrichmentVersion: 2,
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-15T00:00:00Z',
+    lastCheckedAt: '2026-12-15T00:00:00Z',
+  };
+
+  // 无职称本科生：正高、副高两岗被精准淘汰，入门级“初级岗位”保留可报（1 个匹配，2 个淘汰）
+  const noTitleUser: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'bachelor',
+    professionalTitle: 'none',
+    majors: ['软件工程'],
+    birthYearMonth: '1999-05',
+  };
+  const evNoTitle = evaluateAnnouncementFit(baseAnn, noTitleUser, new Date('2026-12-15T10:00:00Z'));
+  assert.equal(evNoTitle.fitLevel, 'match');
+  assert.equal(evNoTitle.matchedPositionCount, 1);
+  assert.equal(evNoTitle.positionResults.filter((r) => r.fit === 'mismatch').length, 2);
+
+  // 副高职称用户：可报副高岗 + 初级岗（2个），正高岗被淘汰（1个）
+  const assocUser: CandidateProfile = { ...noTitleUser, professionalTitle: 'associate_senior' };
+  const evAssoc = evaluateAnnouncementFit(baseAnn, assocUser, new Date('2026-12-15T10:00:00Z'));
+  assert.equal(evAssoc.fitLevel, 'match');
+  assert.equal(evAssoc.matchedPositionCount, 2);
+
+  // 2. “博士学位或副高级以上职称”二选一条款防误杀：博士无职称照样可报，本科无职称被过滤
+  const orReq = extractAnnouncementRequirements(
+    '2026年某学院高层次人才引进公告',
+    ['引进条件：具有博士研究生学历学位或副高级及以上专业技术职称，年龄在45周岁以下。'],
+    false
+  );
+  assert.equal(orReq.minTitle, 'associate_senior');
+  assert.equal(orReq.titleOrEducation, 'doctor');
+
+  const phdNoTitleEv = evaluateAnnouncementFit(
+    { ...baseAnn, positions: [], requirements: orReq },
+    { ...noTitleUser, education: 'doctor', majors: [] }
+  );
+  assert.notEqual(phdNoTitleEv.fitLevel, 'mismatch');
+
+  const bachelorNoTitleEv = evaluateAnnouncementFit(
+    { ...baseAnn, positions: [], requirements: orReq },
+    { ...noTitleUser, education: 'bachelor', majors: [] }
+  );
+  assert.equal(bachelorNoTitleEv.fitLevel, 'mismatch');
+
+  // 3. “副高级职称年龄放宽至45周岁”绝不误判为必选副高职称
+  const relaxReq = extractAnnouncementRequirements(
+    '2026年济南某事业单位招聘工作人员公告',
+    ['招聘条件：具有大学本科及以上学历，年龄在35周岁以下，具有副高级职称者年龄可放宽至45周岁。'],
+    false
+  );
+  assert.equal(relaxReq.minTitle, null);
+  assert.equal(relaxReq.maxAge, 35);
+  assert.equal(relaxReq.maxAgeAssociateSenior, 45);
+});

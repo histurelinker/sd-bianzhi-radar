@@ -448,12 +448,18 @@ export const DetailDrawer: React.FC<Props> = ({
                           {pr.position.major}
                         </div>
                       )}
-                      {(pr.position.education || pr.position.age) && (
+                      {(pr.position.education || pr.position.professionalTitle || pr.position.age) && (
                         <div>
                           {pr.position.education && (
                             <span className="mr-2">
                               <span className="text-slate-400">学历：</span>
                               {pr.position.education}
+                            </span>
+                          )}
+                          {pr.position.professionalTitle && (
+                            <span className="mr-2">
+                              <span className="text-slate-400">职称/等级：</span>
+                              {pr.position.professionalTitle}
                             </span>
                           )}
                           {pr.position.age && (

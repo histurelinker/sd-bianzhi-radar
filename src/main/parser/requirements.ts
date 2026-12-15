@@ -1,12 +1,16 @@
 import {
   AnnouncementRequirements,
   EducationLevel,
+  ProfessionalTitleLevel,
 } from '../../shared/types';
 import { SHANDONG_REGIONS } from '../../shared/shandong-regions';
 import {
+  detectMinTitleFromText,
   detectRequiredCerts,
   EDU_LABEL,
   EDU_RANK,
+  TITLE_LABEL,
+  TITLE_RANK,
 } from '../../shared/matcher';
 import { MAJOR_TAXONOMY } from '../../shared/major-taxonomy';
 
@@ -45,7 +49,9 @@ export function extractAnnouncementRequirements(
       conditionLines.push(line);
       blockBudget -= 1;
     } else if (
-      /(周岁以下|周岁以内|学历|学位|应届|往届|党员|工作经历|工作年限|户籍|生源|不限专业|专业要求)/.test(line) &&
+      /(周岁以下|周岁以内|学历|学位|职称|正高|副高|高级专业技术|中级专业技术|教授|主任医师|应届|往届|党员|工作经历|工作年限|户籍|生源|不限专业|专业要求)/.test(
+        line
+      ) &&
       !NOISE_LINE_RE.test(line)
     ) {
       conditionLines.push(line);
@@ -112,13 +118,81 @@ export function extractAnnouncementRequirements(
       : `${requireFullTime ? '全日制' : ''}${EDU_LABEL[minEducation]}及以上`
     : '';
 
-  // ==================== 2. 年龄上限（支持硕博放宽识别） ====================
+  // ==================== 1.5 个人职称门槛（正高 / 副高 / 中级，保守防误杀混合岗位公告） ====================
+  let minTitle: ProfessionalTitleLevel | null = null;
+  let titleOrEducation: EducationLevel | null = null;
+  const hasLowerOpenPosts = /(?:初级岗位|初级综合类|初级专业技术|面向高校毕业生|应届毕业生|无职称要求|不限职称|中初级)/.test(
+    condText
+  );
+
+  // 标题直接标明“高级专业技术岗位 / 正高级 / 副高级 / 中级岗位”
+  const titleHeadRes = detectMinTitleFromText(title, false);
+  if (titleHeadRes.minTitle && !hasLowerOpenPosts) {
+    minTitle = titleHeadRes.minTitle;
+    titleOrEducation = titleHeadRes.orEducation;
+  }
+
+  // 扫描正文资格条件条款，取最宽松（最低）档职称，避免“中级及高级岗位”误判成纯高级
+  if (!hasLowerOpenPosts) {
+    const foundTitles: { lv: ProfessionalTitleLevel; orEdu: EducationLevel | null }[] = [];
+    for (const line of conditionLines) {
+      if (!/(正高|副高|高级职称|高级专业技术|中级职称|中级专业技术|教授|主任医师|副主任医师|高级工程师)/.test(line)) {
+        continue;
+      }
+      // 忽略“放宽至XX岁 / 安家费 / 优先 / 部分岗位 / 相应岗位”非全篇硬门槛句
+      if (/(放宽|安家费|补贴|津贴|优先|部分岗位|相应岗位|中级岗位.*?高级岗位|高级岗位.*?年龄)/.test(line)) {
+        continue;
+      }
+      const r = detectMinTitleFromText(line, false);
+      if (r.minTitle) foundTitles.push({ lv: r.minTitle, orEdu: r.orEducation });
+    }
+    if (foundTitles.length > 0) {
+      let lowest = foundTitles[0];
+      for (const ft of foundTitles) {
+        if (TITLE_RANK[ft.lv] < TITLE_RANK[lowest.lv]) lowest = ft;
+      }
+      if (!minTitle || TITLE_RANK[lowest.lv] < TITLE_RANK[minTitle]) {
+        minTitle = lowest.lv;
+        titleOrEducation = lowest.orEdu;
+      }
+    }
+  }
+
+  const titleText = minTitle
+    ? minTitle === 'senior'
+      ? titleOrEducation
+        ? `${EDU_LABEL[titleOrEducation]}或正高`
+        : '限正高级职称'
+      : minTitle === 'associate_senior'
+      ? titleOrEducation
+        ? `${EDU_LABEL[titleOrEducation]}或副高+`
+        : '需副高及以上'
+      : minTitle === 'intermediate'
+      ? titleOrEducation
+        ? `${EDU_LABEL[titleOrEducation]}或中级+`
+        : '需中级及以上职称'
+      : '需初级及以上职称'
+    : '';
+
+  // ==================== 2. 年龄上限（支持硕博与高级职称放宽识别） ====================
   let maxAge: number | null = null;
   let maxAgeMaster: number | null = null;
   let maxAgeDoctor: number | null = null;
+  let maxAgeAssociateSenior: number | null = null;
+  let maxAgeSenior: number | null = null;
 
   for (const line of conditionLines) {
     if (!/(周岁|岁|年龄|出生)/.test(line)) continue;
+    const mSen = line.match(/正高(?:级)?[^。；;\n]{0,20}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
+    if (mSen) {
+      const n = Number(mSen[1]);
+      if (n >= 35 && n <= 60) maxAgeSenior = Math.max(maxAgeSenior || 0, n);
+    }
+    const mAssoc = line.match(/(?:副高(?:级)?|高级职称|高级专业技术)[^。；;\n]{0,20}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
+    if (mAssoc) {
+      const n = Number(mAssoc[1]);
+      if (n >= 35 && n <= 58) maxAgeAssociateSenior = Math.max(maxAgeAssociateSenior || 0, n);
+    }
     const mDoc = line.match(/博士[^。；;\n]{0,20}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
     if (mDoc) {
       const n = Number(mDoc[1]);
@@ -270,6 +344,7 @@ export function extractAnnouncementRequirements(
   // ==================== 10. 卡片展示精炼门槛标签 & 原文依据摘录 ====================
   const cardBadges: string[] = [];
   if (educationText) cardBadges.push(educationText);
+  if (titleText) cardBadges.push(titleText);
   if (ageText) cardBadges.push(ageText);
   if (gradText) cardBadges.push(gradText);
   if (politicalRequired === 'cpc') cardBadges.push('限中共党员');
@@ -286,7 +361,7 @@ export function extractAnnouncementRequirements(
     if (
       l.length >= 10 &&
       l.length <= 160 &&
-      /(学历|本科|硕士|博士|周岁|应届|党员|专业|工作经|证书|户籍)/.test(l)
+      /(学历|本科|硕士|博士|职称|正高|副高|周岁|应届|党员|专业|工作经|证书|户籍)/.test(l)
     ) {
       rawExcerpts.push(l);
       if (rawExcerpts.length >= 3) break;
@@ -297,9 +372,14 @@ export function extractAnnouncementRequirements(
     minEducation,
     educationText,
     requireFullTime,
+    minTitle,
+    titleText,
+    titleOrEducation,
     maxAge,
     maxAgeMaster,
     maxAgeDoctor,
+    maxAgeAssociateSenior,
+    maxAgeSenior,
     ageText,
     freshGradOnly,
     freshGradYears,
@@ -348,9 +428,14 @@ export function mergeRequirements(
     minEducation,
     educationText,
     requireFullTime: base.requireFullTime || extra.requireFullTime,
+    minTitle: base.minTitle || extra.minTitle || null,
+    titleText: base.titleText || extra.titleText || '',
+    titleOrEducation: base.titleOrEducation || extra.titleOrEducation || null,
     maxAge,
     maxAgeMaster,
     maxAgeDoctor,
+    maxAgeAssociateSenior: base.maxAgeAssociateSenior || extra.maxAgeAssociateSenior || null,
+    maxAgeSenior: base.maxAgeSenior || extra.maxAgeSenior || null,
     ageText,
     freshGradOnly,
     freshGradYears,

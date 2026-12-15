@@ -148,6 +148,7 @@ interface ColumnMap {
   postName: number;
   headcount: number;
   education: number;
+  professionalTitle: number;
   major: number;
   age: number;
   gradStatus: number;
@@ -163,12 +164,13 @@ function scoreHeaderCell(cell: string): string | null {
   if (/(招聘单位|用人单位|单位名称|招录机关|主管部门|用人部门|所属部门|部门|院系|科室|单位$)/.test(c)) return 'unit';
   if (/(招聘人数|计划数|招录人数|人数|计划|名额|拟聘人数|招聘数量)/.test(c)) return 'headcount';
   if (/(学历|学位|文化程度)/.test(c)) return 'education';
+  if (/(岗位等级|职称要求|职称|专业技术职务|专业技术职称|职务等级|岗位级别)/.test(c)) return 'professionalTitle';
   if (/(专业要求|所需专业|专业名称|学科专业|专业大类|专业$|学科$)/.test(c)) return 'major';
   if (/(年龄|出生年月)/.test(c)) return 'age';
   if (/(应届|毕业生类型|招聘对象|招录对象|人员范围|身份)/.test(c)) return 'gradStatus';
   if (/(政治面貌|党员)/.test(c)) return 'political';
   if (/(工作经历|工作年限|基层工作|从业经历|任职经历)/.test(c)) return 'workExp';
-  if (/(其他条件|资格条件|岗位条件|其他要求|备注|说明|证书|职称|外语|户籍|性别)/.test(c)) return 'other';
+  if (/(其他条件|资格条件|岗位条件|其他要求|备注|说明|证书|外语|户籍|性别)/.test(c)) return 'other';
   return null;
 }
 
@@ -218,6 +220,7 @@ export function parseMatrixToPositions(
         postName: -1,
         headcount: -1,
         education: -1,
+        professionalTitle: -1,
         major: -1,
         age: -1,
         gradStatus: -1,
@@ -296,6 +299,8 @@ export function parseMatrixToPositions(
     let postName = bestColMap.postName !== -1 ? cells[bestColMap.postName] || '' : '';
     const headcountStr = bestColMap.headcount !== -1 ? cells[bestColMap.headcount] || '' : '';
     const education = bestColMap.education !== -1 ? cells[bestColMap.education] || '' : '';
+    const professionalTitle =
+      bestColMap.professionalTitle !== -1 ? cells[bestColMap.professionalTitle] || '' : '';
     const major = bestColMap.major !== -1 ? cells[bestColMap.major] || '' : '';
     const age = bestColMap.age !== -1 ? cells[bestColMap.age] || '' : '';
     const gradStatus = bestColMap.gradStatus !== -1 ? cells[bestColMap.gradStatus] || '' : '';
@@ -325,6 +330,7 @@ export function parseMatrixToPositions(
       postName: (postName || unit || `岗位${positions.length + 1}`).slice(0, 60),
       headcount: parseHeadcountCell(headcountStr),
       education: education.slice(0, 80),
+      professionalTitle: professionalTitle.slice(0, 50),
       major: major.slice(0, 220),
       age: age.slice(0, 50),
       gradStatus: gradStatus.slice(0, 60),

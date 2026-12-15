@@ -1,7 +1,7 @@
 {
   "name": "sd-bianzhi-radar",
   "productName": "齐鲁编制雷达",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "全山东在报公务员、事业编、控制总量备案制、人才引进及央国企招聘公告单机雷达（支持规则库与本体双层热更新）",
   "main": "dist-electron/main/index.js",
   "author": "histurelinker",

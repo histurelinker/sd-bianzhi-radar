@@ -79,12 +79,14 @@ export interface SupplementLink {
 }
 
 export type EducationLevel = 'college' | 'bachelor' | 'master' | 'doctor';
+export type ProfessionalTitleLevel = 'none' | 'junior' | 'intermediate' | 'associate_senior' | 'senior';
 export type GradStatus = 'fresh_current' | 'fresh_grace' | 'experienced';
 export type PoliticalStatus = 'cpc' | 'league' | 'mass';
 
 export interface CandidateProfile {
   enabled: boolean;
   education: EducationLevel | '';
+  professionalTitle: ProfessionalTitleLevel | '';
   fullTime: boolean;
   hasDegree: boolean;
   majors: string[];
@@ -117,6 +119,7 @@ export interface PositionRow {
   postName: string;
   headcount: number | null;
   education: string;
+  professionalTitle?: string;
   major: string;
   age: string;
   gradStatus: string;
@@ -130,9 +133,14 @@ export interface AnnouncementRequirements {
   minEducation: EducationLevel | null;
   educationText: string;
   requireFullTime: boolean;
+  minTitle?: ProfessionalTitleLevel | null;
+  titleText?: string;
+  titleOrEducation?: EducationLevel | null;
   maxAge: number | null;
   maxAgeMaster: number | null;
   maxAgeDoctor: number | null;
+  maxAgeAssociateSenior?: number | null;
+  maxAgeSenior?: number | null;
   ageText: string;
   freshGradOnly: boolean;
   freshGradYears: number[];
@@ -271,6 +279,7 @@ export interface AppSettings {
   aiBaseUrl: string;
   aiApiKey: string;
   aiModel: string;
+  profileOnboardingDone?: boolean;    // 是否已完成首次进入的个人条件引导
 }
 
 export interface RulesUpdateInfo {

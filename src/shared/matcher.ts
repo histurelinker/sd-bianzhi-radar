@@ -5,12 +5,14 @@ import {
   MatchEvaluation,
   PositionMatchResult,
   PositionRow,
+  ProfessionalTitleLevel,
 } from './types';
 import { expandUserMajors, ExpandedMajorProfile, matchMajorRequirement } from './major-taxonomy';
 
 export const DEFAULT_CANDIDATE_PROFILE: CandidateProfile = {
   enabled: false,
   education: '',
+  professionalTitle: '',
   fullTime: true,
   hasDegree: true,
   majors: [],
@@ -39,10 +41,27 @@ export const EDU_LABEL: Record<EducationLevel, string> = {
   doctor: '博士研究生',
 };
 
+export const TITLE_RANK: Record<ProfessionalTitleLevel, number> = {
+  none: 0,
+  junior: 1,
+  intermediate: 2,
+  associate_senior: 3,
+  senior: 4,
+};
+
+export const TITLE_LABEL: Record<ProfessionalTitleLevel, string> = {
+  none: '无职称',
+  junior: '初级职称',
+  intermediate: '中级职称',
+  associate_senior: '副高级职称',
+  senior: '正高级职称',
+};
+
 export function hasConfiguredProfile(profile?: CandidateProfile | null): boolean {
   if (!profile || !profile.enabled) return false;
   return Boolean(
     profile.education ||
+      profile.professionalTitle ||
       (profile.majors && profile.majors.length > 0) ||
       profile.birthYearMonth ||
       profile.gradStatus ||
@@ -113,11 +132,130 @@ export function detectMinEducationFromText(text: string): {
 }
 
 /**
- * 从文本解析某岗位的年龄上限（支持针对硕博自动放宽）
+ * 从岗位表某行文本（岗位等级 / 职称列 / 其他条件）提取最低职称要求：
+ * - 精准区分 正高 / 副高（含高级职称）/ 中级 / 初级
+ * - 防误伤：识别“博士学位或副高级职称”二选一条款（返回 orEducation）、忽略“副高优先”与“放宽年龄”条款
+ */
+export function detectMinTitleFromText(
+  text: string,
+  fromTitleColumn = false
+): {
+  minTitle: ProfessionalTitleLevel | null;
+  orEducation: EducationLevel | null;
+} {
+  const raw = (text || '').trim();
+  if (!raw || /不限职称|职称不限|无职称要求/.test(raw)) {
+    return { minTitle: null, orEducation: null };
+  }
+
+  // 剥离“优先”“年龄放宽至XX岁”等非硬性门槛子句，防止把加分项或放宽条款误判为必选职称
+  const clauses = raw
+    .split(/[。；;\n]/)
+    .map((c) => c.trim())
+    .filter((c) => c && !/(?:优先|放宽至|安家费|补贴|津贴|免笔试)/.test(c));
+
+  const s = clauses.join('；');
+  if (!s) return { minTitle: null, orEducation: null };
+
+  // 识别“博士或副高 / 硕士或中级”这类二选一替代学历条件
+  let orEducation: EducationLevel | null = null;
+  if (
+    /(?:博士|博士研究生|博士学位)[^。；;]{0,10}(?:或|\/|、)[^。；;]{0,12}(?:正高|副高|高级职称|高级专业技术|教授|主任医师|中级)/.test(
+      s
+    ) ||
+    /(?:正高|副高|高级职称|高级专业技术|教授|主任医师)[^。；;]{0,10}(?:或|\/)[^。；;]{0,10}(?:博士|博士研究生|博士学位)/.test(
+      s
+    )
+  ) {
+    orEducation = 'doctor';
+  } else if (
+    /(?:硕士|研究生)[^。；;]{0,10}(?:或|\/)[^。；;]{0,10}(?:中级|副高|高级)/.test(s) ||
+    /(?:中级职称|中级专业技术)[^。；;]{0,10}(?:或|\/)[^。；;]{0,10}(?:硕士|研究生)/.test(s)
+  ) {
+    orEducation = 'master';
+  }
+
+  // 在岗位表的“岗位等级/职称”专属列里：
+  // 注意“初级/初级岗位”在事业单位里是入门级岗位（无职称也可报考），仅当明确写“具备/持有初级职称”才卡初级；
+  // 而“中级/副高/正高”属于明确高职称门槛。
+  const cleaned = s.replace(/(初级中学|高级中学|中小学|高级技工|高中教师|初中教师|初级会计|中级会计)/g, '');
+
+  const levels: ProfessionalTitleLevel[] = [];
+  if (/(?:具有|具备|须有|需有|持有|取得)[^。；;]{0,8}初级(?:专业技术)?(?:职称|资格|职务)/.test(cleaned)) {
+    levels.push('junior');
+  }
+
+  if (
+    (fromTitleColumn && /^(?:中级|中级岗|中级岗位|专业技术中级|专技[八九十]|专技[89]|专技10)/.test(cleaned)) ||
+    /(?:中级(?:及以上)?(?:专业技术)?(?:职称|职务|资格)|讲师及以上|主治医师|主管护师|中级工程师)/.test(cleaned)
+  ) {
+    levels.push('intermediate');
+  }
+
+  if (
+    (fromTitleColumn && /(?:副高|副高级|高级岗|高级岗位|专业技术副高|专技[五六七]|专技[567])/.test(cleaned)) ||
+    /(?:副高(?:级)?(?:及以上)?(?:专业技术)?(?:职称|职务|资格)?|高级(?:专业技术)?(?:职称|职务|岗位)|副教授|副研究员|副主任医师|副主任护师|副主任药师|副主任技师|高级工程师|高级会计师|高级经济师)/.test(
+      cleaned
+    )
+  ) {
+    levels.push('associate_senior');
+  }
+
+  if (
+    (fromTitleColumn && /(?:正高|正高级|专业技术正高|专技[一二三四]|专技[1-4](?:级|岗)?)/.test(cleaned)) ||
+    /(?:正高(?:级)?(?:专业技术)?(?:职称|职务|资格)?|正高级工程师|正高级会计师|正高级经济师|教授(?:职称|职务|岗)?(?!级高工)|主任医师|主任护师|主任药师|主任技师)/.test(
+      cleaned
+    )
+  ) {
+    // 排除“副教授/副主任医师”里的子串误匹配
+    const noSub = cleaned.replace(/(?:副教授|副研究员|副主任医师|副主任护师|副主任药师|副主任技师|副高)/g, '');
+    if (/(?:正高|教授|主任医师|主任护师|主任药师|主任技师|专技[一二三四1-4])/.test(noSub)) {
+      levels.push('senior');
+    }
+  }
+
+  if (levels.length === 0) return { minTitle: null, orEducation: null };
+
+  // 同一格若出现多档（如“中级及以上”“副高/正高”），取最低档防止误杀
+  let minTitle: ProfessionalTitleLevel = levels[0];
+  for (const lv of levels) {
+    if (TITLE_RANK[lv] < TITLE_RANK[minTitle]) minTitle = lv;
+  }
+
+  return { minTitle, orEducation };
+}
+
+/**
+ * 判断考生当前学历 + 职称是否满足岗位/公告的职称要求（兼容“博士或副高”替代条件）
+ */
+function checkTitleSatisfied(
+  userTitle: ProfessionalTitleLevel,
+  userEdu: EducationLevel | '',
+  minTitle: ProfessionalTitleLevel,
+  orEducation: EducationLevel | null
+): { ok: boolean; reason: string } {
+  if (TITLE_RANK[userTitle] >= TITLE_RANK[minTitle]) {
+    return { ok: true, reason: `职称符合（要求${TITLE_LABEL[minTitle]}及以上）` };
+  }
+  if (orEducation && userEdu && EDU_RANK[userEdu] >= EDU_RANK[orEducation]) {
+    return {
+      ok: true,
+      reason: `满足替代学历条件（${EDU_LABEL[orEducation]}及以上可替代${TITLE_LABEL[minTitle]}）`,
+    };
+  }
+  return {
+    ok: false,
+    reason: `要求${TITLE_LABEL[minTitle]}及以上（你当前为${TITLE_LABEL[userTitle]}）`,
+  };
+}
+
+/**
+ * 从文本解析某岗位的年龄上限（支持针对硕博与高级职称自动放宽）
  */
 export function detectAgeLimitForUser(
   text: string,
-  userEdu: EducationLevel | ''
+  userEdu: EducationLevel | '',
+  userTitle: ProfessionalTitleLevel | '' = ''
 ): number | null {
   const s = (text || '').trim();
   if (!s || /年龄不限|不限年龄/.test(s)) return null;
@@ -125,12 +263,18 @@ export function detectAgeLimitForUser(
   let baseMax: number | null = null;
   let masterMax: number | null = null;
   let doctorMax: number | null = null;
+  let assocSeniorMax: number | null = null;
+  let seniorMax: number | null = null;
 
-  // 硕士/博士放宽表述
+  // 硕士/博士/高级职称放宽表述
   const mDoc = s.match(/博士[^。；;\n]{0,16}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
   if (mDoc) doctorMax = Number(mDoc[1]);
   const mMas = s.match(/(?:硕士|研究生)[^。；;\n]{0,16}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
   if (mMas) masterMax = Number(mMas[1]);
+  const mSen = s.match(/正高(?:级)?[^。；;\n]{0,16}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
+  if (mSen) seniorMax = Number(mSen[1]);
+  const mAssoc = s.match(/(?:副高(?:级)?|高级职称)[^。；;\n]{0,16}?(?:放宽至|不超过|在|为)?(\d{2})\s*周?岁/);
+  if (mAssoc) assocSeniorMax = Number(mAssoc[1]);
 
   // 通用年龄上限，如 35周岁以下 / 38岁及以下 / ≤35 / 40周岁以内
   const capMatches = [
@@ -141,14 +285,18 @@ export function detectAgeLimitForUser(
   for (const m of capMatches) {
     const n = Number(m[1]);
     if (n >= 22 && n <= 58) {
-      // 取文中出现的最宽松（最大）通用上限防止把“本科35、硕士40”里的35误当唯一上限
       if (baseMax === null || n > baseMax) baseMax = n;
     }
   }
 
-  if (userEdu === 'doctor' && doctorMax) return Math.max(doctorMax, baseMax || 0);
-  if (userEdu === 'master' && masterMax) return Math.max(masterMax, baseMax || 0);
-  return baseMax;
+  let limit = baseMax;
+  if (userEdu === 'doctor' && doctorMax) limit = Math.max(limit || 0, doctorMax);
+  if (userEdu === 'master' && masterMax) limit = Math.max(limit || 0, masterMax);
+  if (userTitle === 'senior' && seniorMax) limit = Math.max(limit || 0, seniorMax);
+  if ((userTitle === 'associate_senior' || userTitle === 'senior') && assocSeniorMax) {
+    limit = Math.max(limit || 0, assocSeniorMax);
+  }
+  return limit;
 }
 
 /**
@@ -241,6 +389,24 @@ export function evaluateSinglePosition(
     }
   }
 
+  // 2.5 个人职称（正高 / 副高 / 中级 / 初级）
+  if (profile.professionalTitle) {
+    const fromCol = Boolean(pos.professionalTitle && pos.professionalTitle.trim());
+    const tRes = fromCol
+      ? detectMinTitleFromText(`${pos.professionalTitle} ${pos.other}`, true)
+      : detectMinTitleFromText(`${pos.postName} ${pos.education} ${pos.other} ${pos.rawText}`, false);
+    if (tRes.minTitle) {
+      const chk = checkTitleSatisfied(
+        profile.professionalTitle,
+        profile.education,
+        tRes.minTitle,
+        tRes.orEducation
+      );
+      if (chk.ok) passReasons.push(chk.reason);
+      else failReasons.push(`职称不符（${chk.reason}）`);
+    }
+  }
+
   // 3. 专业（核心判定）
   if (profile.majors?.length) {
     const majorSource = pos.major || '';
@@ -256,7 +422,11 @@ export function evaluateSinglePosition(
 
   // 4. 年龄
   if (userAge !== null) {
-    const ageLimit = detectAgeLimitForUser(`${pos.age} ${pos.other}`, profile.education);
+    const ageLimit = detectAgeLimitForUser(
+      `${pos.age} ${pos.other}`,
+      profile.education,
+      profile.professionalTitle
+    );
     if (ageLimit !== null) {
       if (userAge > ageLimit) {
         failReasons.push(`年龄超限（要求≤${ageLimit}岁，你当前${userAge}岁）`);
@@ -430,13 +600,34 @@ export function evaluateAnnouncementFit(
       failReasons.push('学历性质不符：公告要求全日制学历');
     }
 
-    // 1.2 年龄（考虑硕博放宽）
+    // 1.15 个人职称（若公告已拆出岗位表明细，则留给岗位表逐行判定，避免混合招初/高级岗的公告被一刀切）
+    if (profile.professionalTitle && req.minTitle && positions.length === 0) {
+      const chk = checkTitleSatisfied(
+        profile.professionalTitle,
+        profile.education,
+        req.minTitle,
+        req.titleOrEducation || null
+      );
+      if (chk.ok) passReasons.push(chk.reason);
+      else failReasons.push(`职称不符：${chk.reason}`);
+    }
+
+    // 1.2 年龄（考虑硕博及高级职称放宽）
     if (userAge !== null && req.maxAge) {
       let effectiveMax = req.maxAge;
       if (profile.education === 'doctor' && req.maxAgeDoctor) {
         effectiveMax = Math.max(effectiveMax, req.maxAgeDoctor);
       } else if (profile.education === 'master' && req.maxAgeMaster) {
         effectiveMax = Math.max(effectiveMax, req.maxAgeMaster);
+      }
+      if (profile.professionalTitle === 'senior' && req.maxAgeSenior) {
+        effectiveMax = Math.max(effectiveMax, req.maxAgeSenior);
+      }
+      if (
+        (profile.professionalTitle === 'associate_senior' || profile.professionalTitle === 'senior') &&
+        req.maxAgeAssociateSenior
+      ) {
+        effectiveMax = Math.max(effectiveMax, req.maxAgeAssociateSenior);
       }
       if (userAge > effectiveMax) {
         failReasons.push(`年龄超限：上限${effectiveMax}周岁（你当前约${userAge}周岁）`);
@@ -593,6 +784,8 @@ export function evaluateAnnouncementFit(
       const topReason = r.failReasons[0] || '条件不符';
       const bucket = topReason.startsWith('专业不符')
         ? '岗位表内无匹配专业'
+        : topReason.startsWith('职称不符')
+        ? '岗位表职称要求不符'
         : topReason.startsWith('学历')
         ? '岗位表学历门槛不符'
         : topReason;
