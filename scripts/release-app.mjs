@@ -105,28 +105,25 @@ if (!noPush) {
     );
   }
 
-  // 使用 HTTP/1.1 上传 Release 资产，避免大文件在 HTTP/2 代理下卡顿
-  const relMeta = JSON.parse(
-    execSync(`gh api repos/histurelinker/sd-bianzhi-radar/releases/tags/${tag}`, { cwd: ROOT, encoding: 'utf-8' })
-  );
-  const uploadBase = String(relMeta.upload_url).replace('{?name,label}', '');
-  const token = execSync('gh auth token', { cwd: ROOT, encoding: 'utf-8' }).trim();
-  const existingAssets = relMeta.assets || [];
-
   for (const filePath of uploadArgs) {
     const fileName = path.basename(filePath);
-    const dup = existingAssets.find((a) => a.name === fileName);
-    if (dup) {
-      execSync(`gh api -X DELETE repos/histurelinker/sd-bianzhi-radar/releases/assets/${dup.id}`, {
+    console.log(`正在上传 ${fileName}...`);
+    execSync(`gh release upload ${tag} "${filePath}" --clobber`, {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
+  }
+
+  // 自动刷新 jsDelivr 全球节点缓存，确保全部旧版客户端秒级检测到最新清单（防 24 小时旧缓存）
+  for (const rel of ['updates/app-manifest.json', 'updates/rules-manifest.json', 'resources/rules-bundle.json']) {
+    try {
+      execSync(`curl.exe -sS -m 10 "https://purge.jsdelivr.net/gh/histurelinker/sd-bianzhi-radar@main/${rel}" -o NUL`, {
         cwd: ROOT,
         stdio: 'ignore',
       });
+    } catch {
+      // ignore purge error
     }
-    console.log(`正在上传 ${fileName}...`);
-    execSync(
-      `curl.exe -fS --http1.1 -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/octet-stream" --data-binary "@${filePath}" "${uploadBase}?name=${encodeURIComponent(fileName)}" -o NUL`,
-      { cwd: ROOT, stdio: 'inherit' }
-    );
   }
-  console.log(`发布完成！所有亲属设备下次打开软件即可自动收到 v${version} 升级提示。`);
+  console.log(`发布完成并已刷新 CDN 缓存！所有亲属设备下次打开软件即可立即收到 v${version} 升级提示。`);
 }

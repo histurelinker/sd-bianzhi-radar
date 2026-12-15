@@ -87,12 +87,11 @@ export function buildMirrorCandidateUrls(
       urls.push(`${base}/raw/${rel}`);
       urls.push(`${base}/${rawOrigin}`);
     }
-    // jsDelivr CDN（国内宽带高可用、支持秒级拉取规则包与清单）
-    urls.push(`https://cdn.jsdelivr.net/gh/${cleanRepo}@main/${rel}`);
-    urls.push(`https://fastly.jsdelivr.net/gh/${cleanRepo}@main/${rel}`);
-    // 国内公开 GitHub 加速反代节点
+    // 优先使用无长周期分支缓存的国内实时 GitHub 代理与 Fastly，避免 cdn.jsdelivr.net 24h 旧缓存遮蔽新版
     urls.push(`https://ghfast.top/${rawOrigin}`);
     urls.push(`https://gh-proxy.com/${rawOrigin}`);
+    urls.push(`https://fastly.jsdelivr.net/gh/${cleanRepo}@main/${rel}`);
+    urls.push(`https://cdn.jsdelivr.net/gh/${cleanRepo}@main/${rel}`);
     // 原始直连兜底（开代理或海外环境）
     urls.push(rawOrigin);
   } else {
@@ -589,6 +588,15 @@ export class HotUpdater {
       manifestJson,
       `rules-manifest: v${updated.version} ${tagLabel}`
     );
+
+    // 自动通知 jsDelivr 清理边缘缓存，确保旧版本客户端秒级拉到新规则清单
+    for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
+      try {
+        await fetch(`https://purge.jsdelivr.net/gh/${repo}@main/${rel}`);
+      } catch {
+        // ignore
+      }
+    }
 
     return { version: updated.version, sha256: bundleSha, rolloutAll };
   }
