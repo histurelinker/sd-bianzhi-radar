@@ -33,13 +33,36 @@ import {
   mergeRequirements,
 } from '../parser/requirements';
 import {
+  computeTableCoverage,
   downloadAndParseAttachments,
   extractAttachmentLinks,
   extractHtmlPositionTables,
 } from '../parser/attachments';
 import { crawlSourceListings, DiscoveredLink } from './adapters';
 import { smartFetch } from './http-client';
-import { RadarDatabase } from '../storage/db';
+import { CURRENT_PARSER_VERSION, RadarDatabase } from '../storage/db';
+
+function makeContentHash(title: string, lines: string[], attachmentUrls: string[]): string {
+  const payload = `${title}\n${lines.slice(0, 80).join('\n')}\n${attachmentUrls.slice(0, 16).join('|')}`;
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+}
+
+function makeProfileHash(profile: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(profile || {})).digest('hex').slice(0, 16);
+}
+
+function normalizeOrgForLink(org: string): string {
+  return (org || '')
+    .replace(/^(?:关于公布|关于|202\d年度?)/g, '')
+    .replace(/(?:公开招聘|招聘|选聘|引才|工作人员|人员|公告|简章|通知|所属事业单位).*$/g, '')
+    .replace(/[\s（）()【】\[\]“”"']/g, '')
+    .trim();
+}
+
+function extractYearTag(title: string): string {
+  const m = (title || '').match(/(202\d)/);
+  return m ? m[1] : '';
+}
 
 const LAYER_AUTHORITY: Record<string, number> = {
   provincial: 100,
@@ -365,19 +388,38 @@ export class CrawlEngine {
       const headcount = extractHeadcount(link.title, plainText);
       const organization = extractOrganization(link.title, source.name);
 
-      // 第 1 阶段零延迟提炼：正文门槛 + 网页内嵌岗位表 + 附件清单
+      // 第 1 阶段零延迟提炼：正文门槛 + 网页内嵌岗位表 + 附件清单 + 内容指纹
       const htmlPositions = extractHtmlPositionTables(resp.body);
       const attachments = extractAttachmentLinks(resp.body, resp.finalUrl);
+      const contentHash = makeContentHash(
+        link.title,
+        lines,
+        attachments.map((a) => a.url)
+      );
       const requirements = extractAnnouncementRequirements(
         link.title,
         lines,
         htmlPositions.length > 0
       );
+      const coverage = computeTableCoverage(attachments, htmlPositions, htmlPositions.length > 0);
+      requirements.tableCoverage = coverage;
+
       const hasPendingPosAtt = attachments.some(
         (a) => a.isPositionTable && a.parseStatus === 'pending'
       );
-      // 若已过期或无需拆附件则一步到位标记为 enrichmentVersion=2；否则标记为 1 交第 2 阶段后台静默拆表
-      const enrichmentVersion = deadline.status === 'expired' || !hasPendingPosAtt ? 2 : 1;
+      const enrichmentVersion =
+        deadline.status === 'expired' || !hasPendingPosAtt ? CURRENT_PARSER_VERSION : 1;
+      const parseState =
+        deadline.status === 'expired'
+          ? 'complete'
+          : hasPendingPosAtt
+          ? 'pending'
+          : coverage === 'partial'
+          ? 'partial'
+          : 'complete';
+      const noticeStage = classifyNoticeStage(link.title);
+      const isHidden = noticeStage === 'cancel_adjust' && !deadline.regEndAt;
+      const hideReason = isHidden ? '岗位核减/取消变更通知' : '';
 
       let primaryCategory = catRes.primaryCategory;
       let categories = catRes.categories;
@@ -439,6 +481,10 @@ export class CrawlEngine {
         attachments,
         positions: htmlPositions,
         enrichmentVersion,
+        parseState,
+        contentHash,
+        isHidden,
+        hideReason,
         aiReview: null,
         isBookmarked: false,
         isRead: false,
@@ -505,8 +551,8 @@ export class CrawlEngine {
           const addedRows = await this.enrichOneInternal(item, settings, false);
           parsedPositions += addedRows;
         } catch {
-          // 单条补全失败绝不中断整个后台队列
-          this.db.updateEnrichment(item.id, { enrichmentVersion: 2 });
+          // 补全失败严禁虚标为已完成！只记录 parseState='failed' 便于后续重试
+          this.db.updateEnrichment(item.id, { parseState: 'failed' });
         }
         completed += 1;
         this.emitEnrichProgress({ completed, parsedPositions });
@@ -545,72 +591,128 @@ export class CrawlEngine {
     settings: AppSettings,
     forceRefetch: boolean
   ): Promise<number> {
+    const needsParserUpgrade = (item.enrichmentVersion || 0) < CURRENT_PARSER_VERSION;
     let requirements = item.requirements;
     let attachments = item.attachments || [];
     let positions = item.positions || [];
+    let contentHash = item.contentHash || '';
+    let hasTableInBody = Boolean(requirements?.hasTableInBody);
+    let bodyFetchedOk = false;
 
-    // 1. 若是旧版 v1.0.x 存量公告或强制重抓，先抓公告网页正文提炼门槛、网页表格与附件列表
-    if (forceRefetch || (item.enrichmentVersion || 0) < 1 || !requirements) {
+    // 1. 算法版本升级、强制刷新或缺少门槛时，真实重新抓正文与网页表格，禁止假升级！
+    if (forceRefetch || needsParserUpgrade || !requirements) {
       const resp = await smartFetch(item.url, {
         timeoutMs: 8000,
         bypassProxy: settings.bypassProxyForDomestic,
         encoding: 'auto',
       });
       if (resp.status >= 200 && resp.status < 400 && resp.body) {
+        bodyFetchedOk = true;
         const lines = htmlToStructuredLines(resp.body);
         const htmlPositions = extractHtmlPositionTables(resp.body);
+        hasTableInBody = htmlPositions.length > 0;
         attachments = extractAttachmentLinks(resp.body, resp.finalUrl);
-        requirements = extractAnnouncementRequirements(item.title, lines, htmlPositions.length > 0);
+        contentHash = makeContentHash(
+          item.title,
+          lines,
+          attachments.map((a) => a.url)
+        );
+        requirements = extractAnnouncementRequirements(item.title, lines, hasTableInBody);
         positions = htmlPositions;
+      } else if (!requirements) {
+        throw new Error(`拉取正文失败 (HTTP ${resp.status})`);
       }
     }
 
-    // 2. 若有待拆解的岗位表附件，后台下载并拆表（Excel / Word / 文字版 PDF）
-    const pendingAtts = attachments.filter((a) => a.isPositionTable && (forceRefetch || a.parseStatus === 'pending'));
-    if (pendingAtts.length > 0) {
-      const prepared = forceRefetch
-        ? attachments.map((a) =>
-            a.isPositionTable && a.ext !== 'zip' && a.ext !== 'image' && a.ext !== 'other'
-              ? { ...a, parseStatus: 'pending' as const, parsedRowCount: 0, errorHint: undefined }
-              : a
-          )
-        : attachments;
+    // 2. 算法升级或强制刷新时，重拆全部岗位表附件（绝不沿用旧版错位表格）
+    const shouldReParseAllAtts = forceRefetch || needsParserUpgrade;
+    const preparedAttachments = shouldReParseAllAtts
+      ? attachments.map((a) =>
+          a.isPositionTable && a.ext !== 'zip' && a.ext !== 'image' && a.ext !== 'other'
+            ? { ...a, parseStatus: 'pending' as const, parsedRowCount: 0, errorHint: undefined }
+            : a
+        )
+      : attachments;
 
+    const pendingAtts = preparedAttachments.filter(
+      (a) => a.isPositionTable && a.parseStatus === 'pending'
+    );
+    let coverage = computeTableCoverage(preparedAttachments, positions, hasTableInBody);
+
+    if (pendingAtts.length > 0) {
       const attRes = await downloadAndParseAttachments(
-        prepared,
+        preparedAttachments,
         item.url,
-        settings.bypassProxyForDomestic
+        settings.bypassProxyForDomestic,
+        hasTableInBody
       );
       attachments = attRes.attachments;
+      coverage = attRes.coverage;
       if (attRes.positions.length > 0) {
-        // 优先保留附件拆出的完整岗位表，同时不丢网页表
-        positions = positions.length > 0 ? [...positions, ...attRes.positions].slice(0, 600) : attRes.positions;
+        positions =
+          positions.length > 0 ? [...positions, ...attRes.positions].slice(0, 600) : attRes.positions;
       }
       if (attRes.extraTextLines.length > 0 && requirements) {
-        const extraReq = extractAnnouncementRequirements(item.title, attRes.extraTextLines, positions.length > 0);
+        const extraReq = extractAnnouncementRequirements(
+          item.title,
+          attRes.extraTextLines,
+          positions.length > 0
+        );
         requirements = mergeRequirements(requirements, extraReq);
       }
     }
+
+    if (requirements) {
+      requirements = { ...requirements, tableCoverage: coverage };
+    }
+
+    const contentChanged = Boolean(item.contentHash && contentHash && item.contentHash !== contentHash);
+    const allPosAttsFailed =
+      attachments.some((a) => a.isPositionTable) &&
+      attachments.filter((a) => a.isPositionTable).every((a) => a.parseStatus === 'failed');
+
+    const parseState =
+      !bodyFetchedOk && needsParserUpgrade
+        ? 'failed'
+        : allPosAttsFailed && positions.length === 0
+        ? 'failed'
+        : coverage === 'partial'
+        ? 'partial'
+        : 'complete';
 
     this.db.updateEnrichment(item.id, {
       requirements,
       attachments,
       positions,
-      enrichmentVersion: 2,
+      enrichmentVersion: parseState === 'failed' ? item.enrichmentVersion || 1 : CURRENT_PARSER_VERSION,
+      parseState,
+      contentHash: contentHash || undefined,
+      clearAiReview: contentChanged,
     });
     return positions.length;
   }
 
   /**
-   * 详情抽屉可选按需「让 AI 帮我逐条核对这篇公告」
+   * 详情抽屉可选按需「让 AI 帮我逐条核对这篇公告」（带 contentHash + profileHash 缓存校验，按相关性挑选代表岗位行）
    */
   async reviewAnnouncementWithAI(id: string): Promise<AiEligibilityReview> {
     const item = this.db.getAnnouncementById(id);
     if (!item) throw new Error('未找到该公告记录');
     const settings = this.getSettings();
     const profile = this.db.getCandidateProfile();
+    const profileHash = makeProfileHash(profile);
+    const contentHash = item.contentHash || makeContentHash(item.title, item.requirements?.rawExcerpts || [], []);
 
-    // 先尽量拿一遍最新正文供 AI 阅读（失败则退回本地摘要与门槛摘录）
+    // 若内容、个人画像与模型均未变化，直接复用缓存避免重复消耗额度
+    if (
+      item.aiReview &&
+      item.aiReview.profileHash === profileHash &&
+      item.aiReview.contentHash === contentHash &&
+      item.aiReview.model === (settings.aiModel || 'deepseek-chat')
+    ) {
+      return item.aiReview;
+    }
+
     let plainText = [item.summary, item.regRawText, ...(item.requirements?.rawExcerpts || [])].join('\n');
     try {
       const resp = await smartFetch(item.url, {
@@ -625,7 +727,20 @@ export class CrawlEngine {
       // fallback to local summary
     }
 
-    const review = await reviewAnnouncementEligibilityWithAI(item, plainText, profile, settings);
+    // 优先把本地评估排序最靠前的相关岗位排到前面喂给 AI，避免第 60 行的好岗位被截断遗漏
+    const localEv = evaluateAnnouncementFit(item, profile);
+    const prioritizedItem: Announcement =
+      localEv.positionResults.length > 0
+        ? { ...item, positions: localEv.positionResults.map((r) => r.position) }
+        : item;
+
+    const review = await reviewAnnouncementEligibilityWithAI(
+      prioritizedItem,
+      plainText,
+      profile,
+      settings,
+      { profileHash, contentHash }
+    );
     this.db.saveAiReview(id, review);
     this.onBatchUpdated();
     return review;
@@ -640,8 +755,17 @@ export class CrawlEngine {
   ): { isNew: boolean; announcement: Announcement } {
     const byUrl = this.db.getAnnouncementByUrl(incoming.url);
     if (byUrl) {
+      const contentChanged = Boolean(
+        byUrl.contentHash && incoming.contentHash && byUrl.contentHash !== incoming.contentHash
+      );
+      const keepOldParsed =
+        !contentChanged &&
+        (byUrl.enrichmentVersion || 0) >= CURRENT_PARSER_VERSION &&
+        byUrl.parseState === 'complete';
+
       const merged: Announcement = {
         ...byUrl,
+        title: incoming.title,
         regStartAt: incoming.regStartAt || byUrl.regStartAt,
         regEndAt: incoming.regEndAt || byUrl.regEndAt,
         regRawText: incoming.regRawText || byUrl.regRawText,
@@ -650,16 +774,15 @@ export class CrawlEngine {
         primaryCategory: incoming.primaryCategory,
         headcount: incoming.headcount ?? byUrl.headcount,
         summary: incoming.summary || byUrl.summary,
-        requirements: incoming.requirements || byUrl.requirements,
-        attachments:
-          (byUrl.attachments?.length || 0) > 0 && (byUrl.enrichmentVersion || 0) >= 2
-            ? byUrl.attachments
-            : incoming.attachments,
-        positions:
-          (byUrl.positions?.length || 0) > 0
-            ? byUrl.positions
-            : incoming.positions,
-        enrichmentVersion: Math.max(byUrl.enrichmentVersion || 0, incoming.enrichmentVersion || 0),
+        requirements: contentChanged ? incoming.requirements : incoming.requirements || byUrl.requirements,
+        attachments: keepOldParsed ? byUrl.attachments : incoming.attachments,
+        positions: keepOldParsed ? byUrl.positions : incoming.positions,
+        enrichmentVersion: keepOldParsed ? byUrl.enrichmentVersion : incoming.enrichmentVersion,
+        parseState: keepOldParsed ? byUrl.parseState : incoming.parseState,
+        contentHash: incoming.contentHash || byUrl.contentHash,
+        isHidden: incoming.isHidden ?? byUrl.isHidden,
+        hideReason: incoming.hideReason ?? byUrl.hideReason,
+        aiReview: contentChanged ? null : byUrl.aiReview,
         lastCheckedAt: incoming.lastCheckedAt,
         aiEnhanced: incoming.aiEnhanced || byUrl.aiEnhanced,
       };
@@ -693,7 +816,11 @@ export class CrawlEngine {
           positions: incoming.positions?.length ? incoming.positions : byFp.positions,
           enrichmentVersion: incoming.attachments?.some((a) => a.isPositionTable && a.parseStatus === 'pending')
             ? 1
-            : Math.max(byFp.enrichmentVersion || 0, incoming.enrichmentVersion || 0),
+            : incoming.enrichmentVersion,
+          parseState: incoming.attachments?.some((a) => a.isPositionTable && a.parseStatus === 'pending')
+            ? 'pending'
+            : incoming.parseState,
+          contentHash: incoming.contentHash || byFp.contentHash,
           altSources,
           lastCheckedAt: incoming.lastCheckedAt,
         };
@@ -725,7 +852,10 @@ export class CrawlEngine {
   }
 
   /**
-   * 自动关联“延长报名时间 / 补充公告”到对应的原招聘公告，并更新原公告截止日期与延期标签
+   * 严格同单位同年度关联“延长报名时间 / 补充公告 / 核减取消公告”到原招聘公告：
+   * 1) 必须核验标准化单位名称高度一致 + 年度匹配，杜绝跨单位乱挂（如体育局错挂到日报社）；
+   * 2) 仅 `supplement_extend` 允许延长母公告截止时间，`cancel_adjust` 严禁延长截止日；
+   * 3) 同一批次多条补充公告累积合并，绝不互相覆盖。
    */
   private linkSupplementNotices(): void {
     const all = this.db.queryAnnouncements({ tab: 'all' });
@@ -733,55 +863,85 @@ export class CrawlEngine {
       const st = classifyNoticeStage(a.title);
       return st === 'supplement_extend' || st === 'cancel_adjust';
     });
-    const originals = all.filter((a) => classifyNoticeStage(a.title) === 'recruitment');
+    const originalsMap = new Map<string, Announcement>();
+    for (const a of all) {
+      if (classifyNoticeStage(a.title) === 'recruitment' && !a.isHidden) {
+        originalsMap.set(a.id, { ...a, supplements: [...(a.supplements || [])] });
+      }
+    }
+    const dirtyParents = new Set<string>();
 
     for (const sup of supplements) {
-      const supKey = sup.organization || sup.title.slice(0, 16);
-      if (supKey.length < 4) continue;
+      const supStage = classifyNoticeStage(sup.title);
+      const supOrg = normalizeOrgForLink(sup.organization || sup.title);
+      const supYear = extractYearTag(sup.title);
+      if (supOrg.length < 4) continue;
 
-      const parent = originals.find(
-        (orig) =>
-          orig.id !== sup.id &&
-          orig.city === sup.city &&
-          (orig.organization === sup.organization ||
-            orig.title.includes(supKey.slice(0, 8)) ||
-            sup.title.includes(orig.organization))
-      );
+      let bestParent: Announcement | null = null;
+      let bestScore = 0;
 
-      if (!parent) continue;
-      const already = (parent.supplements || []).some((s) => s.url === sup.url);
-      if (already) continue;
+      for (const orig of originalsMap.values()) {
+        if (orig.id === sup.id) continue;
+        if (orig.city && sup.city && orig.city !== sup.city) continue;
 
-      const updatedSupplements = [
-        ...(parent.supplements || []),
+        const origYear = extractYearTag(orig.title);
+        if (supYear && origYear && supYear !== origYear) continue;
+
+        const origOrg = normalizeOrgForLink(orig.organization || orig.title);
+        if (origOrg.length < 4) continue;
+
+        let score = 0;
+        if (origOrg === supOrg) {
+          score = 100;
+        } else if (
+          (origOrg.length >= 6 && supOrg.includes(origOrg)) ||
+          (supOrg.length >= 6 && origOrg.includes(supOrg))
+        ) {
+          score = 75;
+        } else if (orig.sourceId === sup.sourceId && origOrg.slice(0, 6) === supOrg.slice(0, 6)) {
+          score = 60;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestParent = orig;
+        }
+      }
+
+      if (!bestParent || bestScore < 60) continue;
+      if ((bestParent.supplements || []).some((s) => s.url === sup.url)) continue;
+
+      bestParent.supplements = [
+        ...(bestParent.supplements || []),
         {
           title: sup.title,
           url: sup.url,
           publishDate: sup.publishDate,
-          detectedNewDeadline: sup.regEndAt || undefined,
+          detectedNewDeadline: supStage === 'supplement_extend' ? sup.regEndAt || undefined : undefined,
         },
       ];
 
-      let regEndAt = parent.regEndAt;
-      let isExtended = parent.isExtended;
-      if (sup.regEndAt && (!parent.regEndAt || sup.regEndAt > parent.regEndAt)) {
-        regEndAt = sup.regEndAt;
-        isExtended = true;
+      // 仅补充延期公告允许延长母公告截止时间；取消/核减公告严禁延长报名期限
+      if (
+        supStage === 'supplement_extend' &&
+        sup.regEndAt &&
+        (!bestParent.regEndAt || sup.regEndAt > bestParent.regEndAt)
+      ) {
+        bestParent.regEndAt = sup.regEndAt;
+        bestParent.isExtended = true;
+        bestParent.status = computeRegistrationStatus(
+          bestParent.regStartAt,
+          bestParent.regEndAt,
+          bestParent.status === 'rolling'
+        );
       }
 
-      const status = computeRegistrationStatus(
-        parent.regStartAt,
-        regEndAt,
-        parent.status === 'rolling'
-      );
+      dirtyParents.add(bestParent.id);
+    }
 
-      this.db.upsertAnnouncement({
-        ...parent,
-        regEndAt,
-        isExtended,
-        status,
-        supplements: updatedSupplements,
-      });
+    for (const pid of dirtyParents) {
+      const parent = originalsMap.get(pid);
+      if (parent) this.db.upsertAnnouncement(parent);
     }
   }
 }

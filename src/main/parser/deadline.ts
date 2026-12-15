@@ -128,6 +128,14 @@ function parseDatePoint(
   const month = mFull[2] ? Number(mFull[2]) : defaultMonth;
   const day = Number(mFull[3]);
   if (!month || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const checkDate = new Date(year, month - 1, day);
+  if (
+    checkDate.getFullYear() !== year ||
+    checkDate.getMonth() !== month - 1 ||
+    checkDate.getDate() !== day
+  ) {
+    return null;
+  }
 
   let hour = isEnd ? 17 : 9;
   let minute = 0;
@@ -358,24 +366,46 @@ export function extractRegistrationDeadline(
   };
 }
 
+function formatValidatedYmd(yStr: string, mStr: string, dStr: string): string | null {
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 2020 || y > 2035 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
 /**
- * 单独从正文/标题提取发文日期（YYYY-MM-DD）
+ * 单独从正文/标题提取发文日期（YYYY-MM-DD，带严格公历合法性校验，杜绝 2026-12-60）
  */
 export function extractPublishDate(text: string, url: string, fallbackNow: Date = new Date()): string {
-  // 1. 先从 URL 提取（大汉 /2026/12/10/、TRS /t20261208_、浪潮 /202612/）
+  // 1. 先从 URL 提取（大汉 /2026/12/10/、TRS /t20261208_）
   const u1 = url.match(/\/(202[4-9])\/(\d{1,2})\/(\d{1,2})\//);
-  if (u1) return `${u1[1]}-${u1[2].padStart(2, '0')}-${u1[3].padStart(2, '0')}`;
+  if (u1) {
+    const valid = formatValidatedYmd(u1[1], u1[2], u1[3]);
+    if (valid) return valid;
+  }
 
   const u2 = url.match(/t(202[4-9])(\d{2})(\d{2})_/);
-  if (u2) return `${u2[1]}-${u2[2]}-${u2[3]}`;
+  if (u2) {
+    const valid = formatValidatedYmd(u2[1], u2[2], u2[3]);
+    if (valid) return valid;
+  }
 
   // 2. 从页面元信息/顶部文本提取“发布时间/发布日期”
-  const mMeta = text.match(/(?:发布时间|发布日期|时间|日期)[：:]\s*(202[4-9])[-/.年](\d{1,2})[-/.月](\d{1,2})/);
-  if (mMeta) return `${mMeta[1]}-${mMeta[2].padStart(2, '0')}-${mMeta[3].padStart(2, '0')}`;
+  const mMeta = text.match(/(?:发布时间|发布日期|时间|日期)[：:]\s*(202[4-9])[-/.年](\d{1,2})[-/.月](\d{1,2})(?!\d)/);
+  if (mMeta) {
+    const valid = formatValidatedYmd(mMeta[1], mMeta[2], mMeta[3]);
+    if (valid) return valid;
+  }
 
   // 3. 普通 YYYY-MM-DD（优先前 800 字符）
-  const mAny = text.slice(0, 800).match(/(202[4-9])[-/](\d{1,2})[-/](\d{1,2})/);
-  if (mAny) return `${mAny[1]}-${mAny[2].padStart(2, '0')}-${mAny[3].padStart(2, '0')}`;
+  for (const mAny of text.slice(0, 800).matchAll(/(?<!\d)(202[4-9])[-/](\d{1,2})[-/](\d{1,2})(?!\d)/g)) {
+    const valid = formatValidatedYmd(mAny[1], mAny[2], mAny[3]);
+    if (valid) return valid;
+  }
 
   return formatDateYmd(fallbackNow);
 }

@@ -1,3 +1,5 @@
+import type { EducationLevel, MajorMatchKind } from './types';
+
 /**
  * 教育部常见学科门类、一级专业类与具体专业对照库（纯本地离线、防误杀专用）
  * 覆盖山东省考、事业编统考、公立医院、高校与省属国企高频专业及常用统称别名。
@@ -237,12 +239,21 @@ export const MAJOR_TAXONOMY: MajorCategoryEntry[] = [
     discipline: '管理学',
     disciplineAliases: ['管理类', '经管类', '财经类', '管理学类', '管理学门类'],
     category: '工商管理类',
-    categoryAliases: ['财会类', '财务会计类', '会计类', '会计审计类', '财经类', '经管类', '企业管理类'],
+    categoryAliases: ['企业管理类', '商科类', '经管类', '管理类'],
     majors: [
-      '工商管理', '市场营销', '会计学', '财务管理', '国际商务', '人力资源管理',
-      '审计学', '资产评估', '物业管理', '文化产业管理', '劳动关系', '体育经济与管理',
-      '财务会计教育', '市场营销教育', '大数据与会计', '大数据与财务管理', '大数据与审计',
-      '会计', '审计', '工商企业管理', '企业管理',
+      '工商管理', '市场营销', '国际商务', '人力资源管理',
+      '物业管理', '文化产业管理', '劳动关系', '体育经济与管理',
+      '市场营销教育', '工商企业管理', '企业管理', 'MBA',
+    ],
+  },
+  {
+    discipline: '管理学',
+    disciplineAliases: ['管理类', '经管类', '财经类', '管理学类', '管理学门类'],
+    category: '会计审计与财会类',
+    categoryAliases: ['工商管理类', '财会类', '财务会计类', '会计类', '会计审计类', '财经类', '经管类'],
+    majors: [
+      '会计学', '财务管理', '审计学', '资产评估', '财务会计教育',
+      '大数据与会计', '大数据与财务管理', '大数据与审计', '会计', '审计', 'MPAcc',
     ],
   },
   {
@@ -473,8 +484,15 @@ export const MAJOR_TAXONOMY: MajorCategoryEntry[] = [
     discipline: '医学',
     disciplineAliases: ['医药卫生类', '医疗卫生类', '医学门类'],
     category: '药学类',
-    categoryAliases: ['药学', '中药学类', '医药类'],
-    majors: ['药学', '药物制剂', '临床药学', '药事管理', '药物分析', '药物化学', '海洋药学', '中药学', '中药资源与开发', '中草药栽培与鉴定', '中药制药'],
+    categoryAliases: ['药学', '医药类'],
+    majors: ['药学', '药物制剂', '临床药学', '药事管理', '药物分析', '药物化学', '海洋药学', '制药工程'],
+  },
+  {
+    discipline: '医学',
+    disciplineAliases: ['医药卫生类', '医疗卫生类', '医学门类'],
+    category: '中药学类',
+    categoryAliases: ['中药类', '中医药类'],
+    majors: ['中药学', '中药资源与开发', '中草药栽培与鉴定', '中药制药', '藏药学', '蒙药学'],
   },
   {
     discipline: '医学',
@@ -579,19 +597,31 @@ export interface ExpandedMajorProfile {
   categoryTerms: string[];
   disciplineTerms: string[];
   displayLabels: string[]; // 用于界面给用户看“已自动关联的大类”
+  lawNonLawOnly?: boolean; // 区分 法律（非法学） vs 法律（法学）
 }
 
+const MAJOR_ALIAS_MAP: Record<string, string> = {
+  MBA: '工商管理',
+  EMBA: '工商管理',
+  MPA: '公共管理',
+  MPACC: '会计学',
+  JM: '法律',
+};
+
 export function normalizeMajorToken(s: string): string {
+  const upper = s.trim().toUpperCase();
+  if (MAJOR_ALIAS_MAP[upper]) return MAJOR_ALIAS_MAP[upper];
   return s
-    .replace(/[（(][^)）]{0,20}[)）]/g, '') // 去除专业代码或后缀括号如 (080902) / (师范)
+    .replace(/[（(][^)）]{0,24}[)）]/g, '') // 去除专业代码或后缀括号如 (080902) / (师范)
     .replace(/[A-Za-z0-9.\-_]+/g, '')
     .replace(/\s+/g, '')
+    .replace(/(?:及|等)?相关(?:专业|学科)?$/g, '')
     .replace(/(专业|方向)$/g, '')
     .trim();
 }
 
 /**
- * 将用户填写的 1~2 个专业名自动展开为：精确专业名 + 同类专业大类 + 所属学科门类
+ * 将用户填写的 1~3 个专业名自动展开为：精确专业名 + 同类专业大类 + 所属学科门类（严格有向，防误交叉）
  */
 export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
   const cleanInputs = rawMajors
@@ -603,23 +633,31 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
   const categorySet = new Set<string>();
   const disciplineSet = new Set<string>();
   const displaySet = new Set<string>();
+  let lawNonLawOnly = false;
 
   for (const input of cleanInputs) {
+    if (/法律[（(]非法学[)）]/.test(input)) {
+      lawNonLawOnly = true;
+    }
     const norm = normalizeMajorToken(input);
     if (!norm) continue;
     exactSet.add(norm);
-    // 常见“xx学”去掉“学”字的短称（长度 >= 3 时，避免“法学”缩成单字“法”）
-    if (norm.length >= 3 && norm.endsWith('学')) {
+    // 仅在安全条件下保留去“学”短称（防止 医学影像学 缩成 医学影像 后误匹配 医学影像技术，防止 药学 缩成 药）
+    if (norm.length >= 3 && norm.endsWith('学') && !/(医学影像学|口腔医学|临床医学|中医学|预防医学|基础医学)/.test(norm)) {
       exactSet.add(norm.slice(0, -1));
     }
 
     for (const entry of MAJOR_TAXONOMY) {
       const hitMajor = entry.majors.some((m) => {
         const mn = normalizeMajorToken(m);
+        if (!mn) return false;
+        if (mn === norm) return true;
+        // 严格防误匹配：中药学≠药学，医学影像技术≠医学影像学
+        if (/(?:中药|中医学|中医)/.test(mn) !== /(?:中药|中医学|中医)/.test(norm)) return false;
+        if (/技术$/.test(mn) !== /技术$/.test(norm)) return false;
         return (
-          mn === norm ||
-          (norm.length >= 3 && mn.includes(norm)) ||
-          (mn.length >= 3 && norm.includes(mn))
+          (norm.length >= 4 && mn.includes(norm)) ||
+          (mn.length >= 4 && norm.includes(mn))
         );
       });
       const hitCategory =
@@ -629,10 +667,13 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
 
       if (hitMajor || hitCategory) {
         categorySet.add(entry.category);
-        categorySet.add(entry.category.replace(/类$/, ''));
+        if (entry.category.length >= 4) {
+          categorySet.add(entry.category.replace(/类$/, ''));
+        }
         for (const alias of entry.categoryAliases) {
           categorySet.add(alias);
-          if (alias.endsWith('类') && alias.length >= 3) {
+          // 仅对 >=4 字的专有类别名去“类”（如 计算机类 -> 计算机），严禁把“管理类/经济类”截成裸2字“管理/经济”误穿其他专业！
+          if (alias.endsWith('类') && alias.length >= 4) {
             categorySet.add(alias.slice(0, -1));
           }
         }
@@ -651,11 +692,13 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
     categoryTerms: [...categorySet],
     disciplineTerms: [...disciplineSet],
     displayLabels: [...displaySet],
+    lawNonLawOnly,
   };
 }
 
 export interface MajorMatchOutcome {
   status: 'match' | 'uncertain' | 'mismatch';
+  kind: MajorMatchKind;
   reason: string;
 }
 
@@ -668,79 +711,196 @@ const SPECIFIC_MAJOR_SIGNAL_RE =
   /(类|专业|学|工程|技术|管理|医学|护理|教育|师范|法律|法学|会计|财务|审计|金融|经济|中文|汉语|新闻|英语|数学|物理|化学|生物|地理|计算机|软件|网络|电子|通信|自动化|电气|机械|土木|建筑|水利|测绘|化工|材料|能源|交通|环境|食品|安全|临床|口腔|药学|中药|中医|检验|影像|康复|预防|农学|园艺|园林|林学|兽医|艺术|音乐|美术|舞蹈|体育|设计|播音|历史|哲学|心理|统计|物流|电商|旅游|档案|公安|思政|政法|机电|土建|文秘|财会|财经)/;
 
 /**
- * 判断一条岗位或公告的“专业要求原文”是否与用户所学专业匹配。
- * 铁律：宁可标 uncertain（需核对），绝不轻易误杀！
+ * 若岗位专业要求按学历分段（如 “本科：护理学；研究生：不限专业”），按候选人学历精确抽取对应段，避免本科被研究生段误放行
+ */
+export function selectMajorTextForEducation(
+  rawRequirement: string,
+  userEdu?: EducationLevel | '',
+  majorByEducation?: { college?: string; bachelor?: string; master?: string; doctor?: string }
+): string {
+  if (majorByEducation && userEdu) {
+    if (userEdu === 'doctor' && (majorByEducation.doctor || majorByEducation.master)) {
+      return majorByEducation.doctor || majorByEducation.master || rawRequirement;
+    }
+    if (userEdu === 'master' && majorByEducation.master) {
+      return majorByEducation.master;
+    }
+    if (userEdu === 'bachelor' && majorByEducation.bachelor) {
+      return majorByEducation.bachelor;
+    }
+    if (userEdu === 'college' && majorByEducation.college) {
+      return majorByEducation.college;
+    }
+  }
+
+  const s = (rawRequirement || '').trim();
+  if (!s || !userEdu) return s;
+
+  const markerRe = /(大专|专科|本科|大学本科|硕士|硕士研究生|研究生|博士|博士研究生)\s*(?:专业)?\s*[：:]/g;
+  const matches = [...s.matchAll(markerRe)];
+  if (matches.length === 0) return s;
+
+  const branches: Partial<Record<EducationLevel, string>> = {};
+  for (let i = 0; i < matches.length; i++) {
+    const label = matches[i][1];
+    const start = (matches[i].index || 0) + matches[i][0].length;
+    const end = i + 1 < matches.length ? matches[i + 1].index || s.length : s.length;
+    const seg = s.slice(start, end).replace(/^[；;、,，\s]+|[；;、,，\s]+$/g, '').trim();
+    if (!seg) continue;
+    if (/博士/.test(label)) branches.doctor = seg;
+    else if (/硕士|研究生/.test(label)) branches.master = seg;
+    else if (/本科/.test(label)) branches.bachelor = seg;
+    else if (/大专|专科/.test(label)) branches.college = seg;
+  }
+
+  if (userEdu === 'doctor') return branches.doctor || branches.master || s;
+  if (userEdu === 'master') return branches.master || branches.bachelor || s;
+  if (userEdu === 'bachelor') return branches.bachelor || s;
+  if (userEdu === 'college') return branches.college || s;
+  return s;
+}
+
+/**
+ * 判断一条岗位或公告的“专业要求原文”是否与用户所学专业匹配（带严格结构化证据 kind、括号排除、学历分支与防空单元格误绿）
  */
 export function matchMajorRequirement(
   requirementText: string,
   expanded: ExpandedMajorProfile,
-  isFromPositionTable = false
+  isFromPositionTable = false,
+  userEdu?: EducationLevel | '',
+  majorByEducation?: { college?: string; bachelor?: string; master?: string; doctor?: string }
 ): MajorMatchOutcome {
   if (!expanded.rawMajors.length) {
-    return { status: 'uncertain', reason: '你尚未填写所学专业' };
+    return { status: 'uncertain', kind: 'unknown', reason: '你尚未填写所学专业' };
   }
 
-  const clean = (requirementText || '').replace(/\s+/g, ' ').trim();
-  if (!clean || clean === '-' || clean === '/' || clean === '无') {
-    return isFromPositionTable
-      ? { status: 'match', reason: '岗位表未限定专业' }
-      : { status: 'uncertain', reason: '正文未写明专业要求，请查看岗位表' };
+  const selected = selectMajorTextForEducation(requirementText, userEdu, majorByEducation);
+  const clean = (selected || '').replace(/\s+/g, ' ').trim();
+  // 铁律：岗位表专业列空白或占位符一律返回 unknown（待核对），严禁冒充“不限专业”判绿！
+  if (!clean || /^[-—/\\无\s]+$/.test(clean)) {
+    return {
+      status: 'uncertain',
+      kind: 'unknown',
+      reason: isFromPositionTable ? '岗位表未写明专业要求，建议核对原文' : '正文未写明专业要求，请查看岗位表',
+    };
   }
 
-  if (UNLIMITED_MAJOR_RE.test(clean)) {
-    return { status: 'match', reason: '专业不限' };
+  // 1. 先检查括号排除条款，如“工商管理类（不含工商管理）”“法学类（法律非法学除外）”
+  const exclMatches = [
+    ...clean.matchAll(/[（(]\s*(?:不含|不包括|除去|不含以下|仅限非)([^)）]{2,40})[)）]/g),
+    ...clean.matchAll(/[（(]\s*([^)）]{2,30}?)(?:除外|不招)[)）]/g),
+  ];
+  for (const em of exclMatches) {
+    const excludedSeg = em[1] || '';
+    const exclTokens = excludedSeg
+      .split(/[、,，;；/|\s]+/)
+      .map((t) => normalizeMajorToken(t))
+      .filter((t) => t.length >= 2);
+    for (const exact of expanded.exactTerms) {
+      if (exclTokens.some((et) => et === exact)) {
+        return {
+          status: 'mismatch',
+          kind: 'conflict',
+          reason: `岗位明确排除「${exact}」专业`,
+        };
+      }
+    }
   }
 
-  if (REFER_TABLE_RE.test(clean) && clean.length < 36) {
-    return { status: 'uncertain', reason: '专业要求写在附件岗位表中' };
+  // 2. 区分 法律（非法学） vs 法律（法学）
+  if (expanded.lawNonLawOnly && /法律[（(]法学[)）]/.test(clean) && !/法律[（(]非法学[)）]|法学类|法律硕士/.test(clean)) {
+    return {
+      status: 'mismatch',
+      kind: 'conflict',
+      reason: '岗位限法律（法学），不含法律（非法学）',
+    };
   }
 
-  // 把要求原文拆分为独立片段，既做精确匹配，也做专业大类与学科门类兼容匹配
-  const tokens = clean
-    .split(/[、,，;；。\n\r/|及和或与]+/)
+  // 3. 明确写明“专业不限”
+  const cleanWithoutExcl = clean.replace(/[（(][^()（）]{0,40}(?:不含|除外)[^()（）]{0,40}[)）]/g, '');
+  if (UNLIMITED_MAJOR_RE.test(cleanWithoutExcl)) {
+    return { status: 'match', kind: 'unlimited', reason: '明确注明专业不限' };
+  }
+
+  if (REFER_TABLE_RE.test(cleanWithoutExcl) && cleanWithoutExcl.length < 36) {
+    return { status: 'uncertain', kind: 'unknown', reason: '专业要求写在附件岗位表中' };
+  }
+
+  // 拆分为独立片段：严禁按“与/及/和”切分（会拆碎“交通运输规划与管理”“计算机科学与技术”“海洋经济与管理”等教育部标准专业名！）
+  const rawTokens = cleanWithoutExcl
+    .split(/[、,，;；。\n\r/|]+|以及|或者|或/)
     .map((t) => normalizeMajorToken(t))
     .filter((t) => t.length >= 2);
 
-  // 1. 精确匹配用户具体专业
+  // 4. 精确匹配用户具体专业（严格边界：token 不以“类”结尾，且防 中药学/药学、医学影像技术/医学影像学 误穿）
   for (const exact of expanded.exactTerms) {
-    if (clean.includes(exact) || tokens.some((tk) => tk === exact || (exact.length >= 3 && tk.includes(exact)))) {
-      return { status: 'match', reason: `直接命中专业「${exact}」` };
+    const exactHit = rawTokens.some((tk) => {
+      if (tk.endsWith('类') || tk.endsWith('门类')) return false;
+      if (tk === exact) return true;
+      // 防 中药学 命中 药学、医学影像技术 命中 医学影像学
+      if (/(?:中药|中医)/.test(tk) !== /(?:中药|中医)/.test(exact)) return false;
+      if (/技术$/.test(tk) !== /技术$/.test(exact)) return false;
+      return false;
+    });
+    if (exactHit) {
+      return { status: 'match', kind: 'exact', reason: `直接命中专业「${exact}」` };
     }
   }
 
-  // 2. 专业大类匹配（如“计算机类”“工商管理类”“财会及相关专业”）
+  // 5. 专业大类匹配（如“计算机类”“工商管理类”“会计类”）
   for (const cat of expanded.categoryTerms) {
     if (cat.length < 2) continue;
-    const catPattern = new RegExp(`(?:^|[^\\u4e00-\\u9fa5])${cat}(?:类|专业|及相关专业|相关专业|门类|方向|$|[^\\u4e00-\\u9fa5])`);
-    if (catPattern.test(clean) || tokens.some((tk) => tk === cat || tk === `${cat}类` || tk === `${cat}相关`)) {
-      return { status: 'match', reason: `符合大类「${cat.endsWith('类') ? cat : cat + '类'}」` };
+    const catCore = cat.replace(/类$/, '');
+    const catPattern = new RegExp(
+      `(?:^|[、,，;；\\s(（/])${catCore}(?:类|及相关专业|相关专业|门类|方向)(?:$|[、,，;；\\s)）/|])`
+    );
+    const tokenHit = rawTokens.some(
+      (tk) =>
+        tk === cat ||
+        tk === `${catCore}类` ||
+        tk === `${catCore}相关` ||
+        tk === `${catCore}专业`
+    );
+    if (catPattern.test(cleanWithoutExcl) || tokenHit) {
+      return {
+        status: 'match',
+        kind: 'category',
+        reason: `符合大类「${catCore}类」`,
+      };
     }
   }
 
-  // 3. 学科门类放宽匹配（如要求写“工学门类”“理工类”“经管类”“医药卫生类”）
+  // 6. 学科门类放宽匹配（如“工学门类”“理工类”“经管类”“医药卫生类”）
   for (const disc of expanded.disciplineTerms) {
     if (disc.length < 2) continue;
-    const isBroadToken = tokens.some(
-      (tk) => tk === disc || tk === `${disc}类` || tk === `${disc}门类` || tk === `${disc}科`
+    const discCore = disc.replace(/(?:门类|类)$/, '');
+    const isBroadToken = rawTokens.some(
+      (tk) => tk === disc || tk === `${discCore}类` || tk === `${discCore}门类` || tk === `${discCore}科`
     );
-    const broadRe = new RegExp(`(?:^|[、,，;；\\s(（])${disc}(?:门类|类|科|专业|及相关)?(?:$|[、,，;；\\s)）])`);
-    if (isBroadToken || broadRe.test(clean)) {
-      return { status: 'match', reason: `符合学科门类「${disc}」` };
+    const broadRe = new RegExp(
+      `(?:^|[、,，;；\\s(（])${discCore}(?:门类|类|科|专业|及相关)?(?:$|[、,，;；\\s)）])`
+    );
+    if (isBroadToken || broadRe.test(cleanWithoutExcl)) {
+      return { status: 'match', kind: 'discipline', reason: `符合学科门类「${disc}」` };
     }
   }
 
-  // 4. 没命中时，确认原文确实明确列出了其他具体专业，才判 mismatch；否则保守标 uncertain 防误杀
+  // 7. 没命中时，确认原文确实明确列出了其他具体专业才判 conflict；否则保守标 unknown 防误杀
   if (
-    /相关专业$/.test(clean) && clean.length <= 8 ||
-    /符合岗位|满足岗位|与岗位相符|详见/.test(clean)
+    (/相关专业$/.test(cleanWithoutExcl) && cleanWithoutExcl.length <= 8) ||
+    /符合岗位|满足岗位|与岗位相符|详见/.test(cleanWithoutExcl)
   ) {
-    return { status: 'uncertain', reason: `专业表述较宽泛（${clean.slice(0, 22)}），建议人工核对` };
+    return {
+      status: 'uncertain',
+      kind: 'unknown',
+      reason: `专业表述较宽泛（${cleanWithoutExcl.slice(0, 22)}），建议人工核对`,
+    };
   }
 
-  if (SPECIFIC_MAJOR_SIGNAL_RE.test(clean) && (isFromPositionTable || tokens.length > 0)) {
-    const shortReq = clean.length > 26 ? `${clean.slice(0, 26)}…` : clean;
-    return { status: 'mismatch', reason: `要求专业「${shortReq}」` };
+  if (SPECIFIC_MAJOR_SIGNAL_RE.test(cleanWithoutExcl) && (isFromPositionTable || rawTokens.length > 0)) {
+    const shortReq = cleanWithoutExcl.length > 26 ? `${cleanWithoutExcl.slice(0, 26)}…` : cleanWithoutExcl;
+    return { status: 'mismatch', kind: 'conflict', reason: `要求专业「${shortReq}」` };
   }
 
-  return { status: 'uncertain', reason: '专业要求未完全识别，建议核对原文' };
+  return { status: 'uncertain', kind: 'unknown', reason: '专业要求未完全识别，建议核对原文' };
 }

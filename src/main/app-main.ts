@@ -431,10 +431,15 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
     ipcMain.handle(
       'announcements:export-excel',
-      async (_, filter: AnnouncementFilter, onlyQualified = false) => {
+      async (_, filter: AnnouncementFilter, onlyQualified = false, selectedIds?: string[]) => {
         let list = db.queryAnnouncements(filter);
         const profile = db.getCandidateProfile();
-        if (onlyQualified && hasConfiguredProfile(profile)) {
+        if (Array.isArray(selectedIds) && selectedIds.length > 0) {
+          const mapById = new Map(list.map((a) => [a.id, a]));
+          list = selectedIds
+            .map((id) => mapById.get(id))
+            .filter((a): a is NonNullable<typeof a> => Boolean(a));
+        } else if (onlyQualified && hasConfiguredProfile(profile)) {
           list = list.filter((a) => evaluateAnnouncementFit(a, profile).fitLevel !== 'mismatch');
         }
         const { canceled, filePath } = await dialog.showSaveDialog({

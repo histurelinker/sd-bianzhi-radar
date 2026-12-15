@@ -37,7 +37,8 @@ export interface RadarBridgeApi {
   ) => Promise<boolean>;
   exportExcel: (
     filter: AnnouncementFilter,
-    onlyQualified?: boolean
+    onlyQualified?: boolean,
+    selectedIds?: string[]
   ) => Promise<{ canceled: boolean; filePath?: string; count?: number }>;
   getCandidateProfile: () => Promise<CandidateProfile>;
   saveCandidateProfile: (patch: Partial<CandidateProfile>) => Promise<CandidateProfile>;
@@ -94,8 +95,8 @@ const api: RadarBridgeApi = {
   queryAnnouncements: (filter) => ipcRenderer.invoke('announcements:query', filter),
   getStats: () => ipcRenderer.invoke('announcements:stats'),
   updateAnnouncementState: (id, patch) => ipcRenderer.invoke('announcements:update-state', id, patch),
-  exportExcel: (filter, onlyQualified = false) =>
-    ipcRenderer.invoke('announcements:export-excel', filter, onlyQualified),
+  exportExcel: (filter, onlyQualified = false, selectedIds?: string[]) =>
+    ipcRenderer.invoke('announcements:export-excel', filter, onlyQualified, selectedIds),
   getCandidateProfile: () => ipcRenderer.invoke('profile:get'),
   saveCandidateProfile: (patch) => ipcRenderer.invoke('profile:save', patch),
   startEnrich: (limit) => ipcRenderer.invoke('enrich:start', limit),

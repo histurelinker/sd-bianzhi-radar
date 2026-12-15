@@ -102,10 +102,24 @@ export interface CandidateProfile {
   excludeKeywords: string[];
 }
 
+export type DocumentKind =
+  | 'position_table'
+  | 'application_form'
+  | 'exam_result'
+  | 'adjustment'
+  | 'recruitment_notice'
+  | 'unknown';
+
+export type ParseState = 'pending' | 'partial' | 'complete' | 'failed';
+export type TableCoverage = 'complete' | 'partial' | 'unknown';
+export type MajorMatchKind = 'exact' | 'category' | 'discipline' | 'unlimited' | 'unknown' | 'conflict';
+export type DisplayTier = 'precise' | 'qualified' | 'pending' | 'low_fit' | 'mismatch';
+
 export interface AttachmentInfo {
   title: string;
   url: string;
   ext: 'xlsx' | 'xls' | 'docx' | 'doc' | 'pdf' | 'zip' | 'image' | 'other';
+  documentKind?: DocumentKind;
   isPositionTable: boolean;
   parseStatus: 'pending' | 'parsed' | 'skipped' | 'unsupported' | 'failed';
   parsedRowCount: number;
@@ -121,6 +135,13 @@ export interface PositionRow {
   education: string;
   professionalTitle?: string;
   major: string;
+  /** 按学历拆分的专业分支（如本科专业列 vs 研究生专业列） */
+  majorByEducation?: {
+    college?: string;
+    bachelor?: string;
+    master?: string;
+    doctor?: string;
+  };
   age: string;
   gradStatus: string;
   political: string;
@@ -136,6 +157,8 @@ export interface AnnouncementRequirements {
   minTitle?: ProfessionalTitleLevel | null;
   titleText?: string;
   titleOrEducation?: EducationLevel | null;
+  /** 学历与职称双向替代条款（如：博士学位或副高级及以上职称） */
+  educationOrTitle?: ProfessionalTitleLevel | null;
   maxAge: number | null;
   maxAgeMaster: number | null;
   maxAgeDoctor: number | null;
@@ -152,9 +175,11 @@ export interface AnnouncementRequirements {
   certsRequired: string[];
   majorsMentioned: string[];
   unlimitedMajor: boolean;
+  specialAudience?: string[];
   cardBadges: string[];
   rawExcerpts: string[];
   hasTableInBody: boolean;
+  tableCoverage?: TableCoverage;
   parsedAt?: string;
 }
 
@@ -163,6 +188,10 @@ export type FitLevel = 'match' | 'maybe' | 'mismatch' | 'unset';
 export interface PositionMatchResult {
   position: PositionRow;
   fit: 'match' | 'maybe' | 'mismatch';
+  displayTier?: DisplayTier;
+  majorMatchKind?: MajorMatchKind;
+  relevanceScore?: number;
+  lowFitReasons?: string[];
   passReasons: string[];
   uncertainReasons: string[];
   failReasons: string[];
@@ -170,12 +199,20 @@ export interface PositionMatchResult {
 
 export interface MatchEvaluation {
   fitLevel: FitLevel;
+  /** 五档精细展示归类：精准对口 / 符合条件 / 信息待核 / 层级低相关 / 明确不符 */
+  displayTier: DisplayTier | 'unset';
+  /** 同档内相关性排序分（0~100，分高靠前） */
+  relevanceScore: number;
+  majorMatchKind: MajorMatchKind;
+  coverage: TableCoverage;
   headline: string;
   passReasons: string[];
   uncertainReasons: string[];
+  lowFitReasons: string[];
   failReasons: string[];
   matchedPositionCount: number;
   maybePositionCount: number;
+  lowFitPositionCount: number;
   totalPositionCount: number;
   positionResults: PositionMatchResult[];
   matchedByExclusion?: string;
@@ -187,6 +224,9 @@ export interface AiEligibilityReview {
   reasons: string[];
   suggestedPositions: string[];
   checkedAt: string;
+  profileHash?: string;
+  contentHash?: string;
+  model?: string;
 }
 
 export interface EnrichProgress {
@@ -220,11 +260,15 @@ export interface Announcement {
   isExtended: boolean;          // 是否被补充公告延长报名
   supplements: SupplementLink[];
   altSources: { name: string; url: string }[];
-  // v1.1.0 资格门槛与岗位表结构化缓存
+  // v1.1.0+ 资格门槛、岗位表结构化缓存与解析版本状态
   requirements?: AnnouncementRequirements;
   attachments?: AttachmentInfo[];
   positions?: PositionRow[];
   enrichmentVersion?: number;
+  parseState?: ParseState;
+  contentHash?: string;
+  isHidden?: boolean;
+  hideReason?: string;
   aiReview?: AiEligibilityReview | null;
   // 本地用户状态
   isBookmarked: boolean;

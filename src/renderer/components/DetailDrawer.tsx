@@ -107,22 +107,22 @@ export const DetailDrawer: React.FC<Props> = ({
         ? evaluation.positionResults
         : item.positions.map((p) => ({
             position: p,
-            fit: 'maybe' as const,
+            fit: (evaluation?.fitLevel === 'mismatch' ? 'mismatch' : 'maybe') as 'match' | 'maybe' | 'mismatch',
+            displayTier: (evaluation?.displayTier === 'unset' ? 'pending' : evaluation?.displayTier || 'pending'),
+            lowFitReasons: evaluation?.lowFitReasons || [],
             passReasons: [],
-            uncertainReasons: [],
-            failReasons: [],
+            uncertainReasons: evaluation?.fitLevel === 'mismatch' ? [] : ['公告尚未完成逐行比对'],
+            failReasons: evaluation?.failReasons || [],
           }));
 
     let filtered = list;
     if (profileActive && posTab === 'qualified') {
-      const q = list.filter((r) => r.fit === 'match' || r.fit === 'maybe');
-      // 如果表里没有符合的，仍允许看空提示并一键切“全部岗位”
-      filtered = q;
+      filtered = list.filter((r) => r.fit === 'match' || r.fit === 'maybe');
     }
     if (posSearch.trim()) {
       const kw = posSearch.trim().toLowerCase();
       filtered = filtered.filter((r) =>
-        `${r.position.unit} ${r.position.postName} ${r.position.major} ${r.position.education} ${r.position.other}`
+        `${r.position.unit} ${r.position.postName} ${r.position.major} ${r.position.education} ${r.position.workExp} ${r.position.other}`
           .toLowerCase()
           .includes(kw)
       );
@@ -196,29 +196,43 @@ export const DetailDrawer: React.FC<Props> = ({
         {profileActive ? (
           <div
             className={`rounded-xl border p-3.5 space-y-2 text-xs ${
-              evaluation.fitLevel === 'match'
+              evaluation.displayTier === 'precise'
                 ? 'bg-emerald-50/80 border-emerald-300'
-                : evaluation.fitLevel === 'mismatch'
+                : evaluation.displayTier === 'qualified'
+                ? 'bg-blue-50/80 border-blue-300'
+                : evaluation.displayTier === 'low_fit'
+                ? 'bg-slate-100/90 border-slate-300'
+                : evaluation.displayTier === 'mismatch'
                 ? 'bg-rose-50/80 border-rose-300'
                 : 'bg-amber-50/80 border-amber-300'
             }`}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 font-extrabold text-sm">
-                {evaluation.fitLevel === 'match' ? (
+                {evaluation.displayTier === 'precise' ? (
                   <>
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span className="text-emerald-900">符合可报 · {evaluation.headline}</span>
+                    <span className="text-emerald-900">精准对口 · {evaluation.headline}</span>
                   </>
-                ) : evaluation.fitLevel === 'mismatch' ? (
+                ) : evaluation.displayTier === 'qualified' ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span className="text-blue-900">符合条件 · {evaluation.headline}</span>
+                  </>
+                ) : evaluation.displayTier === 'low_fit' ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span className="text-slate-800">层级/经验低相关 · {evaluation.headline}</span>
+                  </>
+                ) : evaluation.displayTier === 'mismatch' ? (
                   <>
                     <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                    <span className="text-rose-900">大概率不符合 · {evaluation.headline}</span>
+                    <span className="text-rose-900">明确不符合 · {evaluation.headline}</span>
                   </>
                 ) : (
                   <>
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span className="text-amber-900">需再核对 · {evaluation.headline}</span>
+                    <span className="text-amber-900">信息待核 · {evaluation.headline}</span>
                   </>
                 )}
               </div>
@@ -235,6 +249,17 @@ export const DetailDrawer: React.FC<Props> = ({
                 {evaluation.failReasons.map((r, idx) => (
                   <li key={idx} className="flex items-start gap-1.5">
                     <span className="font-bold">✗</span>
+                    <span>{r}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {evaluation.lowFitReasons.length > 0 && (
+              <ul className="space-y-1 text-slate-700">
+                {evaluation.lowFitReasons.map((r, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="font-bold">▽</span>
                     <span>{r}</span>
                   </li>
                 ))}
@@ -425,7 +450,15 @@ export const DetailDrawer: React.FC<Props> = ({
                       <div className="font-bold text-slate-900">
                         {profileActive && (
                           <span className="mr-1">
-                            {pr.fit === 'match' ? '✅' : pr.fit === 'maybe' ? '🟡' : '❌'}
+                            {pr.displayTier === 'precise'
+                              ? '🟢'
+                              : pr.displayTier === 'qualified'
+                              ? '🔵'
+                              : pr.displayTier === 'pending'
+                              ? '🟡'
+                              : pr.displayTier === 'low_fit'
+                              ? '⚪'
+                              : '❌'}
                           </span>
                         )}
                         {pr.position.postName}

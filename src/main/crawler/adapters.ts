@@ -38,9 +38,23 @@ function cleanTitle(raw: string): string {
     .trim();
 }
 
+export function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 2020 || year > 2035 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(year, month - 1, day);
+  return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day;
+}
+
 function extractDateNearText(str: string): string | undefined {
-  const m = str.match(/(202[4-9])[-/.年](\d{1,2})[-/.月](\d{1,2})/);
-  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  const matches = str.matchAll(/(?<!\d)(202[4-9])[-/.年](\d{1,2})[-/.月](\d{1,2})(?!\d)/g);
+  for (const m of matches) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (isValidCalendarYmd(y, mo, d)) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
   return undefined;
 }
 

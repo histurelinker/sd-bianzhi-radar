@@ -7,7 +7,14 @@ import * as XLSX from 'xlsx';
 import { SHANDONG_REGIONS } from '../shared/shandong-regions';
 import { Announcement, CandidateProfile, RulesBundle } from '../shared/types';
 import { expandUserMajors, matchMajorRequirement } from '../shared/major-taxonomy';
-import { DEFAULT_CANDIDATE_PROFILE, evaluateAnnouncementFit } from '../shared/matcher';
+import {
+  DEFAULT_CANDIDATE_PROFILE,
+  detectAgeLimitForUser,
+  detectMinTitleFromText,
+  detectRequiredCertsDetailed,
+  detectRequiredWorkYears,
+  evaluateAnnouncementFit,
+} from '../shared/matcher';
 import {
   buildNoticeFingerprint,
   classifyEmploymentCategories,
@@ -16,10 +23,19 @@ import {
   inferCityAndCounty,
   isDirectoryIndexUrl,
 } from '../main/parser/classifier';
-import { extractRegistrationDeadline, htmlToStructuredLines } from '../main/parser/deadline';
-import { addChineseWorkdays, formatDateYmd } from '../main/parser/holidays';
-import { extractAnnouncementRequirements } from '../main/parser/requirements';
 import {
+  extractPublishDate,
+  extractRegistrationDeadline,
+  htmlToStructuredLines,
+} from '../main/parser/deadline';
+import { addChineseWorkdays, formatDateYmd } from '../main/parser/holidays';
+import {
+  extractAnnouncementRequirements,
+  mergeRequirements,
+} from '../main/parser/requirements';
+import {
+  classifyAttachmentDocumentKind,
+  computeTableCoverage,
   extractAttachmentLinks,
   extractHtmlPositionTables,
   parseExcelBuffer,
@@ -798,4 +814,621 @@ test('三层轻量热更管理器：校验解包、路径穿越拦截、崩溃2�
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('v1.2.1 附件深度解析：二维合并单元格、多专业学历分支、打包任职资格拆解与非岗位表精准拒识', () => {
+  // 1. HTML rowspan + colspan 合并单元格重建
+  const mergedHtml = `
+    <table>
+      <tr><th>招聘单位</th><th>岗位名称</th><th>人数</th><th>学历要求</th><th>专业要求</th></tr>
+      <tr><td rowspan="2">济南市某研究院</td><td>经济分析岗</td><td>2</td><td rowspan="2">硕士研究生及以上</td><td>工商管理、金融学</td></tr>
+      <tr><td>产业研究岗</td><td>1</td><td>应用经济学</td></tr>
+    </table>
+  `;
+  const htmlRows = extractHtmlPositionTables(mergedHtml);
+  assert.equal(htmlRows.length, 2);
+  assert.equal(htmlRows[1].unit, '济南市某研究院');
+  assert.equal(htmlRows[1].education, '硕士研究生及以上');
+
+  // 2. Excel 真实 !merges + 双专业列（本科专业/研究生专业） + 打包任职资格列
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['招聘单位', '岗位名称', '计划数', '学历要求', '本科专业', '研究生专业', '其他条件'],
+    ['青岛市属医院', '综合管理岗', '2', '本科及以上', '护理学', '不限专业', '35周岁以下'],
+    ['', '财务专员', '1', '', '会计学', '会计学、审计学', '需初级会计证'],
+  ]);
+  ws['!merges'] = [
+    { s: { r: 1, c: 0 }, e: { r: 2, c: 0 } },
+    { s: { r: 1, c: 3 }, e: { r: 2, c: 3 } },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, '岗位表');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const parsed = parseExcelBuffer(buf, '2026岗位汇总表.xlsx');
+  assert.equal(classifyAttachmentDocumentKind('2026岗位汇总表.xlsx', 'xlsx'), 'position_table');
+  assert.equal(parsed.positions.length, 2);
+  assert.equal(parsed.positions[1].unit, '青岛市属医院');
+  assert.equal(parsed.positions[1].education, '本科及以上');
+  assert.equal(parsed.positions[0].majorByEducation?.bachelor, '护理学');
+  assert.equal(parsed.positions[0].majorByEducation?.master, '不限专业');
+
+  // 3. 国企“任职资格”打包单列自动回填学历/专业/经验
+  const wbPacked = XLSX.utils.book_new();
+  const wsPacked = XLSX.utils.aoa_to_sheet([
+    ['招聘单位', '招聘岗位', '人数', '任职资格'],
+    [
+      '山东某产投公司',
+      '资本运作岗',
+      '1',
+      '1.学历学位：硕士及以上学历；2.专业：工商管理、金融学等相关专业；3.工作经验：3年及以上投资经验；4.年龄：35周岁以下。',
+    ],
+  ]);
+  XLSX.utils.book_append_sheet(wbPacked, wsPacked, '需求表');
+  const packedParsed = parseExcelBuffer(
+    XLSX.write(wbPacked, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    '需求汇总表.xlsx'
+  );
+  assert.equal(packedParsed.positions.length, 1);
+  assert.ok(packedParsed.positions[0].education.includes('硕士'));
+  assert.ok(packedParsed.positions[0].major.includes('工商管理'));
+  assert.ok(packedParsed.positions[0].workExp.includes('3年'));
+
+  // 4. 报名登记表、成绩表、核减表必须被 DocumentKind 明确拒绝（返回 0 岗位行）
+  const formWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    formWb,
+    XLSX.utils.aoa_to_sheet([
+      ['公开招聘报名登记表'],
+      ['姓名', '性别', '民族', '出生年月', '身份证号', '毕业院校', '所学专业'],
+      ['张三', '男', '汉', '1999-01', '370102199901011234', '山东大学', '工商管理'],
+    ]),
+    '报名表'
+  );
+  const formRes = parseExcelBuffer(
+    XLSX.write(formWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    '附件2：报名登记表.xlsx'
+  );
+  assert.equal(classifyAttachmentDocumentKind('附件2：报名登记表.xlsx', 'xlsx'), 'application_form');
+  assert.equal(formRes.positions.length, 0);
+
+  const scoreWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    scoreWb,
+    XLSX.utils.aoa_to_sheet([
+      ['招聘单位', '岗位名称', '准考证号', '笔试成绩', '面试成绩', '总成绩'],
+      ['济南某局', '综合岗', '20260001001', '78.5', '84.0', '81.25'],
+    ]),
+    '成绩单'
+  );
+  const scoreRes = parseExcelBuffer(
+    XLSX.write(scoreWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    '附件：总成绩表.xlsx'
+  );
+  assert.equal(classifyAttachmentDocumentKind('附件：总成绩表.xlsx', 'xlsx'), 'exam_result');
+  assert.equal(scoreRes.positions.length, 0);
+
+  // 5. 覆盖度计算：一份已拆 + 一份失败 => partial
+  assert.equal(
+    computeTableCoverage(
+      [
+        { title: '岗位表1.xlsx', url: 'http://a/1.xlsx', ext: 'xlsx', isPositionTable: true, parseStatus: 'parsed', parsedRowCount: 10 },
+        { title: '岗位表2.pdf', url: 'http://a/2.pdf', ext: 'pdf', isPositionTable: true, parseStatus: 'unsupported', parsedRowCount: 0 },
+      ],
+      parsed.positions
+    ),
+    'partial'
+  );
+});
+
+test('v1.2.1 公告噪音、公历日期校验与编制性质防否定词反判', () => {
+  // 噪音与外省采购精准拦停
+  assert.equal(classifyNoticeStage('2026年菏泽市国资委所属事业单位公开选聘工作人员综合成绩公告'), 'post_exam_noise');
+  assert.equal(classifyNoticeStage('关于公布青岛市市立医院2026年公开招聘进入面试范围人员名单的公告'), 'post_exam_noise');
+  assert.equal(classifyNoticeStage('关于2027年第一批高校毕业生（电工类本科）招聘重新笔试的通知'), 'post_exam_noise');
+  assert.equal(classifyNoticeStage('2026年菏泽市国资委所属事业单位公开选聘工作人员选聘计划核减公告'), 'cancel_adjust');
+  assert.equal(classifyNoticeStage('洛阳市第一人民医院工会会员生日蛋糕供应商遴选公告'), 'irrelevant');
+  assert.equal(classifyNoticeStage('新疆电力交易中心有限公司2027年高校毕业生招聘公告（第一批）'), 'irrelevant');
+  assert.equal(classifyNoticeStage('附件1：省属事业单位公开招聘人员岗位汇总表.xlsx'), 'irrelevant');
+  assert.equal(classifyNoticeStage('必备！2025年山东事业单位招聘考试特训题库！'), 'irrelevant');
+
+  // 真招聘含“采购/物业”岗位严禁误杀
+  assert.equal(classifyNoticeStage('2026年山东某国企采购管理岗公开招聘公告'), 'recruitment');
+  assert.equal(classifyNoticeStage('2026年济南某集团物业管理专员招聘简章'), 'recruitment');
+
+  // 否定句与高校名防编制反判
+  const nonDisp = classifyEmploymentCategories(
+    '2026年山东某省属企业招聘公告',
+    '录用后与公司直接签订正式劳动合同，非劳务派遣用工。劳务派遣人员报考须提供原单位同意报考证明。'
+  );
+  assert.notEqual(nonDisp.primaryCategory, 'contract_dispatch');
+
+  const noBianzhi = classifyEmploymentCategories(
+    '2026年某区政务辅助人员招聘公告',
+    '本次招聘为编外临聘辅助人员，不纳入事业编制管理，由劳务派遣公司签订合同。'
+  );
+  assert.equal(noBianzhi.primaryCategory, 'contract_dispatch');
+  assert.ok(!noBianzhi.categories.includes('public_official'));
+
+  const upc = classifyEmploymentCategories(
+    '中国石油大学（华东）2026年教师和博士后招聘启事',
+    '中国石油大学（华东）是教育部直属全国重点大学，现面向海内外诚聘优秀教师。'
+  );
+  assert.notEqual(upc.primaryCategory, 'soe_direct');
+
+  // 非法公历日期（如 2026-12-60、2026-02-30）绝不入库，自动安全回退到 fallbackNow
+  const fallbackDay = new Date('2026-12-15T00:00:00Z');
+  assert.equal(extractPublishDate('发布日期：2026-12-60', 'http://example.gov.cn/1.html', fallbackDay), '2026-12-15');
+  assert.equal(extractPublishDate('发布日期：2026-02-30', 'http://example.gov.cn/1.html', fallbackDay), '2026-12-15');
+  assert.equal(extractPublishDate('发布日期：2026-12-14', 'http://example.gov.cn/1.html', fallbackDay), '2026-12-14');
+});
+
+test('v1.2.1 专业有向防串台：空单元格待核、会计/营销分离、括号排除、学历分支与 MOE 复合专业名', () => {
+  const mkt = expandUserMajors(['市场营销']);
+  const biz = expandUserMajors(['工商管理']);
+  const mba = expandUserMajors(['MBA']);
+  const lawNon = expandUserMajors(['法律（非法学）']);
+  const pharm = expandUserMajors(['药学']);
+  const imgMed = expandUserMajors(['医学影像学']);
+
+  // 1. 空白专业列永远 unknown，绝不判 match
+  const blankRes = matchMajorRequirement('', biz, true, 'master');
+  assert.equal(blankRes.status, 'uncertain');
+  assert.equal(blankRes.kind, 'unknown');
+
+  // 2. 市场营销不命中会计类（拆分工商管理类与会计审计类）
+  assert.equal(matchMajorRequirement('会计类、审计类', mkt, true, 'master').status, 'mismatch');
+  assert.equal(matchMajorRequirement('工商管理类', mkt, true, 'master').status, 'match');
+
+  // 3. MOE 复合名（含“与”）绝不拆碎误命中裸“管理”
+  assert.equal(
+    matchMajorRequirement('交通工程、交通运输、交通运输规划与管理及相关专业', biz, true, 'master').status,
+    'mismatch'
+  );
+  assert.equal(matchMajorRequirement('海洋经济与管理', biz, true, 'master').status, 'mismatch');
+  assert.equal(matchMajorRequirement('管理学、经济学、金融学', biz, true, 'master').status, 'match');
+
+  // 4. 括号排除、法律（非法学）、药学/中药学、影像学/影像技术、MBA
+  assert.equal(matchMajorRequirement('工商管理类（不含工商管理）', biz, true, 'master').status, 'mismatch');
+  assert.equal(matchMajorRequirement('法律（法学）', lawNon, true, 'master').status, 'mismatch');
+  assert.equal(matchMajorRequirement('中药学', pharm, true, 'bachelor').status, 'mismatch');
+  assert.equal(matchMajorRequirement('医学影像技术', imgMed, true, 'bachelor').status, 'mismatch');
+  assert.equal(matchMajorRequirement('工商管理、企业管理', mba, true, 'master').kind, 'exact');
+
+  // 5. 学历专属专业分支：本科护理学、研究生不限
+  const branchText = '本科：护理学；研究生：不限专业';
+  assert.equal(matchMajorRequirement(branchText, biz, true, 'master').kind, 'unlimited');
+  assert.equal(matchMajorRequirement(branchText, biz, true, 'bachelor').status, 'mismatch');
+});
+
+test('v1.2.1 正则深度修复：职称边界、年龄分支、证书否定/二选一、中文经验年限与学历防误判', () => {
+  // 职称边界：专技13/12/11与中文数字均不判高/中级；正高级职称判 senior；教授助理不误判；副研究馆员判副高
+  assert.equal(detectMinTitleFromText('专技13级', true).minTitle, null);
+  assert.equal(detectMinTitleFromText('专技12级', true).minTitle, null);
+  assert.equal(detectMinTitleFromText('专技十三级', true).minTitle, null);
+  assert.equal(detectMinTitleFromText('正高级职称', false).minTitle, 'senior');
+  assert.equal(detectMinTitleFromText('教授助理岗', false).minTitle, null);
+  assert.equal(detectMinTitleFromText('具有副研究馆员专业技术资格证', false).minTitle, 'associate_senior');
+  assert.equal(detectMinTitleFromText('具有研究馆员资格', false).minTitle, 'senior');
+
+  // 年龄分支隔离：本科35/博士40，本科生上限必须是 35 而非 40
+  assert.equal(detectAgeLimitForUser('本科35周岁以下，博士40周岁以下', 'bachelor'), 35);
+  assert.equal(detectAgeLimitForUser('本科35周岁以下，博士40周岁以下', 'doctor'), 40);
+
+  // 证书否定/优先/入职后取得均不计入 requiredNow；支持 A或B 二选一
+  const certNoReq = detectRequiredCertsDetailed(
+    '具有注册会计师(CPA)者优先；不要求教师资格证；入职后一年内取得护士执业证即可。'
+  );
+  assert.deepEqual(certNoReq.requiredNow, []);
+  const certOneOf = detectRequiredCertsDetailed('须持有注册会计师(CPA)或法律职业资格证之一。');
+  assert.equal(certOneOf.oneOfGroups.length, 1);
+  assert.equal(certOneOf.oneOfGroups[0].length, 2);
+
+  // 工作年限全格式覆盖（含中文数字、长跨度投资经验、无“以上”的3年经历）
+  assert.equal(detectRequiredWorkYears('具有3年及以上销售经验'), 3);
+  assert.equal(detectRequiredWorkYears('五年以上财务工作经历'), 5);
+  assert.equal(detectRequiredWorkYears('具有3年三级医疗机构相关工作经历'), 3);
+  assert.equal(
+    detectRequiredWorkYears('3年及以上银行、证券、基金、投资机构等相关投资经验'),
+    3
+  );
+
+  // 正文学历防污染：博士后管理办公室 / 山东医学高等专科学校博士 / 山东高速年龄子句 / 教育学误命中 / 详见招聘计划表
+  const postdocAdmin = extractAnnouncementRequirements(
+    '2026年某大学博士后管理办公室行政工作人员招聘公告',
+    ['招聘条件：具有硕士研究生及以上学历学位，35周岁以下。'],
+    false
+  );
+  assert.equal(postdocAdmin.minEducation, 'master');
+
+  const medCollegePhd = extractAnnouncementRequirements(
+    '山东医学高等专科学校2026年第二批公开招聘博士人员公告',
+    ['面向海内外公开招聘优秀博士研究生。'],
+    false
+  );
+  assert.equal(medCollegePhd.minEducation, 'doctor');
+
+  const sdhsReq = extractAnnouncementRequirements(
+    '2026年山东高速集团有限公司下半年校园招聘公告',
+    [
+      '（一）普通应届高校毕业生，符合各岗位学历及专业要求。',
+      '（四）本科毕业生25周岁及以下，硕士研究生28周岁及以下，博士研究生32周岁及以下。',
+    ],
+    true
+  );
+  assert.notEqual(sdhsReq.minEducation, 'doctor');
+
+  const eduNoiseReq = extractAnnouncementRequirements(
+    '济南政金投资有限公司公开招聘',
+    [
+      '应聘人员应提供高等教育阶段学历学位证书、教育部学历证书电子注册备案表及中国高等教育学位在线验证报告。',
+      '专业要求详见招聘计划表（附件1），不限专业以岗位表为准。',
+    ],
+    false
+  );
+  assert.ok(!eduNoiseReq.majorsMentioned.includes('教育学'));
+  assert.equal(eduNoiseReq.unlimitedMajor, false);
+
+  // mergeRequirements 取更低（更宽松）学历
+  const mergedReq = mergeRequirements(
+    { ...sdhsReq, minEducation: 'doctor', educationText: '限博士' },
+    { ...sdhsReq, minEducation: 'bachelor', educationText: '本科及以上' }
+  );
+  assert.equal(mergedReq.minEducation, 'bachelor');
+});
+
+test('v1.2.1 正交多维筛选与多画像矩阵：硕博/大专/有经验/副高/仅排除词全链路验证', () => {
+  const masterFresh: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'master',
+    professionalTitle: 'none',
+    majors: ['工商管理'],
+    birthYearMonth: '2000-08',
+    gradStatus: 'fresh_grace',
+    politicalStatus: 'mass',
+    workYears: null,
+  };
+
+  const makeAnn = (partial: Partial<Announcement>): Announcement => ({
+    id: 'm1',
+    fingerprint: '济南::测试',
+    title: '2026年山东某单位招聘公告',
+    url: 'http://example.gov.cn/m1.html',
+    sourceId: 's1',
+    sourceName: '测试源',
+    sourceLayer: 'provincial',
+    city: '济南',
+    county: '',
+    organization: '测试单位',
+    publishDate: '2026-12-14',
+    regStartAt: '2026-12-14 09:00',
+    regEndAt: '2026-12-28 17:00',
+    regRawText: '12月14日至28日',
+    status: 'open',
+    categories: ['public_official'],
+    primaryCategory: 'public_official',
+    headcount: 5,
+    summary: '招5人',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    positions: [],
+    attachments: [],
+    enrichmentVersion: 3,
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-14T00:00:00Z',
+    lastCheckedAt: '2026-12-14T00:00:00Z',
+    ...partial,
+  });
+
+  // 1. 博士1（学历列写“研究生”，其他条件写“博士；...”）必须拦掉硕士
+  const phdRowEv = evaluateAnnouncementFit(
+    makeAnn({
+      positions: [
+        {
+          rowIndex: 1,
+          sourceName: '岗位表.xlsx',
+          unit: '济南某院',
+          postName: '博士1',
+          headcount: 2,
+          education: '研究生',
+          major: '工商管理',
+          age: '40周岁以下',
+          gradStatus: '',
+          political: '',
+          workExp: '',
+          other: '博士；具有科研成果',
+          rawText: '博士1 研究生 工商管理 博士',
+        },
+      ],
+    }),
+    masterFresh
+  );
+  assert.equal(phdRowEv.displayTier, 'mismatch');
+
+  // 2. 保安 / 校长院长 / 公费师范 / 退役运动员 / 劳务派遣 => 对硕士全部进 low_fit（不谎称硬淘汰）
+  for (const title of [
+    '淄博市保安服务有限公司招聘公告',
+    '校长、院长、系主任、中高层干部招聘',
+    '2026年潍坊昌邑市招聘安置退役优秀运动员公告',
+    '劳务派遣人员招聘（派遣至某学院）',
+    '青岛西海岸新区招聘2027届国家公费师范毕业生公告',
+  ]) {
+    const ev = evaluateAnnouncementFit(makeAnn({ title }), masterFresh);
+    assert.equal(ev.displayTier, 'low_fit', `期望 ${title} 进 low_fit，实际 ${ev.displayTier}`);
+  }
+
+  // 3. 大专用户不被挡保安/一线岗；国家电网电工类本科、银行客户经理、科研助理绝不误伤
+  const collegeUser: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'college',
+    majors: [],
+    gradStatus: 'experienced',
+    workYears: 3,
+  };
+  const secForCollege = evaluateAnnouncementFit(
+    makeAnn({
+      title: '淄博市保安服务有限公司招聘公告',
+      requirements: extractAnnouncementRequirements('淄博市保安服务有限公司招聘公告', ['大专及以上学历，专业不限。']),
+    }),
+    collegeUser
+  );
+  assert.notEqual(secForCollege.displayTier, 'low_fit');
+
+  const safeRolesEv = evaluateAnnouncementFit(
+    makeAnn({
+      positions: [
+        {
+          rowIndex: 1,
+          sourceName: '岗位表.xlsx',
+          unit: '齐鲁银行',
+          postName: '银行客户经理',
+          headcount: 5,
+          education: '硕士及以上',
+          major: '工商管理',
+          age: '',
+          gradStatus: '',
+          political: '',
+          workExp: '',
+          other: '',
+          rawText: '银行客户经理 硕士及以上 工商管理',
+        },
+      ],
+    }),
+    masterFresh
+  );
+  assert.equal(safeRolesEv.displayTier, 'precise');
+
+  // 4. 3年经验岗：应届未填工龄 => low_fit；填写5年工龄 => precise
+  const expAnn = makeAnn({
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '岗位表.xlsx',
+        unit: '山东某国企',
+        postName: '市场专员',
+        headcount: 2,
+        education: '硕士及以上',
+        major: '工商管理',
+        age: '35周岁以下',
+        gradStatus: '',
+        political: '',
+        workExp: '3年及以上销售经验',
+        other: '',
+        rawText: '市场专员 硕士及以上 工商管理 3年及以上销售经验',
+      },
+    ],
+  });
+  assert.equal(evaluateAnnouncementFit(expAnn, masterFresh).displayTier, 'low_fit');
+  assert.equal(evaluateAnnouncementFit(expAnn, { ...masterFresh, workYears: 5 }).displayTier, 'precise');
+
+  // 5. 山东高速防公告级误杀 vs 中国海洋大学全表无学历列继承博士门槛
+  const sdhsAnn = makeAnn({
+    title: '山东高速校园招聘公告',
+    requirements: {
+      ...extractAnnouncementRequirements('山东高速校园招聘公告', []),
+      minEducation: 'doctor',
+    },
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '计划表.xlsx',
+        unit: '威海银行',
+        postName: '管培生',
+        headcount: 5,
+        education: '硕士研究生及以上',
+        major: '管理学、金融学',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '威海银行 管培生 硕士研究生及以上 管理学',
+      },
+    ],
+  });
+  assert.equal(evaluateAnnouncementFit(sdhsAnn, masterFresh).displayTier, 'precise');
+
+  const oucAnn = makeAnn({
+    title: '中国海洋大学2026年教师招聘启事',
+    requirements: {
+      ...extractAnnouncementRequirements('中国海洋大学2026年教师招聘启事', []),
+      minEducation: 'doctor',
+    },
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '教师简表.xlsx',
+        unit: '管理学院',
+        postName: '教师岗',
+        headcount: 1,
+        education: '',
+        major: '工商管理',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '管理学院 工商管理',
+      },
+    ],
+  });
+  assert.equal(evaluateAnnouncementFit(oucAnn, masterFresh).displayTier, 'mismatch');
+
+  // 6. 双向替代：本科 + 副高 通过“博士学位或副高级职称”
+  const orTitleAnn = makeAnn({
+    title: '某学院高层次人才引进公告',
+    requirements: extractAnnouncementRequirements(
+      '某学院高层次人才引进公告',
+      ['具有博士学位或副高级及以上专业技术职称，不限专业。'],
+      false
+    ),
+  });
+  const bachAssoc: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'bachelor',
+    professionalTitle: 'associate_senior',
+    majors: ['工商管理'],
+  };
+  assert.notEqual(evaluateAnnouncementFit(orTitleAnn, bachAssoc).displayTier, 'mismatch');
+
+  // 7. 拆表覆盖不完整（partial）保护：已拆行全不符时绝不提前判红，保持 pending
+  const partialAnn = makeAnn({
+    attachments: [
+      { title: '表1.xlsx', url: 'http://a/1.xlsx', ext: 'xlsx', isPositionTable: true, parseStatus: 'parsed', parsedRowCount: 1 },
+      { title: '表2.pdf', url: 'http://a/2.pdf', ext: 'pdf', isPositionTable: true, parseStatus: 'unsupported', parsedRowCount: 0 },
+    ],
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '表1.xlsx',
+        unit: '某医院',
+        postName: '临床医师',
+        headcount: 2,
+        education: '硕士及以上',
+        major: '临床医学',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '临床医师 硕士及以上 临床医学',
+      },
+    ],
+  });
+  assert.equal(evaluateAnnouncementFit(partialAnn, masterFresh).displayTier, 'pending');
+
+  // 8. 仅填排除词未填任何个人资格档案 => pending（绝不判绿）
+  const onlyExcludeProfile: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    excludeKeywords: ['劳务派遣'],
+  };
+  assert.equal(evaluateAnnouncementFit(sdhsAnn, onlyExcludeProfile).displayTier, 'pending');
+});
+
+test('v1.2.1 数据库可逆软隐藏、脏数据自愈与岗位表全文搜索', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-v121-db-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const wasmPath = path.resolve(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+  const db = new RadarDatabase(dbPath, wasmPath);
+  await db.init();
+
+  const baseRow = {
+    url: 'http://example.gov.cn/1.html',
+    sourceId: 's1',
+    sourceName: '测试源',
+    sourceLayer: 'city' as const,
+    city: '济南',
+    county: '',
+    organization: '测试单位',
+    regStartAt: null,
+    regEndAt: null,
+    regRawText: '',
+    status: 'open' as const,
+    categories: ['public_official' as const],
+    primaryCategory: 'public_official' as const,
+    headcount: 2,
+    summary: '测试',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-14T00:00:00Z',
+    lastCheckedAt: '2026-12-14T00:00:00Z',
+  };
+
+  // 插入 1 条噪音公告 + 1 条已收藏噪音（必须受保护） + 1 条带非法日期与岗位表专业的正常公告
+  db.upsertAnnouncement({
+    ...baseRow,
+    id: 'noise1',
+    url: 'http://example.gov.cn/noise1.html',
+    fingerprint: '洛阳::蛋糕',
+    title: '洛阳市第一人民医院工会会员生日蛋糕供应商遴选公告',
+    publishDate: '2026-12-14',
+  });
+  db.upsertAnnouncement({
+    ...baseRow,
+    id: 'noise-saved',
+    url: 'http://example.gov.cn/noise-saved.html',
+    fingerprint: '菏泽::成绩',
+    title: '2026年菏泽市国资委所属事业单位公开选聘工作人员综合成绩公告',
+    publishDate: '2026-12-14',
+    isBookmarked: true,
+  });
+  db.upsertAnnouncement({
+    ...baseRow,
+    id: 'good1',
+    url: 'http://example.gov.cn/good1.html',
+    fingerprint: '济南::正常',
+    title: '2026年山东某国企公开招聘公告',
+    publishDate: '2026-12-60',
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '岗位表.xlsx',
+        unit: '济南总部',
+        postName: '综合管理岗',
+        headcount: 2,
+        education: '硕士及以上',
+        major: '工商管理',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '综合管理岗 硕士及以上 工商管理',
+      },
+    ],
+  });
+
+  const hiddenCount = db.cleanupLegacyNoise();
+  assert.equal(hiddenCount, 1);
+
+  // noise1 被软隐藏（不物理删除，可从 getAnnouncementById 读到且 isHidden=true），active 列表不可见
+  const noiseRow = db.getAnnouncementById('noise1');
+  assert.equal(noiseRow?.isHidden, true);
+  const activeIds = db.queryAnnouncements({ tab: 'active' }).map((a) => a.id);
+  assert.ok(!activeIds.includes('noise1'));
+  assert.ok(activeIds.includes('noise-saved'), '用户收藏的记录必须免于软隐藏');
+  assert.ok(activeIds.includes('good1'));
+
+  // 非法日期 2026-12-60 已自动修复为合法日期
+  const goodRow = db.getAnnouncementById('good1');
+  assert.equal(goodRow?.publishDate, '2026-12-14');
+
+  // 搜索岗位表内部专业“工商管理”可命中标题不含该词的公告
+  const searchHits = db.queryAnnouncements({ tab: 'active', search: '工商管理' });
+  assert.equal(searchHits.length, 1);
+  assert.equal(searchHits[0].id, 'good1');
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

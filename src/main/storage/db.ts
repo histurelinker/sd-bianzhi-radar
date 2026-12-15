@@ -11,6 +11,7 @@ import {
   AttachmentInfo,
   CandidateProfile,
   DashboardStats,
+  ParseState,
   PositionRow,
   SourceConfig,
   SourceHealth,
@@ -24,6 +25,19 @@ import {
 import { classifyNoticeStage, isDirectoryIndexUrl } from '../parser/classifier';
 import { computeRegistrationStatus } from '../parser/deadline';
 import { formatDateYmd } from '../parser/holidays';
+
+export const CURRENT_PARSER_VERSION = 3;
+
+function isValidIsoYmd(ymd: string): boolean {
+  const m = (ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 2020 || y > 2035 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, mo - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d;
+}
 
 export const DEFAULT_SETTINGS: AppSettings = {
   favoriteCities: ['济南', '青岛'],
@@ -131,14 +145,18 @@ export class RadarDatabase {
       );
     `);
 
-    // 兼容旧版 v1.0.x radar.db：安全补齐 v1.1.0 资格门槛与岗位表缓存字段
+    // 兼容旧版 v1.0.x ~ v1.2.0 radar.db：安全补齐门槛、解析状态、内容指纹与可逆软隐藏字段
     this.ensureColumn('announcements', 'requirements_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('announcements', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('announcements', 'positions_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('announcements', 'enrichment_version', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('announcements', 'ai_review_json', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('announcements', 'parse_state', "TEXT NOT NULL DEFAULT 'pending'");
+    this.ensureColumn('announcements', 'content_hash', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('announcements', 'is_hidden', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('announcements', 'hide_reason', "TEXT NOT NULL DEFAULT ''");
 
-    // 启动自动修正历史噪音记录与 90 天旧帖状态
+    // 启动自动可逆软隐藏历史噪音、修复非法日期并清理历史误拆申请表/成绩表行
     this.cleanupLegacyNoise();
     this.recalculateAllStatuses();
 
@@ -156,25 +174,132 @@ export class RadarDatabase {
   }
 
   /**
-   * 自动清理历史误抓的非招聘政务新闻、目录导航链接（收藏/已报名记录受保护绝不误删）
+   * 可逆软隐藏历史误抓的非招聘噪音、考后成绩与纯取消核减公告（绝不做不可逆物理 DELETE！收藏/已报名受保护），
+   * 同时修复历史非法发文日期（如 2026-12-60）并剔除明显来自申请表/成绩单的脏岗位行。
    */
   cleanupLegacyNoise(): number {
     if (this.closed || !this.db) return 0;
     const rows = this.execAll(
-      'SELECT id, title, url, is_bookmarked, is_applied FROM announcements WHERE is_bookmarked = 0 AND is_applied = 0'
+      'SELECT id, title, url, publish_date, first_seen_at, reg_end_at, is_bookmarked, is_applied, is_hidden, positions_json, requirements_json FROM announcements'
     );
-    let removed = 0;
+    let newlyHidden = 0;
     for (const r of rows) {
+      const id = String(r.id);
       const title = String(r.title || '');
       const url = String(r.url || '');
+      const pubDate = String(r.publish_date || '');
+      const firstSeen = String(r.first_seen_at || '');
+      const regEndAt = r.reg_end_at ? String(r.reg_end_at) : null;
+      const isProtected = Boolean(r.is_bookmarked) || Boolean(r.is_applied);
+      const wasHidden = Boolean(r.is_hidden);
+
+      // 1. 修复非法公历发文日期（如 2026-12-60）
+      if (pubDate && !isValidIsoYmd(pubDate)) {
+        const fallback = isValidIsoYmd(firstSeen.slice(0, 10)) ? firstSeen.slice(0, 10) : '';
+        this.db.run('UPDATE announcements SET publish_date = ? WHERE id = ?', [fallback, id]);
+        this.dirty = true;
+      }
+
+      // 2. 清理历史版本误把申请表/成绩表/核减表拆进来的脏岗位行
+      const rawPos = String(r.positions_json || '[]');
+      if (rawPos && rawPos !== '[]') {
+        try {
+          const parsedPos = JSON.parse(rawPos) as PositionRow[];
+          if (Array.isArray(parsedPos) && parsedPos.length > 0) {
+            const cleanedPos = parsedPos.filter((p) => {
+              const src = String(p.sourceName || '');
+              const edu = String(p.education || '');
+              const post = String(p.postName || '');
+              if (/(申请表|登记表|简历|成绩|核减|取消)/.test(src) && !/(岗位汇总表|岗位表|职位表)/.test(src)) {
+                return false;
+              }
+              if (/^(性别|民族|出生年月|身份证号|工作单位|授奖单位|家庭成员|联系电话)$/.test(edu)) {
+                return false;
+              }
+              if (/^\d{9,16}$/.test(post) || /^核减\d+名/.test(post)) {
+                return false;
+              }
+              return true;
+            });
+            if (cleanedPos.length !== parsedPos.length) {
+              this.db.run(
+                "UPDATE announcements SET positions_json = ?, parse_state = 'pending' WHERE id = ?",
+                [JSON.stringify(cleanedPos), id]
+              );
+              this.dirty = true;
+            }
+          }
+        } catch {
+          // ignore corrupted json
+        }
+      }
+
+      // 2.5 修复历史 v2 正文解析误把“高等教育学位/教育部学历”提取为“教育学”专业，以及写着“详见招聘计划表/附件”却标 unlimitedMajor=true 的脏缓存
+      const rawReq = String(r.requirements_json || '');
+      if (rawReq && rawReq !== '{}') {
+        try {
+          const parsedReq = JSON.parse(rawReq) as AnnouncementRequirements;
+          const excerptsStr = (parsedReq.rawExcerpts || []).join(' ');
+          let reqChanged = false;
+          if (
+            Array.isArray(parsedReq.majorsMentioned) &&
+            parsedReq.majorsMentioned.includes('教育学') &&
+            /(高等教育(?:阶段|学历|学位)|教育部(?:学历|学位|留学)|国民教育学历)/.test(excerptsStr)
+          ) {
+            parsedReq.majorsMentioned = parsedReq.majorsMentioned.filter((m) => m !== '教育学');
+            parsedReq.cardBadges = (parsedReq.cardBadges || []).filter((b) => b !== '专业:教育学');
+            reqChanged = true;
+          }
+          if (
+            parsedReq.unlimitedMajor &&
+            /(详见招聘计划表|详见岗位表|详见.{0,8}汇总表|详见附件|见附件)/.test(excerptsStr)
+          ) {
+            parsedReq.unlimitedMajor = false;
+            parsedReq.cardBadges = (parsedReq.cardBadges || []).filter((b) => b !== '不限专业');
+            reqChanged = true;
+          }
+          if (reqChanged) {
+            this.db.run('UPDATE announcements SET requirements_json = ? WHERE id = ?', [
+              JSON.stringify(parsedReq),
+              id,
+            ]);
+            this.dirty = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (isProtected) continue;
+
       const stage = classifyNoticeStage(title);
-      if (stage === 'irrelevant' || stage === 'post_exam_noise' || isDirectoryIndexUrl(url)) {
-        this.db.run('DELETE FROM announcements WHERE id = ?', [String(r.id)]);
-        removed += 1;
+      let hideReason = '';
+      if (isDirectoryIndexUrl(url)) {
+        hideReason = '栏目目录索引页';
+      } else if (stage === 'irrelevant') {
+        hideReason = '非招聘公告（新闻/采购/活动/导航）';
+      } else if (stage === 'post_exam_noise') {
+        hideReason = '考后流程公告（成绩/面试/拟聘公示）';
+      } else if (stage === 'cancel_adjust' && !regEndAt) {
+        hideReason = '岗位核减/取消变更通知';
+      }
+
+      if (hideReason) {
+        if (!wasHidden) {
+          this.db.run('UPDATE announcements SET is_hidden = 1, hide_reason = ? WHERE id = ?', [
+            hideReason,
+            id,
+          ]);
+          newlyHidden += 1;
+          this.dirty = true;
+        }
+      } else if (wasHidden) {
+        // 规则修正后原本被误隐藏的有效公告自动恢复可见
+        this.db.run("UPDATE announcements SET is_hidden = 0, hide_reason = '' WHERE id = ?", [id]);
         this.dirty = true;
       }
     }
-    return removed;
+    return newlyHidden;
   }
 
   saveToDisk(): void {
@@ -262,6 +387,10 @@ export class RadarDatabase {
       attachments,
       positions,
       enrichmentVersion: Number(row.enrichment_version || 0),
+      parseState: (String(row.parse_state || 'pending') as ParseState),
+      contentHash: String(row.content_hash || ''),
+      isHidden: Boolean(row.is_hidden),
+      hideReason: String(row.hide_reason || ''),
       aiReview,
       isBookmarked: Boolean(row.is_bookmarked),
       isRead: Boolean(row.is_read),
@@ -295,7 +424,8 @@ export class RadarDatabase {
         summary, is_extended, supplements_json, alt_sources_json,
         is_bookmarked, is_read, is_applied, user_note,
         first_seen_at, last_checked_at, ai_enhanced,
-        requirements_json, attachments_json, positions_json, enrichment_version, ai_review_json
+        requirements_json, attachments_json, positions_json, enrichment_version, ai_review_json,
+        parse_state, content_hash, is_hidden, hide_reason
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -303,7 +433,8 @@ export class RadarDatabase {
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?
       )
       ON CONFLICT(id) DO UPDATE SET
         title=excluded.title,
@@ -328,11 +459,45 @@ export class RadarDatabase {
         alt_sources_json=excluded.alt_sources_json,
         last_checked_at=excluded.last_checked_at,
         ai_enhanced=excluded.ai_enhanced,
-        requirements_json=CASE WHEN excluded.requirements_json != '{}' THEN excluded.requirements_json ELSE announcements.requirements_json END,
-        attachments_json=CASE WHEN excluded.attachments_json != '[]' OR excluded.enrichment_version >= announcements.enrichment_version THEN excluded.attachments_json ELSE announcements.attachments_json END,
-        positions_json=CASE WHEN excluded.positions_json != '[]' OR excluded.enrichment_version > announcements.enrichment_version THEN excluded.positions_json ELSE announcements.positions_json END,
-        enrichment_version=MAX(announcements.enrichment_version, excluded.enrichment_version),
-        ai_review_json=CASE WHEN excluded.ai_review_json != '' THEN excluded.ai_review_json ELSE announcements.ai_review_json END`,
+        requirements_json=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) OR excluded.requirements_json != '{}'
+          THEN excluded.requirements_json
+          ELSE announcements.requirements_json
+        END,
+        attachments_json=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+            OR excluded.enrichment_version >= announcements.enrichment_version
+            OR excluded.attachments_json != '[]'
+          THEN excluded.attachments_json
+          ELSE announcements.attachments_json
+        END,
+        positions_json=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+            OR excluded.enrichment_version > announcements.enrichment_version
+            OR excluded.positions_json != '[]'
+          THEN excluded.positions_json
+          ELSE announcements.positions_json
+        END,
+        enrichment_version=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          THEN excluded.enrichment_version
+          ELSE MAX(announcements.enrichment_version, excluded.enrichment_version)
+        END,
+        parse_state=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          THEN excluded.parse_state
+          WHEN excluded.enrichment_version >= announcements.enrichment_version
+          THEN excluded.parse_state
+          ELSE announcements.parse_state
+        END,
+        content_hash=CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE announcements.content_hash END,
+        is_hidden=excluded.is_hidden,
+        hide_reason=excluded.hide_reason,
+        ai_review_json=CASE
+          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
+          WHEN excluded.ai_review_json != '' THEN excluded.ai_review_json
+          ELSE announcements.ai_review_json
+        END`,
       [
         a.id, a.fingerprint, a.title, a.url, a.sourceId, a.sourceName, a.sourceLayer,
         a.city, a.county, a.organization, a.publishDate, a.regStartAt, a.regEndAt,
@@ -345,6 +510,10 @@ export class RadarDatabase {
         JSON.stringify(a.positions || []),
         a.enrichmentVersion ?? 0,
         a.aiReview ? JSON.stringify(a.aiReview) : '',
+        a.parseState || 'pending',
+        a.contentHash || '',
+        a.isHidden ? 1 : 0,
+        a.hideReason || '',
       ]
     );
     this.dirty = true;
@@ -371,12 +540,27 @@ export class RadarDatabase {
       requirements?: AnnouncementRequirements;
       attachments?: AttachmentInfo[];
       positions?: PositionRow[];
-      enrichmentVersion: number;
+      enrichmentVersion?: number;
+      parseState?: ParseState;
+      contentHash?: string;
+      clearAiReview?: boolean;
     }
   ): void {
     if (this.closed || !this.db) return;
-    const fields: string[] = ['enrichment_version = ?'];
-    const params: (string | number | null)[] = [patch.enrichmentVersion];
+    const fields: string[] = [];
+    const params: (string | number | null)[] = [];
+    if (patch.enrichmentVersion !== undefined) {
+      fields.push('enrichment_version = ?');
+      params.push(patch.enrichmentVersion);
+    }
+    if (patch.parseState !== undefined) {
+      fields.push('parse_state = ?');
+      params.push(patch.parseState);
+    }
+    if (patch.contentHash !== undefined) {
+      fields.push('content_hash = ?');
+      params.push(patch.contentHash);
+    }
     if (patch.requirements !== undefined) {
       fields.push('requirements_json = ?');
       params.push(JSON.stringify(patch.requirements));
@@ -389,6 +573,10 @@ export class RadarDatabase {
       fields.push('positions_json = ?');
       params.push(JSON.stringify(patch.positions));
     }
+    if (patch.clearAiReview) {
+      fields.push("ai_review_json = ''");
+    }
+    if (fields.length === 0) return;
     params.push(id);
     this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
     this.dirty = true;
@@ -405,13 +593,14 @@ export class RadarDatabase {
   }
 
   /**
-   * 找出仍处于报名期、但尚未完成正文门槛或附件岗位表拆解的公告
+   * 找出仍处于报名期、未软隐藏、但尚未升级到最新解析版本或处于待补全/部分完成状态的公告
    */
   getAnnouncementsNeedingEnrichment(limit = 120): Announcement[] {
     const rows = this.execAll(
       `SELECT * FROM announcements
-       WHERE status IN ('urgent','open','upcoming','rolling','needs_verify')
-         AND (enrichment_version < 2)
+       WHERE is_hidden = 0
+         AND status IN ('urgent','open','upcoming','rolling','needs_verify')
+         AND (enrichment_version < ? OR parse_state IN ('pending', 'partial'))
        ORDER BY CASE status
          WHEN 'urgent' THEN 0
          WHEN 'open' THEN 1
@@ -420,7 +609,7 @@ export class RadarDatabase {
          ELSE 4
        END, publish_date DESC
        LIMIT ?`,
-      [limit]
+      [CURRENT_PARSER_VERSION, limit]
     );
     return rows.map((r) => this.rowToAnnouncement(r));
   }
@@ -491,6 +680,10 @@ export class RadarDatabase {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
 
+    if (filter.tab !== 'saved') {
+      where.push('is_hidden = 0');
+    }
+
     if (filter.city) {
       where.push('city = ?');
       params.push(filter.city);
@@ -531,8 +724,10 @@ export class RadarDatabase {
 
     if (filter.search?.trim()) {
       const kw = `%${filter.search.trim()}%`;
-      where.push('(title LIKE ? OR organization LIKE ? OR summary LIKE ? OR city LIKE ? OR county LIKE ?)');
-      params.push(kw, kw, kw, kw, kw);
+      where.push(
+        '(title LIKE ? OR organization LIKE ? OR summary LIKE ? OR city LIKE ? OR county LIKE ? OR positions_json LIKE ? OR requirements_json LIKE ?)'
+      );
+      params.push(kw, kw, kw, kw, kw, kw, kw);
     }
 
     const sql = `SELECT * FROM announcements ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
@@ -572,7 +767,9 @@ export class RadarDatabase {
   }
 
   getStats(sources: SourceConfig[]): DashboardStats {
-    const rows = this.execAll('SELECT status, first_seen_at, is_bookmarked, is_applied FROM announcements');
+    const rows = this.execAll(
+      'SELECT status, first_seen_at, is_bookmarked, is_applied, is_hidden FROM announcements'
+    );
     const todayPrefix = formatDateYmd(new Date());
     let urgentCount = 0;
     let openCount = 0;
@@ -585,6 +782,11 @@ export class RadarDatabase {
     let appliedCount = 0;
 
     for (const r of rows) {
+      const hidden = Boolean(r.is_hidden);
+      if (r.is_bookmarked) bookmarkedCount++;
+      if (r.is_applied) appliedCount++;
+      if (hidden) continue;
+
       const st = String(r.status);
       if (st === 'urgent') urgentCount++;
       else if (st === 'open') openCount++;
@@ -596,8 +798,6 @@ export class RadarDatabase {
       if (String(r.first_seen_at || '').startsWith(todayPrefix) && st !== 'expired') {
         todayNewCount++;
       }
-      if (r.is_bookmarked) bookmarkedCount++;
-      if (r.is_applied) appliedCount++;
     }
 
     const healthRows = this.getAllSourceHealth();
@@ -731,10 +931,12 @@ export class RadarDatabase {
   exportToExcel(list: Announcement[], outFilePath: string, profile?: CandidateProfile): void {
     const activeProfile = profile ?? this.getCandidateProfile();
     const profileActive = hasConfiguredProfile(activeProfile);
-    const fitLabelMap: Record<string, string> = {
-      match: '✅ 符合可报',
-      maybe: '🟡 需核对',
-      mismatch: '❌ 不符合',
+    const tierLabelMap: Record<string, string> = {
+      precise: '🟢 精准对口',
+      qualified: '🔵 符合条件',
+      pending: '🟡 信息待核',
+      low_fit: '⚪ 层级/经验低相关',
+      mismatch: '🔴 明确不符合',
       unset: '未开启条件比对',
     };
 
@@ -743,11 +945,13 @@ export class RadarDatabase {
     const sheetData = list.map((a) => {
       const ev = evaluateAnnouncementFit(a, activeProfile);
       const reasonText =
-        ev.fitLevel === 'mismatch'
+        ev.displayTier === 'mismatch'
           ? ev.failReasons.join('；')
-          : ev.fitLevel === 'match'
+          : ev.displayTier === 'low_fit'
+          ? [...ev.lowFitReasons, ...ev.failReasons].join('；')
+          : ev.displayTier === 'precise' || ev.displayTier === 'qualified'
           ? ev.passReasons.join('；')
-          : ev.uncertainReasons.join('；');
+          : [...ev.uncertainReasons, ...ev.passReasons].join('；');
 
       const matchedPosts = ev.positionResults.filter((r) => r.fit === 'match' || r.fit === 'maybe');
       const postSample = matchedPosts
@@ -757,7 +961,12 @@ export class RadarDatabase {
 
       for (const pr of matchedPosts) {
         matchedDetailRows.push({
-          适配结论: pr.fit === 'match' ? '✅ 符合可报' : '🟡 待核对',
+          适配结论:
+            pr.displayTier === 'precise'
+              ? '🟢 精准对口'
+              : pr.displayTier === 'qualified'
+              ? '🔵 符合条件'
+              : '🟡 待核对',
           地市: a.city,
           区县: a.county || '市直',
           所属公告: a.title,
@@ -778,7 +987,7 @@ export class RadarDatabase {
       }
 
       return {
-        适配结论: profileActive ? fitLabelMap[ev.fitLevel] || ev.fitLevel : '未设置个人条件',
+        适配结论: profileActive ? tierLabelMap[ev.displayTier] || ev.fitLevel : '未设置个人条件',
         匹配岗位数:
           ev.totalPositionCount > 0
             ? `${ev.matchedPositionCount}/${ev.totalPositionCount}`

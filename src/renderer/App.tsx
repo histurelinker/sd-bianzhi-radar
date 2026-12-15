@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   Bookmark,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -132,6 +135,7 @@ export default function App() {
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
   const [updatingBusy, setUpdatingBusy] = useState(false);
+  const [showCollapsedPending, setShowCollapsedPending] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -326,48 +330,98 @@ export default function App() {
   }, [items, profile]);
 
   const fitCounts = useMemo(() => {
-    let match = 0;
+    let precise = 0;
+    let qualified = 0;
     let maybe = 0;
+    let lowFit = 0;
     let mismatch = 0;
     let unenriched = 0;
     for (const r of evaluatedRows) {
-      if (r.eval.fitLevel === 'match') match += 1;
-      else if (r.eval.fitLevel === 'maybe') maybe += 1;
-      else if (r.eval.fitLevel === 'mismatch') mismatch += 1;
-      if (r.item.status !== 'expired' && (r.item.enrichmentVersion || 0) < 2) {
+      const t = r.eval.displayTier;
+      if (t === 'precise') precise += 1;
+      else if (t === 'qualified') qualified += 1;
+      else if (t === 'pending') maybe += 1;
+      else if (t === 'low_fit') lowFit += 1;
+      else if (t === 'mismatch') mismatch += 1;
+      if (
+        r.item.status !== 'expired' &&
+        ((r.item.enrichmentVersion || 0) < 3 || r.item.parseState === 'pending' || r.item.parseState === 'partial')
+      ) {
         unenriched += 1;
       }
     }
-    return { match, maybe, mismatch, unenriched };
+    return {
+      precise,
+      qualified,
+      match: precise + qualified,
+      maybe,
+      lowFit,
+      mismatch,
+      filtered: lowFit + mismatch,
+      unenriched,
+    };
   }, [evaluatedRows]);
 
-  const displayRows = useMemo(() => {
-    if (!profileActive) return evaluatedRows;
-    let list = evaluatedRows;
-    if (fitMode === 'qualified') {
-      list = evaluatedRows.filter((r) => r.eval.fitLevel !== 'mismatch');
-    } else if (fitMode === 'match_only') {
-      list = evaluatedRows.filter((r) => r.eval.fitLevel === 'match');
-    } else if (fitMode === 'mismatch') {
-      list = evaluatedRows.filter((r) => r.eval.fitLevel === 'mismatch');
+  const { primaryRows, collapsedPendingRows, exportableRows } = useMemo(() => {
+    // 收藏与已报名页永远展示全部个人记录，绝不被匹配过滤模式遮挡
+    if (!profileActive || tab === 'saved') {
+      return { primaryRows: evaluatedRows, collapsedPendingRows: [], exportableRows: evaluatedRows };
     }
-    // 开启个人条件时：默认把「🟢 符合可报」排在「🟡 待核对」前面，同档内保留原排序（紧迫度/最新/人数）
-    const rank: Record<MatchEvaluation['fitLevel'], number> = {
-      match: 0,
-      maybe: 1,
-      unset: 2,
-      mismatch: 3,
+
+    const tierOrder: Record<MatchEvaluation['displayTier'], number> = {
+      precise: 0,
+      qualified: 1,
+      pending: 2,
+      unset: 3,
+      low_fit: 4,
+      mismatch: 5,
     };
-    return [...list].sort((a, b) => {
-      const ra = rank[a.eval.fitLevel];
-      const rb = rank[b.eval.fitLevel];
-      if (ra !== rb) return ra - rb;
-      if (ra === 0 && a.eval.matchedPositionCount !== b.eval.matchedPositionCount) {
-        return b.eval.matchedPositionCount - a.eval.matchedPositionCount;
+    const sortByFit = (a: { item: Announcement; eval: MatchEvaluation }, b: { item: Announcement; eval: MatchEvaluation }) => {
+      const ta = tierOrder[a.eval.displayTier] ?? 9;
+      const tb = tierOrder[b.eval.displayTier] ?? 9;
+      if (ta !== tb) return ta - tb;
+      if (a.eval.relevanceScore !== b.eval.relevanceScore) {
+        return b.eval.relevanceScore - a.eval.relevanceScore;
       }
       return 0;
-    });
-  }, [evaluatedRows, profileActive, fitMode]);
+    };
+
+    if (fitMode === 'qualified') {
+      const directMatches = evaluatedRows
+        .filter((r) => r.eval.displayTier === 'precise' || r.eval.displayTier === 'qualified')
+        .sort(sortByFit);
+      const pendingAll = evaluatedRows
+        .filter((r) => r.eval.displayTier === 'pending')
+        .sort(sortByFit);
+      // 48h 紧急截止或用户已收藏/已报名的待核公告强制置显，绝不因折叠漏报
+      const urgentOrSavedPending = pendingAll.filter(
+        (r) => r.item.status === 'urgent' || r.item.isBookmarked || r.item.isApplied
+      );
+      const normalPending = pendingAll.filter(
+        (r) => !(r.item.status === 'urgent' || r.item.isBookmarked || r.item.isApplied)
+      );
+      const primary = [...directMatches, ...urgentOrSavedPending];
+      const exportList = showCollapsedPending ? [...primary, ...normalPending] : primary;
+      return {
+        primaryRows: primary,
+        collapsedPendingRows: normalPending,
+        exportableRows: exportList,
+      };
+    }
+
+    let list = evaluatedRows;
+    if (fitMode === 'match_only') {
+      list = evaluatedRows.filter(
+        (r) => r.eval.displayTier === 'precise' || r.eval.displayTier === 'qualified'
+      );
+    } else if (fitMode === 'mismatch') {
+      list = evaluatedRows.filter(
+        (r) => r.eval.displayTier === 'mismatch' || r.eval.displayTier === 'low_fit'
+      );
+    }
+    const sorted = [...list].sort(sortByFit);
+    return { primaryRows: sorted, collapsedPendingRows: [], exportableRows: sorted };
+  }, [evaluatedRows, profileActive, tab, fitMode, showCollapsedPending]);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.id === selectedId) || null,
@@ -812,11 +866,14 @@ export default function App() {
                   </select>
                   <button
                     onClick={async () => {
-                      const onlyQualified =
-                        profileActive && (fitMode === 'qualified' || fitMode === 'match_only');
-                      const res = await window.radarApi.exportExcel(currentFilter, onlyQualified);
+                      const ids = exportableRows.map((r) => r.item.id);
+                      const res = await window.radarApi.exportExcel(
+                        currentFilter,
+                        profileActive && (fitMode === 'qualified' || fitMode === 'match_only'),
+                        ids
+                      );
                       if (!res.canceled) {
-                        showToast(`已导出 ${res.count} 条岗位（含匹配结论与明细表）到 Excel`);
+                        showToast(`已导出当前视图的 ${res.count} 条岗位（含匹配结论与明细表）到 Excel`);
                       }
                     }}
                     className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 cursor-pointer"
@@ -940,7 +997,7 @@ export default function App() {
                           : 'bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100/60'
                       }`}
                     >
-                      可报 + 待核对（{fitCounts.match + fitCounts.maybe}）
+                      精选推荐（{fitCounts.match}{fitCounts.maybe > 0 ? ` · 待核${fitCounts.maybe}` : ''}）
                     </button>
                     <button
                       onClick={() => setFitMode('match_only')}
@@ -952,7 +1009,7 @@ export default function App() {
                     >
                       只看明确可报（{fitCounts.match}）
                     </button>
-                    {fitCounts.mismatch > 0 && (
+                    {fitCounts.filtered > 0 && (
                       <button
                         onClick={() =>
                           setFitMode(fitMode === 'mismatch' ? 'qualified' : 'mismatch')
@@ -962,9 +1019,9 @@ export default function App() {
                             ? 'bg-rose-600 text-white shadow-xs'
                             : 'bg-white border border-rose-200 text-rose-700 hover:bg-rose-50'
                         }`}
-                        title="点击核查被自动过滤掉的公告具体卡在哪一项，防误杀"
+                        title="点击核查被自动过滤或归为低相关的公告具体原因，100% 透明防误杀"
                       >
-                        已为你过滤 {fitCounts.mismatch} 条不符合 · {fitMode === 'mismatch' ? '返回可报列表' : '点此复查'}
+                        已过滤/低相关 {fitCounts.filtered} 条 · {fitMode === 'mismatch' ? '返回精选列表' : '点此复查'}
                       </button>
                     )}
                     <button
@@ -1027,9 +1084,9 @@ export default function App() {
               )}
             </div>
 
-            {/* 公告列表 */}
+            {/* 公告列表（主列表直接展示精准对口 + 正规通岗，信息待核默认折叠收底） */}
             <div className="flex-1 overflow-y-auto px-5 pb-5 space-y-2.5">
-              {displayRows.length === 0 ? (
+              {primaryRows.length === 0 && collapsedPendingRows.length === 0 ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center bg-white rounded-2xl border border-dashed border-slate-300 p-8 space-y-3">
                   <Radar className="w-10 h-10 text-blue-400" />
                   <div className="text-sm font-bold text-slate-800">
@@ -1041,7 +1098,7 @@ export default function App() {
                   </div>
                   <p className="text-xs text-slate-500 max-w-md leading-relaxed">
                     {profileActive && evaluatedRows.length > 0
-                      ? `当前地区和分类共有 ${evaluatedRows.length} 条公告（可报 ${fitCounts.match} 条 · 待核对 ${fitCounts.maybe} 条 · 不符合 ${fitCounts.mismatch} 条），你可以切换上方档位或调整个人条件查看。`
+                      ? `当前地区和分类共有 ${evaluatedRows.length} 条公告（精准/通岗 ${fitCounts.match} 条 · 信息待核 ${fitCounts.maybe} 条 · 已过滤/低相关 ${fitCounts.filtered} 条），你可以切换上方档位或调整个人条件查看。`
                       : `软件已内置全山东 ${bundle?.sources.length || 290} 个官方、区县、高校、三甲医院与国企招聘源，点击刷新后会自动剔除过期和考后公示，只把现在还能报名的岗位排在最前面。`}
                   </p>
                   {profileActive && evaluatedRows.length > 0 ? (
@@ -1072,157 +1129,323 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                displayRows.map(({ item, eval: ev }) => {
-                  const stMeta = STATUS_META[item.status] || STATUS_META.open;
-                  const selected = item.id === selectedId;
-                  const posCount = item.positions?.length || 0;
-                  const posAttCount = (item.attachments || []).filter((a) => a.isPositionTable).length;
-                  const badges = item.requirements?.cardBadges || [];
-                  return (
-                    <div
-                      key={item.id}
-                      onClick={() => {
-                        setSelectedId(item.id);
-                        if (!item.isRead) {
-                          void handleUpdateState(item.id, { isRead: true });
-                        }
-                      }}
-                      className={`rounded-xl bg-white border p-4 transition cursor-pointer ${
-                        selected
-                          ? 'border-blue-500 ring-2 ring-blue-500/15 shadow-sm'
-                          : profileActive && ev.fitLevel === 'match'
-                          ? 'border-emerald-300 hover:border-emerald-400 hover:shadow-xs'
-                          : 'border-slate-200 hover:border-blue-300 hover:shadow-xs'
-                      } ${item.isRead ? 'opacity-90' : ''}`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {/* 个人资格红绿灯醒目标签 */}
-                            {profileActive && ev.fitLevel === 'match' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-bold">
-                                <CheckCircle2 className="w-3 h-3" />
-                                可报 · {ev.headline}
-                              </span>
-                            )}
-                            {profileActive && ev.fitLevel === 'maybe' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
-                                <AlertCircle className="w-3 h-3 text-amber-600" />
-                                待核对 · {ev.headline}
-                              </span>
-                            )}
-                            {profileActive && ev.fitLevel === 'mismatch' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-bold">
-                                <XCircle className="w-3 h-3 text-rose-600" />
-                                不符合 · {ev.headline}
-                              </span>
-                            )}
+                <>
+                  {primaryRows.length === 0 && collapsedPendingRows.length > 0 && (
+                    <div className="rounded-xl bg-amber-50/70 border border-amber-200 px-4 py-3 text-xs text-amber-900 flex items-center justify-between gap-2">
+                      <span>
+                        当前筛选下暂无实锤专业对口岗位，下方还有 <strong>{collapsedPendingRows.length} 条</strong> 正规单位公告因缺专业明细或附件为扫描件归在「信息待核」中。
+                      </span>
+                      <button
+                        onClick={() => setShowCollapsedPending(true)}
+                        className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 cursor-pointer"
+                      >
+                        立即展开查看
+                      </button>
+                    </div>
+                  )}
 
-                            <span
-                              className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
-                              style={{
-                                color: stMeta.color,
-                                backgroundColor: stMeta.bg,
-                                borderColor: stMeta.border,
-                              }}
-                            >
-                              {formatCountdownText(item)}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-semibold">
-                              {item.city}
-                              {item.county ? `·${item.county}` : ''}
-                            </span>
-                            {item.categories.map((c) => {
-                              const cm = CATEGORY_META[c];
-                              if (!cm) return null;
-                              return (
-                                <span
-                                  key={c}
-                                  className="px-2 py-0.5 rounded-md text-[11px] font-semibold"
-                                  style={{ color: cm.color, backgroundColor: cm.bg }}
-                                >
-                                  {cm.shortLabel}
-                                </span>
-                              );
-                            })}
-                            {item.isExtended && (
-                              <span className="px-1.5 py-0.5 rounded-md bg-purple-100 text-purple-800 text-[11px] font-bold">
-                                已延期
-                              </span>
-                            )}
-                            {item.isApplied && (
-                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold">
-                                <CheckCircle2 className="w-3 h-3" />
-                                已报名
-                              </span>
-                            )}
-                          </div>
-
-                          <h4 className="text-sm font-bold text-slate-900 leading-snug line-clamp-2">
-                            {item.title}
-                          </h4>
-
-                          {/* 提炼出的关键门槛与岗位表标签行（不点进去一眼看清学历/年龄/应届/岗位表） */}
-                          {(badges.length > 0 || posCount > 0 || posAttCount > 0) && (
+                  {primaryRows.map(({ item, eval: ev }) => {
+                    const stMeta = STATUS_META[item.status] || STATUS_META.open;
+                    const selected = item.id === selectedId;
+                    const posCount = item.positions?.length || 0;
+                    const posAttCount = (item.attachments || []).filter((a) => a.isPositionTable).length;
+                    const badges = item.requirements?.cardBadges || [];
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => {
+                          setSelectedId(item.id);
+                          if (!item.isRead) {
+                            void handleUpdateState(item.id, { isRead: true });
+                          }
+                        }}
+                        className={`rounded-xl bg-white border p-4 transition cursor-pointer ${
+                          selected
+                            ? 'border-blue-500 ring-2 ring-blue-500/15 shadow-sm'
+                            : profileActive && ev.displayTier === 'precise'
+                            ? 'border-emerald-300 hover:border-emerald-400 hover:shadow-xs'
+                            : profileActive && ev.displayTier === 'qualified'
+                            ? 'border-blue-200 hover:border-blue-300 hover:shadow-xs'
+                            : 'border-slate-200 hover:border-blue-300 hover:shadow-xs'
+                        } ${item.isRead ? 'opacity-90' : ''}`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {badges.map((b, bi) => (
-                                <span
-                                  key={bi}
-                                  className="px-2 py-0.5 rounded-md bg-slate-100/90 border border-slate-200/80 text-slate-700 text-[11px] font-medium"
-                                >
-                                  {b}
+                              {profileActive && ev.displayTier === 'precise' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-bold">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  精准对口 · {ev.headline}
                                 </span>
-                              ))}
-                              {posCount > 0 ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold">
-                                  <FileSpreadsheet className="w-3 h-3" />
-                                  已拆岗位表（{posCount}岗）
+                              )}
+                              {profileActive && ev.displayTier === 'qualified' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 text-white text-[11px] font-bold">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  符合条件 · {ev.headline}
                                 </span>
-                              ) : posAttCount > 0 ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 text-[11px]">
-                                  <Paperclip className="w-3 h-3" />
-                                  含岗位表附件
+                              )}
+                              {profileActive && ev.displayTier === 'pending' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                                  <AlertCircle className="w-3 h-3 text-amber-600" />
+                                  信息待核 · {ev.headline}
                                 </span>
-                              ) : null}
+                              )}
+                              {profileActive && ev.displayTier === 'low_fit' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-bold">
+                                  <AlertTriangle className="w-3 h-3 text-slate-600" />
+                                  层级/经验低相关 · {ev.headline}
+                                </span>
+                              )}
+                              {profileActive && ev.displayTier === 'mismatch' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-bold">
+                                  <XCircle className="w-3 h-3 text-rose-600" />
+                                  不符合 · {ev.headline}
+                                </span>
+                              )}
+
+                              <span
+                                className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                                style={{
+                                  color: stMeta.color,
+                                  backgroundColor: stMeta.bg,
+                                  borderColor: stMeta.border,
+                                }}
+                              >
+                                {formatCountdownText(item)}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-semibold">
+                                {item.city}
+                                {item.county ? `·${item.county}` : ''}
+                              </span>
+                              {item.categories.map((c) => {
+                                const cm = CATEGORY_META[c];
+                                if (!cm) return null;
+                                return (
+                                  <span
+                                    key={c}
+                                    className="px-2 py-0.5 rounded-md text-[11px] font-semibold"
+                                    style={{ color: cm.color, backgroundColor: cm.bg }}
+                                  >
+                                    {cm.shortLabel}
+                                  </span>
+                                );
+                              })}
+                              {item.isExtended && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-purple-100 text-purple-800 text-[11px] font-bold">
+                                  已延期
+                                </span>
+                              )}
+                              {item.isApplied && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  已报名
+                                </span>
+                              )}
                             </div>
-                          )}
 
-                          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
-                            <span>{item.organization}</span>
-                            {item.headcount && (
-                              <span className="text-blue-700 font-semibold">招 {item.headcount} 人</span>
+                            <h4 className="text-sm font-bold text-slate-900 leading-snug line-clamp-2">
+                              {item.title}
+                            </h4>
+
+                            {(badges.length > 0 || posCount > 0 || posAttCount > 0) && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {badges.map((b, bi) => (
+                                  <span
+                                    key={bi}
+                                    className="px-2 py-0.5 rounded-md bg-slate-100/90 border border-slate-200/80 text-slate-700 text-[11px] font-medium"
+                                  >
+                                    {b}
+                                  </span>
+                                ))}
+                                {posCount > 0 ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold">
+                                    <FileSpreadsheet className="w-3 h-3" />
+                                    已拆岗位表（{posCount}岗）
+                                  </span>
+                                ) : posAttCount > 0 ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 text-[11px]">
+                                    <Paperclip className="w-3 h-3" />
+                                    含岗位表附件
+                                  </span>
+                                ) : null}
+                              </div>
                             )}
-                            <span>
-                              截止：{item.regEndAt || (item.status === 'rolling' ? '长期/招满即止' : '点原文确认')}
-                            </span>
-                            <span className="text-slate-400">
-                              来源：{LAYER_LABELS[item.sourceLayer] || item.sourceLayer} · {item.publishDate}
-                            </span>
-                          </div>
-                        </div>
 
-                        <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => void handleUpdateState(item.id, { isBookmarked: !item.isBookmarked })}
-                            className="p-2 rounded-lg hover:bg-amber-50 text-slate-400 hover:text-amber-500 transition cursor-pointer"
-                            title={item.isBookmarked ? '取消收藏' : '收藏'}
-                          >
-                            <Bookmark
-                              className={`w-4 h-4 ${item.isBookmarked ? 'fill-amber-400 text-amber-500' : ''}`}
-                            />
-                          </button>
-                          <button
-                            onClick={() => void window.radarApi.openExternal(item.url)}
-                            className="p-2 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-600 transition cursor-pointer"
-                            title="直接打开官方原文"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                          </button>
+                            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <span>{item.organization}</span>
+                              {item.headcount && (
+                                <span className="text-blue-700 font-semibold">招 {item.headcount} 人</span>
+                              )}
+                              <span>
+                                截止：{item.regEndAt || (item.status === 'rolling' ? '长期/招满即止' : '点原文确认')}
+                              </span>
+                              <span className="text-slate-400">
+                                来源：{LAYER_LABELS[item.sourceLayer] || item.sourceLayer} · {item.publishDate}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              onClick={() => void handleUpdateState(item.id, { isBookmarked: !item.isBookmarked })}
+                              className="p-2 rounded-lg hover:bg-amber-50 text-slate-400 hover:text-amber-500 transition cursor-pointer"
+                              title={item.isBookmarked ? '取消收藏' : '收藏'}
+                            >
+                              <Bookmark
+                                className={`w-4 h-4 ${item.isBookmarked ? 'fill-amber-400 text-amber-500' : ''}`}
+                              />
+                            </button>
+                            <button
+                              onClick={() => void window.radarApi.openExternal(item.url)}
+                              className="p-2 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-600 transition cursor-pointer"
+                              title="直接打开官方原文"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
                       </div>
+                    );
+                  })}
+
+                  {/* 底部折叠收拢区：正规单位但缺专业明细或附件为扫描件的「信息待核」公告 */}
+                  {collapsedPendingRows.length > 0 && (
+                    <div className="pt-2 space-y-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowCollapsedPending((v) => !v)}
+                        className="w-full rounded-xl bg-amber-50/80 hover:bg-amber-100/70 border border-amber-200 px-4 py-3 flex items-center justify-between text-xs text-amber-950 transition cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-left">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>
+                            <strong>信息待核（{collapsedPendingRows.length} 条）</strong>：正规单位且未发现硬伤，但官网未写明具体专业或岗位表为扫描件（默认收起防刷屏）
+                          </span>
+                        </div>
+                        <span className="inline-flex items-center gap-1 font-bold text-amber-800 shrink-0 ml-2">
+                          {showCollapsedPending ? '收起' : '展开查看'}
+                          {showCollapsedPending ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </span>
+                      </button>
+
+                      {showCollapsedPending &&
+                        collapsedPendingRows.map(({ item, eval: ev }) => {
+                          const stMeta = STATUS_META[item.status] || STATUS_META.open;
+                          const selected = item.id === selectedId;
+                          const posCount = item.positions?.length || 0;
+                          const posAttCount = (item.attachments || []).filter((a) => a.isPositionTable).length;
+                          const badges = item.requirements?.cardBadges || [];
+                          return (
+                            <div
+                              key={item.id}
+                              onClick={() => {
+                                setSelectedId(item.id);
+                                if (!item.isRead) {
+                                  void handleUpdateState(item.id, { isRead: true });
+                                }
+                              }}
+                              className={`rounded-xl bg-white border p-4 transition cursor-pointer ${
+                                selected
+                                  ? 'border-blue-500 ring-2 ring-blue-500/15 shadow-sm'
+                                  : 'border-amber-200/80 hover:border-amber-300 hover:shadow-xs'
+                              } ${item.isRead ? 'opacity-90' : ''}`}
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                                      <AlertCircle className="w-3 h-3 text-amber-600" />
+                                      信息待核 · {ev.headline}
+                                    </span>
+                                    <span
+                                      className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                                      style={{
+                                        color: stMeta.color,
+                                        backgroundColor: stMeta.bg,
+                                        borderColor: stMeta.border,
+                                      }}
+                                    >
+                                      {formatCountdownText(item)}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-semibold">
+                                      {item.city}
+                                      {item.county ? `·${item.county}` : ''}
+                                    </span>
+                                    {item.categories.map((c) => {
+                                      const cm = CATEGORY_META[c];
+                                      if (!cm) return null;
+                                      return (
+                                        <span
+                                          key={c}
+                                          className="px-2 py-0.5 rounded-md text-[11px] font-semibold"
+                                          style={{ color: cm.color, backgroundColor: cm.bg }}
+                                        >
+                                          {cm.shortLabel}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                  <h4 className="text-sm font-bold text-slate-900 leading-snug line-clamp-2">
+                                    {item.title}
+                                  </h4>
+                                  {(badges.length > 0 || posCount > 0 || posAttCount > 0) && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {badges.map((b, bi) => (
+                                        <span
+                                          key={bi}
+                                          className="px-2 py-0.5 rounded-md bg-slate-100/90 border border-slate-200/80 text-slate-700 text-[11px] font-medium"
+                                        >
+                                          {b}
+                                        </span>
+                                      ))}
+                                      {posCount > 0 ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold">
+                                          <FileSpreadsheet className="w-3 h-3" />
+                                          已拆岗位表（{posCount}岗）
+                                        </span>
+                                      ) : posAttCount > 0 ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 text-[11px]">
+                                          <Paperclip className="w-3 h-3" />
+                                          含岗位表附件
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  )}
+                                  <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                    <span>{item.organization}</span>
+                                    <span>
+                                      截止：{item.regEndAt || (item.status === 'rolling' ? '长期/招满即止' : '点原文确认')}
+                                    </span>
+                                    <span className="text-slate-400">
+                                      来源：{LAYER_LABELS[item.sourceLayer] || item.sourceLayer} · {item.publishDate}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    onClick={() => void handleUpdateState(item.id, { isBookmarked: !item.isBookmarked })}
+                                    className="p-2 rounded-lg hover:bg-amber-50 text-slate-400 hover:text-amber-500 transition cursor-pointer"
+                                    title={item.isBookmarked ? '取消收藏' : '收藏'}
+                                  >
+                                    <Bookmark
+                                      className={`w-4 h-4 ${item.isBookmarked ? 'fill-amber-400 text-amber-500' : ''}`}
+                                    />
+                                  </button>
+                                  <button
+                                    onClick={() => void window.radarApi.openExternal(item.url)}
+                                    className="p-2 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-600 transition cursor-pointer"
+                                    title="直接打开官方原文"
+                                  >
+                                    <ExternalLink className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                     </div>
-                  );
-                })
+                  )}
+                </>
               )}
             </div>
           </main>
@@ -1240,11 +1463,17 @@ export default function App() {
               const updated = await window.radarApi.enrichSingle(id);
               await reloadData();
               const count = updated?.positions?.length || 0;
-              showToast(
-                count > 0
-                  ? `解析完成！已从该公告拆出 ${count} 个细分岗位`
-                  : '已重新核对公告正文门槛与附件清单'
-              );
+              if (updated?.parseState === 'failed') {
+                showToast('重抓官网暂未成功，已保留原有缓存，可点原文查看');
+              } else if (updated?.parseState === 'partial') {
+                showToast(`已拆出 ${count} 个岗位（部分附件暂无法自动拆表，请结合原附件核对）`);
+              } else {
+                showToast(
+                  count > 0
+                    ? `解析完成！已从该公告拆出 ${count} 个细分岗位`
+                    : '已重新核对公告正文门槛与附件清单'
+                );
+              }
             }}
             onReviewWithAI={async (id) => {
               const rev = await window.radarApi.reviewWithAI(id);

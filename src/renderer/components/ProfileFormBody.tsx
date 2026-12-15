@@ -446,12 +446,14 @@ export const ProfileFormBody: React.FC<Props> = ({
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2"
                 >
-                  <option value="">不填（不按经验过滤）</option>
+                  <option value="">不填（应届/择业期默认不推2年以上社招岗）</option>
                   <option value="0">0 年（暂无工作经历）</option>
                   <option value="1">1 年</option>
                   <option value="2">2 年</option>
                   <option value="3">3 年</option>
-                  <option value="5">5 年及以上</option>
+                  <option value="5">5 年</option>
+                  <option value="8">8 年</option>
+                  <option value="10">10 年及以上</option>
                 </select>
               </div>
 

@@ -21,15 +21,72 @@ const CONDITION_SECTION_RE =
 // 避免把无关的“退费/公示/联系方式”误当门槛
 const NOISE_LINE_RE = /(举报电话|咨询电话|监督电话|技术支持|温馨提示|缴费标准|笔试科目|面试形式)/;
 
+// 剥离容易干扰学历/博士判定的机构名与管理部门名（如“医学高等专科学校”“博士后管理办公室”）
+function stripInstitutionNoise(s: string): string {
+  return (s || '')
+    .replace(/(?:医学高等专科学校|师范高等专科学校|高等专科学校|专科学校|职业技术学院|职业学院)/g, '')
+    .replace(/博士后(?:管理办公室|科研流动站|工作站)(?:行政|管理|助理|工作人员)?/g, '管理岗位');
+}
+
+const CN_NUM_MAP: Record<string, number> = {
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
+function parseSmallNumber(raw: string): number | null {
+  if (/^\d{1,2}$/.test(raw)) return Number(raw);
+  return CN_NUM_MAP[raw] ?? null;
+}
+
 /**
- * 从公告标题与结构化正文提取通用资格门槛（纯本地离线、防误杀保守原则）
+ * 识别特种封闭定向身份专场（普通社会/应届考生不具备前置身份）
+ */
+export function detectSpecialAudience(title: string, condText: string): string[] {
+  const found: string[] = [];
+  const probe = `${title}\n${condText.slice(0, 1200)}`;
+  const hasGeneralOpen = /(?:面向社会公开招聘|面向社会招聘|普通高校毕业生|社会人员均可|非定向)/.test(probe);
+
+  if (/(?:国家)?公费师范(?:生|毕业生)/.test(title) || (!hasGeneralOpen && /(?:仅限|限|面向)[^。；;\n]{0,8}(?:国家)?公费师范/.test(probe))) {
+    found.push('国家公费师范生定向');
+  }
+  if (/(?:公费医学|公费农科)(?:生|毕业生)/.test(title) || (!hasGeneralOpen && /(?:仅限|限|面向)[^。；;\n]{0,8}公费(?:医学|农科)/.test(probe))) {
+    found.push('公费定向毕业生');
+  }
+  if (/(?:退役优秀运动员|优秀运动员安置|退役运动员)/.test(title)) {
+    found.push('退役优秀运动员安置');
+  }
+  if (/(?:随军家属|随军未就业家属)/.test(title)) {
+    found.push('随军家属专项');
+  }
+  if (/(?:退役(?:大学生)?士兵|退役军人)(?:专项|定向|安置)/.test(title)) {
+    found.push('退役士兵专项');
+  }
+  if (/(?:公务员公开遴选|公开遴选公务员|面向.{0,8}在编(?:在岗)?(?:公务员|工作人员)选调)/.test(title)) {
+    found.push('体制内在编遴选');
+  }
+  if (/(?:面向.{0,8}(?:村党组织书记|社区党组织书记|服务基层项目人员|三支一扶期满))/.test(title)) {
+    found.push('基层任职/期满人员定向');
+  }
+  return found;
+}
+
+/**
+ * 从公告标题与结构化正文提取通用资格门槛（纯本地离线、严格区分年龄放宽与学历门槛）
  */
 export function extractAnnouncementRequirements(
   title: string,
   lines: string[],
   hasTableInBody = false
 ): AnnouncementRequirements {
-  const fullText = `${title}\n${lines.join('\n')}`;
   const headText = `${title}\n${lines.slice(0, 80).join('\n')}`;
 
   // 挑出与资格条件最相关的句子（同时保留标题）
@@ -41,7 +98,7 @@ export function extractAnnouncementRequirements(
     if (!line) continue;
     if (CONDITION_SECTION_RE.test(line)) {
       inCondBlock = true;
-      blockBudget = 16;
+      blockBudget = 18;
     } else if (/^(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）)\s*(?:报名|考试|笔试|面试|体检|考察|公示|待遇|纪律)/.test(line)) {
       inCondBlock = false;
     }
@@ -49,7 +106,7 @@ export function extractAnnouncementRequirements(
       conditionLines.push(line);
       blockBudget -= 1;
     } else if (
-      /(周岁以下|周岁以内|学历|学位|职称|正高|副高|高级专业技术|中级专业技术|教授|主任医师|应届|往届|党员|工作经历|工作年限|户籍|生源|不限专业|专业要求)/.test(
+      /(周岁以下|周岁以内|周岁及以下|学历|学位|职称|正高|副高|高级专业技术|中级专业技术|教授|主任医师|应届|往届|党员|工作经历|工作年限|工作经验|户籍|生源|不限专业|专业要求)/.test(
         line
       ) &&
       !NOISE_LINE_RE.test(line)
@@ -59,34 +116,50 @@ export function extractAnnouncementRequirements(
   }
   const condText = conditionLines.join('\n');
 
-  // ==================== 1. 学历门槛（取公告允许的最低学历，防止多岗位公告被“博士”误杀） ====================
+  // ==================== 1. 学历门槛（按子句清洗，杜绝“博士32周岁以下”污染学历门槛 & 校名“专科”误判） ====================
   const eduCandidates = new Set<EducationLevel>();
+  const cleanedTitle = stripInstitutionNoise(title);
 
-  // 标题强信号：整篇就是博士/博士后/硕士专场
-  const titleOnlyDoctor =
-    /(博士研究生|博士后|博士人才|高层次人才及博士|招收博士)/.test(title) &&
-    !/(硕士|本科|大专|专科)/.test(title);
+  // 标题强信号：整篇就是博士/博士后/硕士专场（已剥离“医学高等专科学校”“博士后管理办公室”）
+  const titleHasDoctor =
+    /(?:博士研究生|博士后|博士人才|博士人员|招聘博士|招收博士|高层次人才(?:及|和|与)博士|博士[、,，与和及](?:高层次|高级)|高级人才(?:及|和|与)博士)/.test(
+      cleanedTitle
+    );
+  const titleOnlyDoctor = titleHasDoctor && !/(硕士|本科|大专|专科|初级)/.test(cleanedTitle);
+  const titleDoctorOrSenior = titleHasDoctor && /(高级人才|高级岗位|副高|正高)/.test(cleanedTitle);
   const titleOnlyMaster =
-    /(硕士研究生|研究生以上)/.test(title) && !/(本科|大专|专科)/.test(title);
+    /(硕士研究生|研究生以上)/.test(cleanedTitle) && !/(本科|大专|专科)/.test(cleanedTitle);
 
-  // 逐行扫描学历资格条款
-  for (const line of conditionLines) {
-    if (!/(学历|学位|大专|专科|本科|硕士|博士|研究生)/.test(line)) continue;
-    // 忽略纯待遇/放宽年龄条款（如“博士研究生年龄可放宽至45周岁”“博士给予安家费”）
-    if (/(安家费|补贴|津贴|放宽|免笔试|直接面试|生活补助)/.test(line) && !/(具有|具备|须为|应为|要求|限|以上学历)/.test(line)) {
-      continue;
-    }
-    if (/(大专及以上|专科及以上|大学专科|大专学历|高职|中专及以上)/.test(line)) {
-      eduCandidates.add('college');
-    }
-    if (/(本科及以上|大学本科|本科学历|学士及以上|本科、硕士|本科及硕士)/.test(line)) {
-      eduCandidates.add('bachelor');
-    }
-    if (/(硕士研究生及以上|硕士及以上|研究生及以上学历|硕士学历|具有硕士)/.test(line)) {
-      eduCandidates.add('master');
-    }
-    if (/(博士研究生|博士学历|具有博士|博士学位|博士后)/.test(line)) {
-      eduCandidates.add('doctor');
+  // 按分句逐条扫描学历资格条款
+  for (const rawLine of conditionLines) {
+    const clauses = stripInstitutionNoise(rawLine).split(/[。；;]/);
+    for (const clause of clauses) {
+      const line = clause.trim();
+      if (!line || !/(学历|学位|大专|专科|本科|硕士|博士|研究生)/.test(line)) continue;
+
+      // 关键防误杀：忽略纯年龄条款/待遇条款（如“博士研究生32周岁及以下”“博士放宽至45岁”“博士安家费”），避免把硕博混合公告误判为限博士！
+      const isAgeOrWelfareClause =
+        /(周岁|岁以下|岁及以下|岁以内|安家费|补贴|津贴|放宽|免笔试|直接面试|生活补助)/.test(line);
+      const hasExplicitEduReq =
+        /(?:具有|具备|须为|应为|须具有|要求|限)[^，。；]{0,10}(?:大学|普通高校|全日制)?(?:大专|专科|本科|硕士|博士|研究生)|(?:大专|专科|本科|硕士|博士|研究生)及以上学历|学历(?:及学位)?要求/.test(
+          line
+        );
+      if (isAgeOrWelfareClause && !hasExplicitEduReq) {
+        continue;
+      }
+
+      if (/(大专及以上|专科及以上|大学专科|大专学历|高职|中专及以上)/.test(line)) {
+        eduCandidates.add('college');
+      }
+      if (/(本科及以上|大学本科|本科学历|学士及以上|本科、硕士|本科及硕士)/.test(line)) {
+        eduCandidates.add('bachelor');
+      }
+      if (/(硕士研究生及以上|硕士及以上|研究生及以上学历|硕士学历|具有硕士)/.test(line)) {
+        eduCandidates.add('master');
+      }
+      if (/(博士研究生|博士学历|具有博士|博士学位|博士后|招聘博士|招收博士|博士人员)/.test(line)) {
+        eduCandidates.add('doctor');
+      }
     }
   }
 
@@ -103,8 +176,9 @@ export function extractAnnouncementRequirements(
     minEducation = 'master';
   }
 
-  // 二次校验：若标题明确写“博士研究生工作人员公告”且正文也未出现本科/大专/硕士可报表述，确认 minEducation='doctor'
-  if (titleOnlyDoctor && !/(大专及以上|本科及以上|硕士及以上|硕士研究生及以上)/.test(condText)) {
+  // 二次校验：若标题明确是博士专场且正文未出现本科/大专/硕士可报表述，确认 minEducation='doctor'
+  const cleanedCond = stripInstitutionNoise(condText);
+  if (titleOnlyDoctor && !/(大专及以上|本科及以上|硕士及以上|硕士研究生及以上)/.test(cleanedCond)) {
     minEducation = 'doctor';
   }
 
@@ -114,32 +188,33 @@ export function extractAnnouncementRequirements(
 
   const educationText = minEducation
     ? minEducation === 'doctor'
-      ? '限博士研究生'
+      ? titleDoctorOrSenior
+        ? '限博士或高级职称'
+        : '限博士研究生'
       : `${requireFullTime ? '全日制' : ''}${EDU_LABEL[minEducation]}及以上`
     : '';
 
-  // ==================== 1.5 个人职称门槛（正高 / 副高 / 中级，保守防误杀混合岗位公告） ====================
+  // ==================== 1.5 个人职称门槛与双向替代（博士或副高 / 硕士或中级） ====================
   let minTitle: ProfessionalTitleLevel | null = null;
   let titleOrEducation: EducationLevel | null = null;
+  let educationOrTitle: ProfessionalTitleLevel | null = titleDoctorOrSenior ? 'associate_senior' : null;
+
   const hasLowerOpenPosts = /(?:初级岗位|初级综合类|初级专业技术|面向高校毕业生|应届毕业生|无职称要求|不限职称|中初级)/.test(
     condText
   );
 
-  // 标题直接标明“高级专业技术岗位 / 正高级 / 副高级 / 中级岗位”
-  const titleHeadRes = detectMinTitleFromText(title, false);
+  const titleHeadRes = detectMinTitleFromText(cleanedTitle, false);
   if (titleHeadRes.minTitle && !hasLowerOpenPosts) {
     minTitle = titleHeadRes.minTitle;
     titleOrEducation = titleHeadRes.orEducation;
   }
 
-  // 扫描正文资格条件条款，取最宽松（最低）档职称，避免“中级及高级岗位”误判成纯高级
   if (!hasLowerOpenPosts) {
     const foundTitles: { lv: ProfessionalTitleLevel; orEdu: EducationLevel | null }[] = [];
     for (const line of conditionLines) {
       if (!/(正高|副高|高级职称|高级专业技术|中级职称|中级专业技术|教授|主任医师|副主任医师|高级工程师)/.test(line)) {
         continue;
       }
-      // 忽略“放宽至XX岁 / 安家费 / 优先 / 部分岗位 / 相应岗位”非全篇硬门槛句
       if (/(放宽|安家费|补贴|津贴|优先|部分岗位|相应岗位|中级岗位.*?高级岗位|高级岗位.*?年龄)/.test(line)) {
         continue;
       }
@@ -156,6 +231,11 @@ export function extractAnnouncementRequirements(
         titleOrEducation = lowest.orEdu;
       }
     }
+  }
+
+  // 双向替代同步：若正文写了“博士学位或副高级职称”，则学历为博士门槛时也允许副高级职称替代！
+  if (minTitle && titleOrEducation && minEducation === titleOrEducation && !educationOrTitle) {
+    educationOrTitle = minTitle;
   }
 
   const titleText = minTitle
@@ -221,9 +301,17 @@ export function extractAnnouncementRequirements(
     for (const c of caps) {
       const n = Number(c[1]);
       if (n >= 24 && n <= 55) {
-        // 如果该子句紧跟在“博士/中级职称/高级职称放宽”之后，不拉高普通本科上限
-        const prefix = cleanedLine.slice(Math.max(0, (c.index || 0) - 18), c.index || 0);
-        if (/(博士|高级职称|副高|正高|急需紧缺)/.test(prefix)) {
+        // 仅检查当前分句内的前缀，彻底防止“本科35岁，博士40岁”跨逗号串句！
+        const cIdx = c.index || 0;
+        const clauseBreak = Math.max(
+          cleanedLine.lastIndexOf('，', cIdx),
+          cleanedLine.lastIndexOf(',', cIdx),
+          cleanedLine.lastIndexOf('；', cIdx),
+          cleanedLine.lastIndexOf(';', cIdx),
+          cleanedLine.lastIndexOf('。', cIdx)
+        );
+        const prefix = cleanedLine.slice(Math.max(clauseBreak + 1, cIdx - 18), cIdx);
+        if (/(博士|高级职称|副高|正高|急需紧缺)/.test(prefix) && !/本科/.test(prefix)) {
           if (/博士/.test(prefix)) maxAgeDoctor = Math.max(maxAgeDoctor || 0, n);
           continue;
         }
@@ -277,23 +365,28 @@ export function extractAnnouncementRequirements(
       ? 'cpc'
       : null;
 
-  // ==================== 5. 公告级工作年限（多岗公告若含多档年限，取最低避免高管岗误杀初级岗） ====================
+  // ==================== 5. 公告级工作年限（支持数字与中文数字，多岗取最低避免高管岗误杀初级岗） ====================
   let minWorkYears: number | null = null;
   if (!hasTableInBody) {
     const workMatches = [
       ...condText.matchAll(
-        /(?:具备|具有|须有|需有|要求)[^。；;\n]{0,10}(\d{1,2})\s*年以上[^。；;\n]{0,12}(?:工作经历|工作经验|基层工作|从业经验)/g
+        /(?:具备|具有|须有|需有|要求|拥有|不少于)?[^。；;\n]{0,8}(\d{1,2}|[一二两三四五六七八九十])\s*年(?:及以上|以上)[^。；;\n]{0,16}(?:工作经[历验]|从业经[历验]|行业经[历验]|销售经[历验]|财务经[历验]|审计经[历验]|管理经[历验]|相关经[历验]|基层工作)/g
+      ),
+      ...condText.matchAll(
+        /不少于\s*(\d{1,2}|[一二两三四五六七八九十])\s*年[^。；;\n]{0,14}(?:工作|行业|相关|财务|销售|管理)?经[历验]/g
       ),
     ];
     for (const mWork of workMatches) {
-      const ctx = condText.slice(Math.max(0, (mWork.index || 0) - 20), (mWork.index || 0) + 45);
+      const ctx = condText.slice(Math.max(0, (mWork.index || 0) - 20), (mWork.index || 0) + 50);
       if (/(部分岗位|相关岗位|相应岗位|详见岗位表|管理岗|主管|经理|总监|部长|高级)/.test(ctx)) continue;
-      const wy = Number(mWork[1]);
-      if (wy >= 1 && wy <= 10) {
+      const wy = parseSmallNumber(mWork[1]);
+      if (wy !== null && wy >= 1 && wy <= 15) {
         if (minWorkYears === null || wy < minWorkYears) minWorkYears = wy;
       }
     }
   }
+
+  const specialAudience = detectSpecialAudience(title, condText);
 
   // ==================== 6. 户籍要求 ====================
   const hukouRequired: string[] = [];
@@ -318,20 +411,26 @@ export function extractAnnouncementRequirements(
   // ==================== 9. 正文专业关键词与“不限专业” ====================
   const unlimitedMajor =
     /(?:专业不限|不限专业|无专业限制|不限制专业)/.test(condText) &&
-    !/(部分岗位不限专业|详见岗位表)/.test(condText);
+    !/(部分岗位不限专业|详见岗位表|详见招聘计划表|详见.{0,8}汇总表|详见.{0,8}需求表|详见附件|见附件)/.test(condText);
 
   const majorsMentioned: string[] = [];
   const majorProbe = condText.slice(0, 2200);
   if (!unlimitedMajor) {
-    // 优先查“专业要求：...”或“招收XX、XX专业”片段
+    // 优先查“专业要求：...”或“招收XX、XX专业”片段，先剥离“高等教育学历/教育部学历/高等教育学位”防误命中“教育学”！
+    const stripEduMetaNoise = (txt: string) =>
+      txt.replace(
+        /(?:高等教育(?:阶段|学历|学位)|教育部(?:学历|学位|留学)|国民教育(?:学历|序列)|成人教育学历|继续教育学历|教育学历|教育学位|职业教育|义务教育|学前教育阶段)/g,
+        ''
+      );
     const majorLines = conditionLines.filter((l) => /专业|学科|类/.test(l) && l.length < 220);
-    const scanText = majorLines.length > 0 ? majorLines.join(' ') : majorProbe;
+    const scanText = stripEduMetaNoise(majorLines.length > 0 ? majorLines.join(' ') : majorProbe);
     for (const entry of MAJOR_TAXONOMY) {
       if (scanText.includes(entry.category) && !majorsMentioned.includes(entry.category)) {
         majorsMentioned.push(entry.category);
       } else {
         for (const m of entry.majors) {
           if (m.length >= 3 && scanText.includes(m) && !majorsMentioned.includes(m)) {
+            if (m === '教育学' && !/教育学(?![历位校生院厅部])/.test(scanText)) continue;
             majorsMentioned.push(m);
             break;
           }
@@ -375,6 +474,7 @@ export function extractAnnouncementRequirements(
     minTitle,
     titleText,
     titleOrEducation,
+    educationOrTitle,
     maxAge,
     maxAgeMaster,
     maxAgeDoctor,
@@ -391,6 +491,7 @@ export function extractAnnouncementRequirements(
     certsRequired,
     majorsMentioned,
     unlimitedMajor,
+    specialAudience,
     cardBadges: cardBadges.slice(0, 5),
     rawExcerpts,
     hasTableInBody,
@@ -405,8 +506,18 @@ export function mergeRequirements(
   base: AnnouncementRequirements,
   extra: AnnouncementRequirements
 ): AnnouncementRequirements {
-  const minEducation = base.minEducation || extra.minEducation;
-  const educationText = base.educationText || extra.educationText;
+  // 合并最低学历时取更宽松的一方，避免附件里单条博士说明把整篇本硕简章覆盖成限博士
+  let minEducation = base.minEducation || extra.minEducation;
+  if (base.minEducation && extra.minEducation) {
+    minEducation =
+      EDU_RANK[base.minEducation] <= EDU_RANK[extra.minEducation]
+        ? base.minEducation
+        : extra.minEducation;
+  }
+  const educationText =
+    minEducation === base.minEducation
+      ? base.educationText || extra.educationText
+      : extra.educationText || base.educationText;
   const maxAge = base.maxAge || extra.maxAge;
   const maxAgeMaster = base.maxAgeMaster || extra.maxAgeMaster;
   const maxAgeDoctor = base.maxAgeDoctor || extra.maxAgeDoctor;
@@ -421,6 +532,7 @@ export function mergeRequirements(
   const certsRequired = [...new Set([...base.certsRequired, ...extra.certsRequired])].slice(0, 4);
   const majorsMentioned = [...new Set([...base.majorsMentioned, ...extra.majorsMentioned])].slice(0, 6);
   const unlimitedMajor = base.unlimitedMajor || extra.unlimitedMajor;
+  const specialAudience = [...new Set([...(base.specialAudience || []), ...(extra.specialAudience || [])])];
   const cardBadges = [...new Set([...base.cardBadges, ...extra.cardBadges])].slice(0, 5);
   const rawExcerpts = [...new Set([...base.rawExcerpts, ...extra.rawExcerpts])].slice(0, 3);
 
@@ -431,6 +543,7 @@ export function mergeRequirements(
     minTitle: base.minTitle || extra.minTitle || null,
     titleText: base.titleText || extra.titleText || '',
     titleOrEducation: base.titleOrEducation || extra.titleOrEducation || null,
+    educationOrTitle: base.educationOrTitle || extra.educationOrTitle || null,
     maxAge,
     maxAgeMaster,
     maxAgeDoctor,
@@ -447,9 +560,11 @@ export function mergeRequirements(
     certsRequired,
     majorsMentioned,
     unlimitedMajor,
+    specialAudience,
     cardBadges,
     rawExcerpts,
     hasTableInBody: base.hasTableInBody || extra.hasTableInBody,
+    tableCoverage: base.tableCoverage || extra.tableCoverage,
     parsedAt: new Date().toISOString(),
   };
 }

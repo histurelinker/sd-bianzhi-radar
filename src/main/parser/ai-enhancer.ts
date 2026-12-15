@@ -87,7 +87,8 @@ export async function reviewAnnouncementEligibilityWithAI(
   announcement: Announcement,
   plainText: string,
   profile: CandidateProfile,
-  settings: AppSettings
+  settings: AppSettings,
+  cacheMeta?: { profileHash?: string; contentHash?: string }
 ): Promise<AiEligibilityReview> {
   if (!settings.aiEnabled || !settings.aiApiKey?.trim() || !settings.aiBaseUrl?.trim()) {
     throw new Error('请先在右上角「设置」中开启并填写免费的 AI 接口密钥，再使用一键 AI 复核');
@@ -126,10 +127,10 @@ export async function reviewAnnouncementEligibilityWithAI(
     .join('\n');
 
   const posPreview = (announcement.positions || [])
-    .slice(0, 35)
+    .slice(0, 45)
     .map(
       (p) =>
-        `[${p.rowIndex}] ${p.unit}｜${p.postName}｜学历:${p.education}｜专业:${p.major}｜年龄:${p.age}｜其他:${p.other}`
+        `[${p.rowIndex}] ${p.unit}｜${p.postName}｜学历:${p.education}｜职称:${p.professionalTitle || '-'}｜专业:${p.major}｜经验:${p.workExp || '-'}｜年龄:${p.age}｜面貌:${p.political || '-'}｜其他:${p.other.slice(0, 160)}`
     )
     .join('\n');
 
@@ -144,8 +145,8 @@ export async function reviewAnnouncementEligibilityWithAI(
     '',
     `【公告标题】${announcement.title}`,
     `【所属地区】${announcement.city} ${announcement.county || ''}`,
-    `【公告正文节选】\n${plainText.slice(0, 2600)}`,
-    posPreview ? `\n【已解析岗位表明细（前35行）】\n${posPreview.slice(0, 2600)}` : '',
+    `【公告正文节选】\n${plainText.slice(0, 3200)}`,
+    posPreview ? `\n【已解析岗位表明细（按相关性优先，前45行）】\n${posPreview.slice(0, 4200)}` : '',
   ].join('\n');
 
   const endpoint = settings.aiBaseUrl.replace(/\/+$/, '') + '/chat/completions';
@@ -191,6 +192,9 @@ export async function reviewAnnouncementEligibilityWithAI(
         ? parsed.suggestedPositions.map(String).slice(0, 5)
         : [],
       checkedAt: new Date().toISOString(),
+      profileHash: cacheMeta?.profileHash,
+      contentHash: cacheMeta?.contentHash,
+      model: settings.aiModel || 'deepseek-chat',
     };
   } finally {
     clearTimeout(timer);

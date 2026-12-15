@@ -212,6 +212,15 @@ async function purgeAndVerifyLegacyJsDelivr(expectedVersion) {
 }
 
 if (!noPush) {
+  const dirtySrc = execSync('git status --porcelain -- src electron-builder.yml', {
+    cwd: ROOT,
+    encoding: 'utf-8',
+  }).trim();
+  if (dirtySrc) {
+    throw new Error(
+      `检测到 src/ 或打包配置有未提交修改，请先 git commit 源码后再执行正式发版，避免发布包与 GitHub 源码不一致：\n${dirtySrc}`
+    );
+  }
   execSync(
     'git add updates/app-manifest.json updates/rules-manifest.json package.json resources/rules-bundle.json',
     {
