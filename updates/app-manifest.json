@@ -1,11 +1,11 @@
 {
-  "version": "1.1.1",
-  "publishedAt": "2026-12-15T00:45:08.246Z",
-  "changelog": "修复填写所学专业/报考条件时因后台自动拆表刷新被清空的问题；升级为进入界面与切回窗口时右下角自动弹出非遮挡更新卡片，多线路并行竞速取最高版本并自动刷新CDN缓存",
-  "installerFileName": "QiluBianzhiRadar-Setup-1.1.1-x64.exe",
-  "sha256": "923b990265d56190515dfb714e001e3afb3c0902d845760c297080ba41ac0c8c",
-  "sizeBytes": 108272111,
-  "releaseTag": "v1.1.1",
+  "version": "1.1.2",
+  "publishedAt": "2026-12-15T01:02:42.482Z",
+  "changelog": "新增「个人职称」核心筛选项（无职称/初级/中级/副高/正高），自动识别并筛掉高校与医院要求正高、副高、中级职称的岗位；首次进入软件自动引导填写个人条件，后续统一收纳进顶部「我的」页面维护；同时包含右下角自动弹出非遮挡更新卡片",
+  "installerFileName": "QiluBianzhiRadar-Setup-1.1.2-x64.exe",
+  "sha256": "4cd22fadc0fa3fe70b1e49dbbfd3b1d305ee0106bae4de8f78a0386c93cecbdb",
+  "sizeBytes": 108278063,
+  "releaseTag": "v1.1.2",
   "rolloutAll": true,
   "forceUpdate": false
 }
