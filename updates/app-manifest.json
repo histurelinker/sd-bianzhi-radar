@@ -1,7 +1,7 @@
 {
-  "version": "1.2.1",
-  "publishedAt": "2026-12-15T07:26:29.898Z",
-  "changelog": "深层筛选引擎与岗位表解析升级：剔除保安/院长/博士/经验岗误推，救回误杀校招，支持五档分层与所见即所得导出",
+  "version": "1.2.2",
+  "publishedAt": "2026-12-16T09:47:31.397Z",
+  "changelog": "修复按学历筛选不准：彻底解决博士岗/空格博士/独立学位列误推给本硕大专用户的问题，过滤重复表头、单位简介与报名情况噪音，并自动清理旧缓存重复岗位",
   "installerFileName": "QiluBianzhiRadar-Setup-1.2.0-x64.exe",
   "installerVersion": "1.2.0",
   "sha256": "f1bd547f85d67f56a7f7746e899949b054d089477666cb69e6f04f7e309214b8",
@@ -9,12 +9,12 @@
   "releaseTag": "v1.2.0",
   "runtimeCompat": 1,
   "hotPatch": {
-    "version": "1.2.1",
+    "version": "1.2.2",
     "runtimeCompat": 1,
-    "fileName": "QiluBianzhiRadar-Patch-1.2.1.json.gz",
-    "releaseTag": "v1.2.1",
-    "sha256": "b3ec82553ee1fc3d69998cad4c67fd564c9d07d5549c9fb7033776472642c6b8",
-    "sizeBytes": 267614,
+    "fileName": "QiluBianzhiRadar-Patch-1.2.2.json.gz",
+    "releaseTag": "v1.2.2",
+    "sha256": "33d762f9942c8bcbe0f2b26d868716c84b812ccf1a9a313613cfa6c4b4556474",
+    "sizeBytes": 275094,
     "rulesVersion": "2026.12.14.1"
   },
   "rolloutAll": true,
