@@ -7,6 +7,7 @@ import {
   PositionRow,
   TableCoverage,
 } from '../../shared/types';
+import { collapseCjkSpaces, isGarbagePositionRow } from '../../shared/matcher';
 import { smartFetchBinary } from '../crawler/http-client';
 
 // 动态加载纯 JS 文档解析库（绕过 pdf-parse@1.1.1 根入口自测文件读取缺陷）
@@ -20,12 +21,12 @@ const pdfParse = require('pdf-parse/lib/pdf-parse.js') as (
   opts?: { max?: number }
 ) => Promise<{ text: string; numpages: number }>;
 
-// 强非岗位表文档（申请表、登记表、简历、承诺书、成绩单、名单、核减取消等）— 不可被通用“招聘/简章”词反向覆盖！
+// 强非岗位表文档（申请表、登记表、介绍信、简历、联系方式、承诺书、成绩单、名单、核减取消等）— 不可被通用“招聘/简章”词反向覆盖！
 const APPLICATION_FORM_RE =
-  /(报名登记表|报名表|应聘登记表|信息登记表|人员登记表|登记表|申请表|推荐表|个人简历|应聘简历|简历模板|简历表|诚信承诺书|承诺书|体检标准|体检表|政审表|考察表|同意报考证明|单位同意|专业参考目录|专业指导目录|学科专业目录|回避|流程图|操作指南|系统说明|照片处理|笔试大纲|考试大纲|准考证)/;
+  /(报名登记表|报名信息汇总表|报名表|应聘登记表|信息登记表|人员登记表|登记表|申请表|推荐表|个人简历|应聘(?:人员)?简历|简历模板|简历表|诚信承诺书|承诺书|体检标准|体检表|政审表|考察表|同意报考证明|同意应聘|同意报考|介绍信|单位同意|亲属关系|证明材料模板|联系方式|通讯录|专业参考目录|专业指导目录|学科专业目录|回避|流程图|操作指南|系统说明|照片处理|笔试大纲|考试大纲|准考证)/;
 
 const EXAM_RESULT_DOC_RE =
-  /(综合成绩|笔试成绩|面试成绩|总成绩|成绩单|成绩公示|成绩名单|拟聘用|录用名单|公示名单|面试名单|进入面试|入围名单|考察名单|体检名单|面试方案)/;
+  /(综合成绩|笔试成绩|面试成绩|总成绩|成绩单|成绩公示|成绩名单|拟聘用|录用名单|公示名单|面试名单|进入面试|入围名单|考察名单|体检名单|面试方案|报名情况|报名人数|报录比)/;
 
 const ADJUSTMENT_DOC_RE = /(核减计划|计划核减|岗位核减|取消岗位|岗位取消|核减汇总|核减表|取消表)/;
 
@@ -188,6 +189,7 @@ interface ColumnMap {
   postName: number;
   headcount: number;
   education: number;
+  degree: number;
   professionalTitle: number;
   majorCols: MajorColSpec[];
   age: number;
@@ -222,6 +224,7 @@ function scoreHeaderCell(cell: string): string | null {
   if (/(专业要求|所需专业|专业名称|学科专业|专业大类|本科专业|硕士专业|研究生专业|博士专业|大专专业|专科专业|专业$|学科$|专业方向)/.test(c)) {
     return 'major';
   }
+  if (/^(?:学位|学位要求|最高学位|所需学位|相应学位)$/.test(c)) return 'degree';
   if (/(学历|学位|文化程度)/.test(c)) return 'education';
   if (/(岗位等级|职称要求|职称|专业技术职务|专业技术职称|职务等级|岗位级别|职级)/.test(c)) return 'professionalTitle';
   if (/(年龄|出生年月)/.test(c)) return 'age';
@@ -287,9 +290,11 @@ function detectMatrixDocumentKind(
     return titleKind;
   }
 
-  // 表头强负证据：成绩单 / 拟聘名单
+  // 表头强负证据：成绩单 / 拟聘名单 / 报名情况统计表
   if (
-    /(准考证号|综合成绩|笔试成绩|面试成绩|总成绩|考试总分|名次|排名|体检结果|考察结果)/.test(headerText) ||
+    /(准考证号|综合成绩|笔试成绩|面试成绩|总成绩|考试总分|名次|排名|体检结果|考察结果|报名人数|报考人数|通过人数|缴费人数|报录比)/.test(
+      headerText
+    ) ||
     (/姓名/.test(headerText) && /(成绩|笔试|面试|考察|体检|准考证|拟聘|录用)/.test(headerText))
   ) {
     return 'exam_result';
@@ -371,6 +376,7 @@ export function parseMatrixToPositions(
         postName: -1,
         headcount: -1,
         education: -1,
+        degree: -1,
         professionalTitle: -1,
         majorCols: [],
         age: -1,
@@ -410,6 +416,7 @@ export function parseMatrixToPositions(
           }
           if (
             kind === 'education' ||
+            kind === 'degree' ||
             kind === 'headcount' ||
             kind === 'professionalTitle' ||
             kind === 'age' ||
@@ -455,19 +462,58 @@ export function parseMatrixToPositions(
     const joined = cells.filter(Boolean).join(' ');
     if (!joined || joined.length < 4) continue;
     if (/^(合\s*计|总\s*计|小\s*计|注[：:]|说明[：:]|备注[：:])/.test(joined)) continue;
+    // 跳过跨页/分段重复出现的精确表头行（严格整格锚定，避免把“农学院 + 专业技术岗位”误当表头）
+    const isExactHeaderCell = (val: string, re: RegExp) => re.test(val.replace(/\s+/g, ''));
+    let repeatedHeaderHits = 0;
+    if (
+      bestColMap.unit !== -1 &&
+      isExactHeaderCell(
+        cells[bestColMap.unit] || '',
+        /^(?:招聘单位|用人单位|单位名称|招录机关|主管部门|用人部门|所属部门|部门|院系|学院|科室|单位)$/
+      )
+    ) {
+      repeatedHeaderHits++;
+    }
+    if (
+      bestColMap.postName !== -1 &&
+      isExactHeaderCell(
+        cells[bestColMap.postName] || '',
+        /^(?:岗位名称|职位名称|招聘岗位|岗位及代码|拟聘岗位|岗位类别|岗位|职位|工种|招聘职位)$/
+      )
+    ) {
+      repeatedHeaderHits++;
+    }
+    if (
+      bestColMap.education !== -1 &&
+      isExactHeaderCell(cells[bestColMap.education] || '', /^(?:学历|学历要求|学历及学位|学历学位|文化程度)$/)
+    ) {
+      repeatedHeaderHits++;
+    }
     if (
       bestColMap.majorCols.length > 0 &&
-      /^专业(?:要求|名称)?$/.test(cells[bestColMap.majorCols[0].idx] || '') &&
-      bestColMap.education !== -1 &&
-      /^学历/.test(cells[bestColMap.education] || '')
+      isExactHeaderCell(
+        cells[bestColMap.majorCols[0].idx] || '',
+        /^(?:专业|专业要求|所需专业|专业名称|招聘专业名称|学科专业|专业大类|本科专业|硕士专业|研究生专业|博士专业|专业方向)$/
+      )
     ) {
-      continue;
+      repeatedHeaderHits++;
     }
+    if (repeatedHeaderHits >= 2) continue;
 
     let unit = bestColMap.unit !== -1 ? cells[bestColMap.unit] || '' : '';
     let postName = bestColMap.postName !== -1 ? cells[bestColMap.postName] || '' : '';
     const headcountStr = bestColMap.headcount !== -1 ? cells[bestColMap.headcount] || '' : '';
     let education = bestColMap.education !== -1 ? cells[bestColMap.education] || '' : '';
+    const degree = bestColMap.degree !== -1 ? cells[bestColMap.degree] || '' : '';
+    if (degree && !/^(?:无|不限|-|—|\/)$/.test(degree)) {
+      const eduC = collapseCjkSpaces(education);
+      const degC = collapseCjkSpaces(degree);
+      if (!education) {
+        education = degree;
+      } else if (!eduC.includes(degC.replace(/学位$/, ''))) {
+        education = `${education}（${degree}）`;
+      }
+    }
     const professionalTitle =
       bestColMap.professionalTitle !== -1 ? cells[bestColMap.professionalTitle] || '' : '';
     let age = bestColMap.age !== -1 ? cells[bestColMap.age] || '' : '';
@@ -548,7 +594,7 @@ export function parseMatrixToPositions(
     if (/^(性别|民族|出生年月|身份证号|工作单位|授奖单位|家庭成员|联系电话)$/.test(education)) continue;
     if (/^\d{9,16}$/.test(postName)) continue; // 拦截准考证号冒充岗位名
 
-    positions.push({
+    const candidateRow: PositionRow = {
       rowIndex: positions.length + 1,
       sourceName,
       unit: unit.slice(0, 80),
@@ -564,7 +610,9 @@ export function parseMatrixToPositions(
       workExp: workExp.slice(0, 200),
       other: other.slice(0, 1200),
       rawText: joined.slice(0, 1500),
-    });
+    };
+    if (isGarbagePositionRow(candidateRow)) continue;
+    positions.push(candidateRow);
   }
 
   return positions;
@@ -661,14 +709,14 @@ export function parseExcelBuffer(
       const val = cleanCell(strMatrix[sr]?.[sc]);
       if (!val) continue;
 
-      // 纵向合并：向下完整填充；表头区（前 8 行）横向合并也同步填充方便双行表头拼接
+      // 纵向合并：向下完整填充；表头区（前 8 行）仅对短表头文字（≤24字）做横向填充，避免跨列公司简介横幅污染所有列！
       for (let r = sr; r <= er; r++) {
         if (!strMatrix[r]) strMatrix[r] = [];
         for (let c = sc; c <= ec; c++) {
           if (r === sr && c === sc) continue;
           if (c === sc) {
             if (!strMatrix[r][c]) strMatrix[r][c] = val;
-          } else if (sr <= 8 && r === sr) {
+          } else if (sr <= 8 && r === sr && val.length <= 24) {
             if (!strMatrix[r][c]) strMatrix[r][c] = val;
           }
         }

@@ -10,10 +10,12 @@ import { expandUserMajors, matchMajorRequirement } from '../shared/major-taxonom
 import {
   DEFAULT_CANDIDATE_PROFILE,
   detectAgeLimitForUser,
+  detectMinEducationFromText,
   detectMinTitleFromText,
   detectRequiredCertsDetailed,
   detectRequiredWorkYears,
   evaluateAnnouncementFit,
+  isGarbagePositionRow,
 } from '../shared/matcher';
 import {
   buildNoticeFingerprint,
@@ -1429,6 +1431,309 @@ test('v1.2.1 数据库可逆软隐藏、脏数据自愈与岗位表全文搜索'
   assert.equal(searchHits.length, 1);
   assert.equal(searchHits[0].id, 'good1');
 
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('v1.2.2 学历筛选全面纠偏：职责防污染回退、空格博士、学位合并、单位简介隔离与脏行过滤', async () => {
+  // 1. 空格拆词与“研究生学历，博士学位”必须识别为博士，绝不误判为硕士
+  assert.equal(detectMinEducationFromText('博士 研究生').minEdu, 'doctor');
+  assert.equal(detectMinEducationFromText('博士研 究生').minEdu, 'doctor');
+  assert.equal(detectMinEducationFromText('研究生学历，博士学位').minEdu, 'doctor');
+  assert.equal(detectMinEducationFromText('研究生（博士）').minEdu, 'doctor');
+  assert.equal(detectMinEducationFromText('硕士研究 生以上').minEdu, 'master');
+  assert.equal(detectMinEducationFromText('研究生学历，硕士及以上学位，博士优先').minEdu, 'master');
+  assert.equal(detectMinEducationFromText('博士；不限户籍', false).minEdu, 'doctor');
+  assert.equal(detectMinEducationFromText('无', true).explicitUnlimited, true);
+  assert.equal(detectMinEducationFromText('中专/技校及以上学历', true).belowCollege, true);
+
+  // 2. 真实复现“中国海洋大学2026年教师招聘启事”：全表无学历列，其中体育系 other 含“承担本科和研究生专业课教学”
+  //    绝不能破坏公告级 doctor 兜底而把管理学院(工商管理)误推给硕士/本科/大专用户！
+  const masterUser: CandidateProfile = {
+    ...DEFAULT_CANDIDATE_PROFILE,
+    enabled: true,
+    education: 'master',
+    professionalTitle: 'intermediate',
+    majors: ['工商管理'],
+    birthYearMonth: '2000-08',
+    gradStatus: 'fresh_grace',
+    politicalStatus: 'mass',
+  };
+  const oucRealAnn: Announcement = {
+    id: 'ouc-real',
+    fingerprint: '青岛::中国海洋大学教师招聘',
+    title: '中国海洋大学2026年教师招聘启事',
+    url: 'https://rsc.ouc.edu.cn/2026/0630/c923a533416/page.htm',
+    sourceId: 'univ-ouc',
+    sourceName: '中国海洋大学',
+    sourceLayer: 'university',
+    city: '青岛',
+    county: '',
+    organization: '中国海洋大学',
+    publishDate: '2026-06-30',
+    regStartAt: null,
+    regEndAt: null,
+    regRawText: '长期有效',
+    status: 'rolling',
+    categories: ['public_official'],
+    primaryCategory: 'public_official',
+    headcount: null,
+    summary: '长期招聘',
+    isExtended: false,
+    supplements: [],
+    altSources: [],
+    requirements: {
+      ...extractAnnouncementRequirements(
+        '中国海洋大学2026年教师招聘启事',
+        [
+          '筑峰人才工程面向理工农医类学科。具有正高级专业技术职务。',
+          '预聘青年教师：申请人应取得博士学位，年龄不超过32周岁。',
+        ],
+        true
+      ),
+      tableCoverage: 'partial',
+    },
+    attachments: [
+      {
+        title: '附件1：2026年教师招聘计划简表.xlsx',
+        url: 'https://rsc.ouc.edu.cn/1.xlsx',
+        ext: 'xlsx',
+        isPositionTable: true,
+        parseStatus: 'parsed',
+        parsedRowCount: 2,
+      },
+      {
+        title: '附件2：联系方式.xlsx',
+        url: 'https://rsc.ouc.edu.cn/2.xlsx',
+        ext: 'xlsx',
+        isPositionTable: true,
+        parseStatus: 'unsupported',
+        parsedRowCount: 0,
+      },
+    ],
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '附件1：2026年教师招聘计划简表.xlsx',
+        unit: '管理学院',
+        postName: '英才一',
+        headcount: null,
+        education: '',
+        major: '工商管理',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '按英才工程文件规定',
+        rawText: '管理学院 工商管理 英才一',
+      },
+      {
+        rowIndex: 2,
+        sourceName: '附件1：2026年教师招聘计划简表.xlsx',
+        unit: '基础教学中心（体育系）',
+        postName: '教授/副教授/预聘青年教师',
+        headcount: null,
+        education: '',
+        major: '体育学',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '1.承担体育教育训练学本科和研究生专业课教学；2.承担公共体育课教学；',
+        rawText: '基础教学中心 体育学 承担体育教育训练学本科和研究生专业课教学',
+      },
+    ],
+    enrichmentVersion: 4,
+    isBookmarked: false,
+    isRead: false,
+    isApplied: false,
+    userNote: '',
+    firstSeenAt: '2026-12-15T00:00:00Z',
+    lastCheckedAt: '2026-12-15T00:00:00Z',
+  };
+  // 公告级门槛应为博士且不再误标“限正高级职称”
+  assert.equal(oucRealAnn.requirements?.minEducation, 'doctor');
+  assert.equal(oucRealAnn.requirements?.minTitle, null);
+  // 硕士/本科/大专用户必须直接判 mismatch（绝不能进 precise 也不滞留 pending）
+  assert.equal(evaluateAnnouncementFit(oucRealAnn, masterUser).displayTier, 'mismatch');
+  assert.equal(
+    evaluateAnnouncementFit(oucRealAnn, { ...DEFAULT_CANDIDATE_PROFILE, enabled: true, education: 'bachelor' })
+      .displayTier,
+    'mismatch'
+  );
+  // 博士用户应能正常匹配
+  assert.equal(
+    evaluateAnnouncementFit(oucRealAnn, { ...masterUser, education: 'doctor' }).displayTier,
+    'precise'
+  );
+
+  // 3. 学历列写“研究生” + other 开头为“博士”且后文含“本科阶段需为临床医学专业”必须锁定为博士
+  const splitDegAnn: Announcement = {
+    ...oucRealAnn,
+    id: 'split-deg',
+    title: '2026年某医院招聘公告',
+    requirements: undefined,
+    attachments: [],
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '岗位表.xlsx',
+        unit: '某医院',
+        postName: '专业技术岗位',
+        headcount: 1,
+        education: '研究生',
+        major: '工商管理',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '博士；1.本科阶段需为全日制普通高校毕业。',
+        rawText: '专业技术岗位 研究生 博士 工商管理',
+      },
+    ],
+  };
+  assert.equal(evaluateAnnouncementFit(splitDegAnn, masterUser).displayTier, 'mismatch');
+  assert.equal(evaluateAnnouncementFit(splitDegAnn, { ...masterUser, education: 'doctor' }).displayTier, 'precise');
+
+  // 4. 单位简介（医院现有硕士及以上人员/普通本科高校）不污染学历，标题（博士岗位）/（第二批博士）精准识别为博士
+  const mchReq = extractAnnouncementRequirements(
+    '山东省妇幼保健院 2026年公开招聘博士、高级岗位人员公告',
+    [
+      '医院现有在职职工1800余人，硕士及以上学位人员600人，其中博士50人，高级职称300人。',
+      '177个专科专病门诊。',
+      '4.应聘中级岗位年龄应在45周岁以下，高级岗位年龄应在50周岁以下。',
+    ],
+    false
+  );
+  assert.equal(mchReq.minEducation, 'doctor');
+  assert.equal(mchReq.educationOrTitle, 'associate_senior');
+
+  const sdauReq = extractAnnouncementRequirements(
+    '山东农业大学2026年公开招聘人员简章（第二批博士）',
+    ['学校现有在校生37941人，其中本科生29501人，博士、硕士研究生8440人。'],
+    false
+  );
+  assert.equal(sdauReq.minEducation, 'doctor');
+
+  // 5. Excel 拆表：合并学历+学位列、过滤重复表头行与跨列公司简介横幅行
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['单位名称', '岗位类别', '学历', '学位', '招聘专业名称', '其他条件'],
+    [
+      '山东寿比泰山医养管理有限公司成立于2024年4月12日，是泰山医养健康集团旗下全资子公司，注册资本1亿元，致力于打造养老平台。',
+      '',
+      '',
+      '',
+      '',
+      '',
+    ],
+    ['单位名称', '岗位类别', '学历', '学位', '招聘专业名称', '其他条件'],
+    ['农学院', '专业技术岗位', '研究生', '博士', '作物学', '中共党员'],
+  ]);
+  ws['!merges'] = [{ s: { r: 1, c: 0 }, e: { r: 1, c: 5 } }];
+  XLSX.utils.book_append_sheet(wb, ws, '岗位表');
+  const parsed = parseExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, '岗位汇总表.xlsx');
+  assert.equal(parsed.positions.length, 1);
+  assert.equal(parsed.positions[0].unit, '农学院');
+  assert.ok(parsed.positions[0].education.includes('博士'));
+
+  // 6. 仅选学历但未标明学历要求的岗位表 => pending，绝不误判 precise
+  const noEduAnn: Announcement = {
+    ...oucRealAnn,
+    id: 'no-edu',
+    title: '2026年某区公开招聘工作人员公告',
+    requirements: undefined,
+    attachments: [],
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '表.xlsx',
+        unit: '某单位',
+        postName: '综合岗',
+        headcount: 2,
+        education: '',
+        major: '',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '某单位 综合岗 2',
+      },
+    ],
+  };
+  assert.equal(
+    evaluateAnnouncementFit(noEduAnn, { ...DEFAULT_CANDIDATE_PROFILE, enabled: true, education: 'college' })
+      .displayTier,
+    'pending'
+  );
+
+  // 7. 仅选本科学历（未填职称）面对要求正高级职称岗位 => pending 而非 precise
+  const seniorTitleAnn: Announcement = {
+    ...noEduAnn,
+    positions: [
+      {
+        rowIndex: 1,
+        sourceName: '表.xlsx',
+        unit: '某医院',
+        postName: '专业技术',
+        headcount: 1,
+        education: '本科及以上',
+        professionalTitle: '正高级',
+        major: '临床医学',
+        age: '',
+        gradStatus: '',
+        political: '',
+        workExp: '',
+        other: '',
+        rawText: '专业技术 正高级 本科及以上',
+      },
+    ],
+  };
+  assert.equal(
+    evaluateAnnouncementFit(seniorTitleAnn, { ...DEFAULT_CANDIDATE_PROFILE, enabled: true, education: 'bachelor' })
+      .displayTier,
+    'pending'
+  );
+
+  // 8. 附件分类拒收同意应聘介绍信/联系方式/报名信息汇总表；脏行与重复块由 DB 自愈清理
+  assert.equal(classifyAttachmentDocumentKind('3.同意应聘介绍信.xlsx', 'xlsx'), 'application_form');
+  assert.equal(classifyAttachmentDocumentKind('附件2：各学院联系方式.xlsx', 'xlsx'), 'application_form');
+  assert.equal(classifyNoticeStage('2026年东昌府区卫生健康事业单位人才引进、公开招聘工作人员报名情况'), 'post_exam_noise');
+  assert.equal(classifyNoticeStage('2026年坊子区事业单位公开招聘人员面试资格审查通知'), 'post_exam_noise');
+  assert.equal(
+    isGarbagePositionRow({
+      rowIndex: 1,
+      sourceName: 'x',
+      unit: '单位名称',
+      postName: '岗位类别',
+      headcount: null,
+      education: '学历',
+      major: '招聘专业名称',
+      age: '',
+      gradStatus: '',
+      political: '',
+      workExp: '',
+      other: '',
+      rawText: '',
+    }),
+    true
+  );
+
+  // 9. DB 自愈折叠 3 倍重复追加的岗位表（如 2×3=6 -> 2）
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-v122-db-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const wasmPath = path.resolve(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+  const db = new RadarDatabase(dbPath, wasmPath);
+  await db.init();
+  const baseTwo = oucRealAnn.positions!;
+  db.upsertAnnouncement({
+    ...oucRealAnn,
+    positions: [...baseTwo, ...baseTwo, ...baseTwo],
+  });
+  db.cleanupLegacyNoise();
+  const healed = db.getAnnouncementById('ouc-real');
+  assert.equal(healed?.positions?.length, 2);
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

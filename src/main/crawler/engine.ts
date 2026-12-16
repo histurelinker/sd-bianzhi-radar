@@ -649,8 +649,10 @@ export class CrawlEngine {
       attachments = attRes.attachments;
       coverage = attRes.coverage;
       if (attRes.positions.length > 0) {
+        const reparsedSources = new Set(attRes.positions.map((p) => p.sourceName));
+        const keptOld = positions.filter((p) => !reparsedSources.has(p.sourceName));
         positions =
-          positions.length > 0 ? [...positions, ...attRes.positions].slice(0, 600) : attRes.positions;
+          keptOld.length > 0 ? [...keptOld, ...attRes.positions].slice(0, 600) : attRes.positions;
       }
       if (attRes.extraTextLines.length > 0 && requirements) {
         const extraReq = extractAnnouncementRequirements(

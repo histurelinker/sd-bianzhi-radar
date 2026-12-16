@@ -345,7 +345,7 @@ export default function App() {
       else if (t === 'mismatch') mismatch += 1;
       if (
         r.item.status !== 'expired' &&
-        ((r.item.enrichmentVersion || 0) < 3 || r.item.parseState === 'pending' || r.item.parseState === 'partial')
+        ((r.item.enrichmentVersion || 0) < 4 || r.item.parseState === 'pending' || r.item.parseState === 'partial')
       ) {
         unenriched += 1;
       }

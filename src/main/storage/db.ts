@@ -21,12 +21,14 @@ import {
   DEFAULT_CANDIDATE_PROFILE,
   evaluateAnnouncementFit,
   hasConfiguredProfile,
+  isGarbagePositionRow,
 } from '../../shared/matcher';
 import { classifyNoticeStage, isDirectoryIndexUrl } from '../parser/classifier';
+import { classifyAttachmentDocumentKind, computeTableCoverage } from '../parser/attachments';
 import { computeRegistrationStatus } from '../parser/deadline';
 import { formatDateYmd } from '../parser/holidays';
 
-export const CURRENT_PARSER_VERSION = 3;
+export const CURRENT_PARSER_VERSION = 4;
 
 function isValidIsoYmd(ymd: string): boolean {
   const m = (ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -180,7 +182,7 @@ export class RadarDatabase {
   cleanupLegacyNoise(): number {
     if (this.closed || !this.db) return 0;
     const rows = this.execAll(
-      'SELECT id, title, url, publish_date, first_seen_at, reg_end_at, is_bookmarked, is_applied, is_hidden, positions_json, requirements_json FROM announcements'
+      'SELECT id, title, url, publish_date, first_seen_at, reg_end_at, is_bookmarked, is_applied, is_hidden, positions_json, requirements_json, attachments_json FROM announcements'
     );
     let newlyHidden = 0;
     for (const r of rows) {
@@ -200,31 +202,62 @@ export class RadarDatabase {
         this.dirty = true;
       }
 
-      // 2. 清理历史版本误把申请表/成绩表/核减表拆进来的脏岗位行
+      // 2. 清理历史版本误把申请表/成绩表/核减表/重复表头/公司简介横幅拆进来的脏岗位行，并折叠历史同源整表重复追加（如 141×3=423）
       const rawPos = String(r.positions_json || '[]');
       if (rawPos && rawPos !== '[]') {
         try {
           const parsedPos = JSON.parse(rawPos) as PositionRow[];
           if (Array.isArray(parsedPos) && parsedPos.length > 0) {
-            const cleanedPos = parsedPos.filter((p) => {
+            const filteredPos = parsedPos.filter((p) => {
               const src = String(p.sourceName || '');
-              const edu = String(p.education || '');
-              const post = String(p.postName || '');
-              if (/(申请表|登记表|简历|成绩|核减|取消)/.test(src) && !/(岗位汇总表|岗位表|职位表)/.test(src)) {
+              if (/(申请表|登记表|介绍信|简历|成绩|核减|取消)/.test(src) && !/(岗位汇总表|岗位表|职位表)/.test(src)) {
                 return false;
               }
-              if (/^(性别|民族|出生年月|身份证号|工作单位|授奖单位|家庭成员|联系电话)$/.test(edu)) {
-                return false;
-              }
-              if (/^\d{9,16}$/.test(post) || /^核减\d+名/.test(post)) {
-                return false;
-              }
-              return true;
+              return !isGarbagePositionRow(p);
             });
+
+            // 折叠同源整表 2x/3x/4x 重复追加块
+            const bySource = new Map<string, PositionRow[]>();
+            for (const p of filteredPos) {
+              const k = String(p.sourceName || '');
+              const arr = bySource.get(k) || [];
+              arr.push(p);
+              bySource.set(k, arr);
+            }
+            const cleanedPos: PositionRow[] = [];
+            for (const [, arr] of bySource) {
+              let keepLen = arr.length;
+              for (const mult of [4, 3, 2]) {
+                if (arr.length >= mult * 2 && arr.length % mult === 0) {
+                  const block = arr.length / mult;
+                  let cyclic = true;
+                  for (let i = block; i < arr.length; i++) {
+                    const a = arr[i];
+                    const b = arr[i % block];
+                    if (
+                      a.unit !== b.unit ||
+                      a.postName !== b.postName ||
+                      a.education !== b.education ||
+                      a.major !== b.major
+                    ) {
+                      cyclic = false;
+                      break;
+                    }
+                  }
+                  if (cyclic) {
+                    keepLen = block;
+                    break;
+                  }
+                }
+              }
+              cleanedPos.push(...arr.slice(0, keepLen));
+            }
+
             if (cleanedPos.length !== parsedPos.length) {
+              const reindexed = cleanedPos.map((p, idx) => ({ ...p, rowIndex: idx + 1 }));
               this.db.run(
                 "UPDATE announcements SET positions_json = ?, parse_state = 'pending' WHERE id = ?",
-                [JSON.stringify(cleanedPos), id]
+                [JSON.stringify(reindexed), id]
               );
               this.dirty = true;
             }
@@ -264,6 +297,62 @@ export class RadarDatabase {
               id,
             ]);
             this.dirty = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 2.6 清理历史把“同意应聘介绍信 / 联系方式 / 应聘人员简历 / 报名信息汇总表”误标为待拆岗位表的脏附件缓存
+      const rawAtts = String(r.attachments_json || '[]');
+      if (rawAtts && rawAtts !== '[]') {
+        try {
+          const parsedAtts = JSON.parse(rawAtts) as AttachmentInfo[];
+          if (Array.isArray(parsedAtts) && parsedAtts.length > 0) {
+            let attChanged = false;
+            const nextAtts = parsedAtts.map((a) => {
+              const nextKind = classifyAttachmentDocumentKind(a.title || '', a.ext || 'other');
+              if (
+                a.isPositionTable &&
+                (nextKind === 'application_form' || nextKind === 'exam_result' || nextKind === 'adjustment')
+              ) {
+                attChanged = true;
+                return {
+                  ...a,
+                  documentKind: nextKind,
+                  isPositionTable: false,
+                  parseStatus: 'skipped' as const,
+                  parsedRowCount: 0,
+                  errorHint: undefined,
+                };
+              }
+              return a;
+            });
+            if (attChanged) {
+              const curPos = JSON.parse(String(r.positions_json || '[]')) as PositionRow[];
+              let nextReqJson: string | null = null;
+              if (rawReq && rawReq !== '{}') {
+                try {
+                  const pr = JSON.parse(rawReq) as AnnouncementRequirements;
+                  pr.tableCoverage = computeTableCoverage(nextAtts, curPos, Boolean(pr.hasTableInBody));
+                  nextReqJson = JSON.stringify(pr);
+                } catch {
+                  // ignore
+                }
+              }
+              if (nextReqJson) {
+                this.db.run(
+                  'UPDATE announcements SET attachments_json = ?, requirements_json = ? WHERE id = ?',
+                  [JSON.stringify(nextAtts), nextReqJson, id]
+                );
+              } else {
+                this.db.run('UPDATE announcements SET attachments_json = ? WHERE id = ?', [
+                  JSON.stringify(nextAtts),
+                  id,
+                ]);
+              }
+              this.dirty = true;
+            }
           }
         } catch {
           // ignore

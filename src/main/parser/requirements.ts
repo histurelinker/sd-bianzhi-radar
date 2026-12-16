@@ -5,6 +5,7 @@ import {
 } from '../../shared/types';
 import { SHANDONG_REGIONS } from '../../shared/shandong-regions';
 import {
+  collapseCjkSpaces,
   detectMinTitleFromText,
   detectRequiredCerts,
   EDU_LABEL,
@@ -14,12 +15,16 @@ import {
 } from '../../shared/matcher';
 import { MAJOR_TAXONOMY } from '../../shared/major-taxonomy';
 
-// 识别招聘条件段落锚点
+// 识别招聘条件段落锚点（不含裸“学历”，避免单位简介里的学历结构统计把整段拉进条件块）
 const CONDITION_SECTION_RE =
-  /(招聘条件|应聘条件|报考条件|报名条件|资格条件|基本条件|岗位条件|任职资格|引进条件|选聘条件|招聘对象|招录对象|学历|专业要求|年龄)/;
+  /(招聘条件|应聘条件|报考条件|报名条件|资格条件|基本条件|岗位条件|任职资格|引进条件|选聘条件|招聘对象|招录对象|学历要求|学历学位要求|专业要求|年龄要求)/;
 
 // 避免把无关的“退费/公示/联系方式”误当门槛
 const NOISE_LINE_RE = /(举报电话|咨询电话|监督电话|技术支持|温馨提示|缴费标准|笔试科目|面试形式)/;
+
+// 单位/高校/医院简介与学科实力宣传句（如“现有员工1800人，硕士及以上学位人员600人”“在校本科生29501人”“获批博士点”“承担本科教学”）
+const UNIT_INTRO_NOISE_RE =
+  /(?:现有|拥有|在校生|在职职工|教职工|员工\d|职工\d|人员\d+余?人|其中博士\d|其中硕士\d|获批|入选|建有|设有|开设|共有|占地|建筑面积|专业建设点|一流本科|应用型本科|普通本科高校|本科高校|综合性本科|学位授予单位|学位授权点|博士点|硕士点|专科专病|临床重点专科|省级重点专科|国家重点专科|教学成果奖|一流学科|科研流动站|科研工作站|人才培养特色名校|承担[^，。；]{0,16}(?:本科|研究生)[^，。；]{0,10}教学)/;
 
 // 剥离容易干扰学历/博士判定的机构名与管理部门名（如“医学高等专科学校”“博士后管理办公室”）
 function stripInstitutionNoise(s: string): string {
@@ -116,13 +121,13 @@ export function extractAnnouncementRequirements(
   }
   const condText = conditionLines.join('\n');
 
-  // ==================== 1. 学历门槛（按子句清洗，杜绝“博士32周岁以下”污染学历门槛 & 校名“专科”误判） ====================
+  // ==================== 1. 学历门槛（按子句清洗，杜绝单位简介统计、“博士32周岁以下”与校名“专科”污染学历门槛） ====================
   const eduCandidates = new Set<EducationLevel>();
-  const cleanedTitle = stripInstitutionNoise(title);
+  const cleanedTitle = collapseCjkSpaces(stripInstitutionNoise(title));
 
   // 标题强信号：整篇就是博士/博士后/硕士专场（已剥离“医学高等专科学校”“博士后管理办公室”）
   const titleHasDoctor =
-    /(?:博士研究生|博士后|博士人才|博士人员|招聘博士|招收博士|高层次人才(?:及|和|与)博士|博士[、,，与和及](?:高层次|高级)|高级人才(?:及|和|与)博士)/.test(
+    /(?:博士研究生|博士后|博士人才|博士人员|博士岗位|博士岗|博士专场|优秀博士|招聘博士|招收博士|博士招聘|高层次人才(?:及|和|与)博士|博士[、,，与和及](?:高层次|高级)|高级人才(?:及|和|与)博士|[（(][^）)]{0,8}博士[）)])/.test(
       cleanedTitle
     );
   const titleOnlyDoctor = titleHasDoctor && !/(硕士|本科|大专|专科|初级)/.test(cleanedTitle);
@@ -134,30 +139,41 @@ export function extractAnnouncementRequirements(
   for (const rawLine of conditionLines) {
     const clauses = stripInstitutionNoise(rawLine).split(/[。；;]/);
     for (const clause of clauses) {
-      const line = clause.trim();
+      let line = collapseCjkSpaces(clause).trim();
       if (!line || !/(学历|学位|大专|专科|本科|硕士|博士|研究生)/.test(line)) continue;
+
+      // 关键防误判：忽略单位/医院/高校简介与教学职责句（如“现有职工...硕士及以上学位人员600人”“普通本科高校”“获批博士点”）
+      const hasHardReqVerb = /(?:须具有|应具有|要求具有|须取得|应取得|学历(?:学位)?要求[：:]|招聘条件|应聘条件|报考条件)/.test(
+        line
+      );
+      if (UNIT_INTRO_NOISE_RE.test(line) && !hasHardReqVerb) {
+        continue;
+      }
+
+      // 剥离“博士优先”“研究生学历优先”等加分项
+      line = line.replace(/(?:，|,)?[^，,。；;\n]{0,10}(?:博士|硕士|研究生|本科)(?:研究生|学历|学位)?(?:者)?优先[^，,。；;\n]{0,6}/g, '');
 
       // 关键防误杀：忽略纯年龄条款/待遇条款（如“博士研究生32周岁及以下”“博士放宽至45岁”“博士安家费”），避免把硕博混合公告误判为限博士！
       const isAgeOrWelfareClause =
         /(周岁|岁以下|岁及以下|岁以内|安家费|补贴|津贴|放宽|免笔试|直接面试|生活补助)/.test(line);
       const hasExplicitEduReq =
-        /(?:具有|具备|须为|应为|须具有|要求|限)[^，。；]{0,10}(?:大学|普通高校|全日制)?(?:大专|专科|本科|硕士|博士|研究生)|(?:大专|专科|本科|硕士|博士|研究生)及以上学历|学历(?:及学位)?要求/.test(
+        /(?:具有|具备|取得|获得|拥有|须为|应为|须具有|应具有|须取得|应取得|要求|限)[^，。；]{0,10}(?:大学|普通高校|全日制)?(?:大专|专科|本科|硕士|博士|研究生)|(?:大专|专科|本科|硕士|博士|研究生)及以上学历|学历(?:及学位)?要求/.test(
           line
         );
       if (isAgeOrWelfareClause && !hasExplicitEduReq) {
         continue;
       }
 
-      if (/(大专及以上|专科及以上|大学专科|大专学历|高职|中专及以上)/.test(line)) {
+      if (/(大专及以上|专科及以上|大学专科|大专学历|专科学历|高职及以上|高职学历|高职高专学历|中专及以上)/.test(line)) {
         eduCandidates.add('college');
       }
       if (/(本科及以上|大学本科|本科学历|学士及以上|本科、硕士|本科及硕士)/.test(line)) {
         eduCandidates.add('bachelor');
       }
-      if (/(硕士研究生及以上|硕士及以上|研究生及以上学历|硕士学历|具有硕士)/.test(line)) {
+      if (/(硕士研究生及以上|硕士及以上|硕士以上|研究生及以上学历|硕士学历|具有硕士|取得硕士)/.test(line)) {
         eduCandidates.add('master');
       }
-      if (/(博士研究生|博士学历|具有博士|博士学位|博士后|招聘博士|招收博士|博士人员)/.test(line)) {
+      if (/(博士研究生|博士学历|具有博士|取得博士|获得博士|博士学位|博士后|招聘博士|招收博士|博士人员|博士岗位)/.test(line)) {
         eduCandidates.add('doctor');
       }
     }
@@ -176,9 +192,13 @@ export function extractAnnouncementRequirements(
     minEducation = 'master';
   }
 
-  // 二次校验：若标题明确是博士专场且正文未出现本科/大专/硕士可报表述，确认 minEducation='doctor'
-  const cleanedCond = stripInstitutionNoise(condText);
-  if (titleOnlyDoctor && !/(大专及以上|本科及以上|硕士及以上|硕士研究生及以上)/.test(cleanedCond)) {
+  // 二次校验：若标题明确是博士专场且清洗后的正文门槛未出现大专/本科/硕士可报表述，确认 minEducation='doctor'
+  if (
+    titleOnlyDoctor &&
+    !eduCandidates.has('college') &&
+    !eduCandidates.has('bachelor') &&
+    !eduCandidates.has('master')
+  ) {
     minEducation = 'doctor';
   }
 
@@ -199,9 +219,11 @@ export function extractAnnouncementRequirements(
   let titleOrEducation: EducationLevel | null = null;
   let educationOrTitle: ProfessionalTitleLevel | null = titleDoctorOrSenior ? 'associate_senior' : null;
 
-  const hasLowerOpenPosts = /(?:初级岗位|初级综合类|初级专业技术|面向高校毕业生|应届毕业生|无职称要求|不限职称|中初级)/.test(
-    condText
-  );
+  const condNoNegFresh = condText.replace(/非应届(?:高校)?毕业生/g, '');
+  const hasLowerOpenPosts =
+    /(?:初级岗位|初级综合类|初级专业技术|面向高校毕业生|面向[^。；;\n]{0,8}应届毕业生|招[^。；;\n]{0,8}应届毕业生|无职称要求|不限职称|中初级|预聘青年教师|青年教师|助理教授|讲师岗位|博士毕业生)/.test(
+      condNoNegFresh
+    );
 
   const titleHeadRes = detectMinTitleFromText(cleanedTitle, false);
   if (titleHeadRes.minTitle && !hasLowerOpenPosts) {
@@ -215,7 +237,11 @@ export function extractAnnouncementRequirements(
       if (!/(正高|副高|高级职称|高级专业技术|中级职称|中级专业技术|教授|主任医师|副主任医师|高级工程师)/.test(line)) {
         continue;
       }
-      if (/(放宽|安家费|补贴|津贴|优先|部分岗位|相应岗位|中级岗位.*?高级岗位|高级岗位.*?年龄)/.test(line)) {
+      if (
+        /(放宽|安家费|补贴|津贴|优先|部分岗位|相应岗位|中级岗位.*?高级岗位|高级岗位.*?年龄|筑峰|繁荣|名师工程|讲席教授|讲座教授|第一层次|第二层次|现有.*职称|高级职称\d)/.test(
+          line
+        )
+      ) {
         continue;
       }
       const r = detectMinTitleFromText(line, false);
