@@ -13,31 +13,61 @@ import {
 const IS_SMOKE_TEST = process.argv.includes('--smoke-test');
 const IS_LIVE_CRAWL_TEST = process.argv.includes('--live-crawl-test');
 const IS_STRESS_TEST = process.argv.includes('--stress-crawl-test');
+const IS_RELAUNCH_WAIT = process.argv.includes('--relaunch-wait');
 const HOT_TEST_DATA_ARG = process.argv.find((a) => a.startsWith('--hot-test-user-data='));
 
-// 遵循 Windows GUI 单实例锁规范：在任何热更状态变更前就抢锁，防止二次拉起误计入启动尝试次数
+// 注册 Windows AUMID 保障通知图标、名称与点击唤醒可靠生效（M04）
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.histurelinker.sdbianzhiradar');
+}
+
+function sleepSync(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const ia = new Int32Array(sab);
+  Atomics.wait(ia, 0, 0, ms);
+}
+
+// 遵循 Windows GUI 单实例锁规范：
+// 热更重启带 --relaunch-wait 时，容忍旧进程退出释放锁的短暂窗口（150ms × 20 = 3s），防重启打不开（P1-5）
 let hasSingleLock = true;
 if (!IS_SMOKE_TEST && !IS_LIVE_CRAWL_TEST && !IS_STRESS_TEST) {
   hasSingleLock = app.requestSingleInstanceLock();
+  if (!hasSingleLock && IS_RELAUNCH_WAIT) {
+    for (let i = 0; i < 20; i += 1) {
+      sleepSync(150);
+      hasSingleLock = app.requestSingleInstanceLock();
+      if (hasSingleLock) break;
+    }
+  }
   if (!hasSingleLock) {
     app.exit(0);
   }
 }
 
-function resolveShellResourcePath(fileName: string): string {
+function resolveShellResourcePath(...segments: string[]): string {
   if (app.isPackaged) {
-    return path.join(process.resourcesPath, fileName);
+    return path.join(process.resourcesPath, ...segments);
   }
-  if (fileName === 'sql-wasm.wasm') {
+  const joined = segments.join('/');
+  if (joined === 'sql-wasm.wasm') {
     return path.join(app.getAppPath(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
   }
-  return path.join(app.getAppPath(), 'resources', fileName);
+  if (segments[0] === 'pdfjs') {
+    return path.join(app.getAppPath(), 'node_modules', 'pdfjs-dist', ...segments.slice(1));
+  }
+  return path.join(app.getAppPath(), 'resources', ...segments);
 }
 
 function appendBootstrapLog(userDataDir: string, message: string): void {
   try {
     const logPath = path.join(userDataDir, 'hot-app', 'bootstrap.log');
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    // 超过 2 MB 滚动截断
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 2 * 1024 * 1024) {
+      const old = `${logPath}.1`;
+      if (fs.existsSync(old)) fs.unlinkSync(old);
+      fs.renameSync(logPath, old);
+    }
     fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`, 'utf-8');
   } catch {
     // ignore
@@ -49,6 +79,10 @@ if (hasSingleLock) {
   const builtinAppVersion = app.getVersion();
   const builtinRulesPath = resolveShellResourcePath('rules-bundle.json');
   const sqlWasmPath = resolveShellResourcePath('sql-wasm.wasm');
+  const workerScriptPath = resolveShellResourcePath('workers', 'attachment-worker.mjs');
+  const ocrScriptPath = resolveShellResourcePath('scripts', 'win-ocr.ps1');
+  const pdfjsResourcesDir = resolveShellResourcePath('pdfjs');
+  const baseNodeModulesPath = path.join(shellAppPath, 'node_modules');
 
   const userDataDir = HOT_TEST_DATA_ARG
     ? HOT_TEST_DATA_ARG.slice('--hot-test-user-data='.length)
@@ -60,22 +94,53 @@ if (hasSingleLock) {
   installShellNodeModulePathHook(shellAppPath, hotAppManager.rootDir);
 
   const buildContext = (target: HotAppBootTarget): RuntimeLaunchContext => ({
+    bootId: target.bootId,
+    bootPhase: target.bootPhase,
+    isTrial: target.isTrial,
+    safeModeReason: target.safeModeReason,
     effectiveAppVersion: target.version,
     builtinAppVersion,
     runtimeCompat: RUNTIME_COMPAT_VERSION,
     isHotLoaded: target.isHotLoaded,
     appCodeRoot: target.codeRoot,
+    shellAppPath,
+    baseNodeModulesPath,
+    workerScriptPath,
+    ocrScriptPath,
+    pdfjsResourcesDir,
     preloadPath: target.preloadPath,
     rendererIndexHtml: target.rendererIndexHtml,
     builtinRulesPath: target.rulesBundlePath,
+    shellBuiltinRulesPath: builtinRulesPath,
     sqlWasmPath,
     userDataDir,
     isSmokeTest: IS_SMOKE_TEST,
     isLiveCrawlTest: IS_LIVE_CRAWL_TEST,
     isStressTest: IS_STRESS_TEST,
     hotAppManager,
-    confirmBootHealthy: () => {
-      hotAppManager.confirmBootHealthy(target.version, target.isHotLoaded);
+    confirmBootHealthy: (receivedBootId?: string) => {
+      return hotAppManager.confirmBootHealthy(
+        target.version,
+        target.isHotLoaded,
+        receivedBootId || target.bootId
+      );
+    },
+    markNormalShutdown: () => {
+      hotAppManager.markNormalShutdown(target.bootId);
+    },
+    reportAsyncBootFailureAndRollback: (reason: string) => {
+      appendBootstrapLog(
+        userDataDir,
+        `异步启动/渲染失败 v${target.version} (hot=${target.isHotLoaded}, bootId=${target.bootId}): ${reason}`
+      );
+      const { shouldRelaunch } = hotAppManager.markFailedAndGetFallback(
+        target.version,
+        shellAppPath,
+        builtinRulesPath,
+        reason,
+        target.bootId
+      );
+      return shouldRelaunch;
     },
   });
 
@@ -96,15 +161,24 @@ if (hasSingleLock) {
     launchTarget(target);
   } catch (err) {
     const errMsg = err instanceof Error ? err.stack || err.message : String(err);
-    appendBootstrapLog(userDataDir, `启动版本 v${target.version} (hot=${target.isHotLoaded}) 失败，自动回滚：${errMsg}`);
+    appendBootstrapLog(userDataDir, `启动版本 v${target.version} (hot=${target.isHotLoaded}) 同步失败，自动回滚：${errMsg}`);
     if (target.isHotLoaded) {
-      target = hotAppManager.markFailedAndGetFallback(target.version, shellAppPath, builtinRulesPath);
+      const fb = hotAppManager.markFailedAndGetFallback(
+        target.version,
+        shellAppPath,
+        builtinRulesPath,
+        errMsg,
+        target.bootId
+      );
+      target = fb.target;
       try {
         launchTarget(target);
       } catch (err2) {
         const err2Msg = err2 instanceof Error ? err2.stack || err2.message : String(err2);
-        appendBootstrapLog(userDataDir, `回退版本 v${target.version} 仍失败，强制回退内置版：${err2Msg}`);
-        const builtinTarget: HotAppBootTarget = {
+        appendBootstrapLog(userDataDir, `回退版本 v${target.version} 仍失败，进入安全恢复模式：${err2Msg}`);
+        const safeTarget: HotAppBootTarget = {
+          bootId: `boot-safe-${Date.now()}`,
+          bootPhase: 'safe_mode',
           isHotLoaded: false,
           version: builtinAppVersion,
           codeRoot: shellAppPath,
@@ -113,8 +187,9 @@ if (hasSingleLock) {
           rendererIndexHtml: path.join(shellAppPath, 'dist-renderer', 'index.html'),
           rulesBundlePath: builtinRulesPath,
           isTrial: false,
+          safeModeReason: err2Msg.slice(0, 400),
         };
-        launchTarget(builtinTarget);
+        launchTarget(safeTarget);
       }
     } else {
       throw err;

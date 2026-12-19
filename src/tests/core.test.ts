@@ -39,11 +39,13 @@ import {
   classifyAttachmentDocumentKind,
   computeTableCoverage,
   extractAttachmentLinks,
-  extractHtmlPositionTables,
+  extractHtmlTablesPositions,
   parseExcelBuffer,
 } from '../main/parser/attachments';
+import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { compareDotVersions, RulesManager, sha256Buffer } from '../main/rules-manager';
+import { signManifestObject } from '../shared/update-crypto';
 import { RadarDatabase } from '../main/storage/db';
 import {
   HotAppManager,
@@ -54,7 +56,7 @@ import {
   buildManifestMirrorTiers,
   buildMirrorCandidateUrls,
   evaluateRolloutVisibility,
-  fetchJsonTieredWithMirrors,
+  fetchSignedJsonTieredWithMirrors,
 } from '../main/updater/hot-updater';
 
 test('行政区划与五层规则库完整性：精准涵盖16地市、136区县、无重名ID', () => {
@@ -237,18 +239,33 @@ test('双层热更新：版本号对比、多镜像国内免翻墙线路生成�
   const oldVer = mgr.getVersion();
   const nextBundle = {
     ...mgr.getBundle(),
-    version: '2026.12.15.9',
+    version: '2026.12.25.9',
     changelog: '单元测试热更',
   };
   const raw = JSON.stringify(nextBundle);
-  assert.equal(sha256Buffer(raw).length, 64);
-  const applied = mgr.applyHotBundle(raw);
-  assert.equal(applied.version, '2026.12.15.9');
+  const rawSha = sha256Buffer(raw);
+  assert.equal(rawSha.length, 64);
+  const applied = mgr.applyVerifiedSignedBundle(raw, {
+    sha256: rawSha,
+    sequence: 10,
+    keyId: 'qilu-root-2026-v1',
+  });
+  assert.equal(applied.version, '2026.12.25.9');
   assert.notEqual(applied.version, oldVer);
 
-  // 重新实例化验证持久化优先加载更高版本的热更规则
+  // 重新实例化验证持久化优先加载更高版本的验签热更规则
   const mgr2 = new RulesManager(tmpDir, builtinPath);
-  assert.equal(mgr2.getVersion(), '2026.12.15.9');
+  assert.equal(mgr2.getVersion(), '2026.12.25.9');
+  assert.equal(mgr2.getActiveTrack(), 'signed_remote');
+
+  // 维护者本地未签名草稿对普通用户隔离，仅在 allowMaintainerDraft=true 时加载
+  const draftRaw = JSON.stringify({ ...nextBundle, version: '2026.12.28.1' });
+  mgr2.applyHotBundle(draftRaw);
+  const normalUserMgr = new RulesManager(tmpDir, builtinPath, false);
+  assert.equal(normalUserMgr.getVersion(), '2026.12.25.9');
+  const maintainerMgr = new RulesManager(tmpDir, builtinPath, true);
+  assert.equal(maintainerMgr.getVersion(), '2026.12.28.1');
+  assert.equal(maintainerMgr.getActiveTrack(), 'maintainer_draft');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -338,7 +355,7 @@ test('正文门槛提取、附件链接识别与 Excel/HTML 岗位表拆解（�
     </div>
   `;
   const lines = htmlToStructuredLines(sampleHtml);
-  const htmlPositions = extractHtmlPositionTables(sampleHtml);
+  const htmlPositions = extractHtmlTablesPositions(sampleHtml);
   assert.equal(htmlPositions.length, 2);
   assert.equal(htmlPositions[0].postName, '软件开发岗');
   assert.equal(htmlPositions[1].unit, '济南信息中心'); // 自动继承上一行纵向合并单位
@@ -689,38 +706,61 @@ test('分层无缓存查版选路：彻底隔离旧缓存 jsDelivr，多实时�
   );
   assert.ok(tiers.fallbackUrls.some((u) => u.includes('cdn.jsdelivr.net')));
 
-  // 场景 1：jsDelivr 即使 1ms 秒回旧版 v1.1.1，只要实时源可用就绝不被触碰，并取多条实时源中的最高版 v1.2.5
+  // 场景 1：jsDelivr 即使 1ms 秒回旧版 v1.1.1，只要实时源可用就绝不被触碰，并取多条实时源中的最高验签版 v1.2.5
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const testKeys = { 'test-k1': pubPem };
+  const makeSignedBuf = (version: string, sequence: number) => {
+    const base: Record<string, unknown> = {
+      manifestVersion: 2,
+      version,
+      sequence,
+      installerFileName: `QiluRadar-${version}.exe`,
+      sha256: 'a'.repeat(64),
+    };
+    const signed = {
+      ...base,
+      signature: signManifestObject('app_manifest', base, privPem, 'test-k1'),
+    };
+    return Buffer.from(JSON.stringify(signed), 'utf-8');
+  };
+
   let fallbackTouched = false;
-  const res1 = await fetchJsonTieredWithMirrors<{ version: string; publishedAt?: string }>(
+  const res1 = await fetchSignedJsonTieredWithMirrors<{ version: string; sequence: number }>(
     ['https://rt-stale.test/m.json', 'https://rt-latest.test/m.json'],
     ['https://cdn.jsdelivr.net/stale.json'],
+    'app_manifest',
+    0,
     2000,
-    async (url) => {
+    testKeys,
+    async (url: string) => {
       if (url.includes('jsdelivr')) {
         fallbackTouched = true;
-        return { version: '1.1.1' };
+        return makeSignedBuf('1.1.1', 1);
       }
       if (url.includes('rt-stale')) {
-        return { version: '1.2.1' };
+        return makeSignedBuf('1.2.1', 2);
       }
       await new Promise((r) => setTimeout(r, 80));
-      return { version: '1.2.5' };
-    },
-    300
+      return makeSignedBuf('1.2.5', 5);
+    }
   );
   assert.equal(fallbackTouched, false);
   assert.equal(res1.data.version, '1.2.5');
 
   // 场景 2：当所有第一梯队实时源均失败时，自动降级到第二梯队兜底
-  const res2 = await fetchJsonTieredWithMirrors<{ version: string }>(
+  const res2 = await fetchSignedJsonTieredWithMirrors<{ version: string; sequence: number }>(
     ['https://rt-down-1.test/m.json', 'https://rt-down-2.test/m.json'],
     ['https://cdn.jsdelivr.net/fallback.json'],
+    'app_manifest',
+    0,
     1000,
-    async (url) => {
+    testKeys,
+    async (url: string) => {
       if (url.includes('rt-down')) throw new Error('network error');
-      return { version: '1.2.0' };
-    },
-    100
+      return makeSignedBuf('1.2.0', 3);
+    }
   );
   assert.equal(res2.data.version, '1.2.0');
 });
@@ -804,8 +844,8 @@ test('三层轻量热更管理器：校验解包、路径穿越拦截、崩溃2�
     const boot123 = mgr.resolveBootTarget(shellDir, builtinRules);
     assert.equal(boot123.version, '1.2.3');
     const fb = mgr.markFailedAndGetFallback('1.2.3', shellDir, builtinRules);
-    assert.equal(fb.isHotLoaded, true);
-    assert.equal(fb.version, '1.2.2');
+    assert.equal(fb.target.isHotLoaded, true);
+    assert.equal(fb.target.version, '1.2.2');
     assert.equal(mgr.isBadVersion('1.2.3'), true);
 
     // 5. 当用户安装更新的完整安装包 v1.3.0 时，自动淘汰旧热更 v1.2.2 并启用内置 v1.3.0
@@ -827,7 +867,7 @@ test('v1.2.1 附件深度解析：二维合并单元格、多专业学历分支�
       <tr><td>产业研究岗</td><td>1</td><td>应用经济学</td></tr>
     </table>
   `;
-  const htmlRows = extractHtmlPositionTables(mergedHtml);
+  const htmlRows = extractHtmlTablesPositions(mergedHtml);
   assert.equal(htmlRows.length, 2);
   assert.equal(htmlRows[1].unit, '济南市某研究院');
   assert.equal(htmlRows[1].education, '硕士研究生及以上');

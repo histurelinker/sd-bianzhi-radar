@@ -13,26 +13,36 @@ files:
   - dist-electron/preload/**/*
   - dist-electron/shared/**/*
   - "!dist-electron/**/*.map"
-  - resources/**/*
+  - resources/rules-bundle.json
   - package.json
   - node_modules/**/*
   - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme,LICENSE,license,*.md}"
   - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples,docs}"
   - "!node_modules/**/*.map"
+  - "!node_modules/@napi-rs/**/*"
+  - "!node_modules/pdfjs-dist/**/*"
   - "!node_modules/sql.js/dist/!(sql-wasm.js)"
-  - "!node_modules/pdf-parse/test/**/*"
-  - "!node_modules/pdf-parse/lib/pdf.js/v1.9.426/**/*"
-  - "!node_modules/pdf-parse/lib/pdf.js/v1.10.88/**/*"
-  - "!node_modules/pdf-parse/lib/pdf.js/v2.0.550/**/*"
   - "!node_modules/xlsx/dist/!(cpexcel.js)"
   - "!node_modules/xlsx/xlsx.mjs"
   - "!node_modules/xlsx/types/**/*"
   - "!node_modules/xlsx/bin/**/*"
 extraResources:
+  - from: build/icon.png
+    to: icon.png
   - from: resources/rules-bundle.json
     to: rules-bundle.json
+  - from: resources/workers
+    to: workers
+  - from: resources/scripts
+    to: scripts
   - from: node_modules/sql.js/dist/sql-wasm.wasm
     to: sql-wasm.wasm
+  - from: node_modules/pdfjs-dist/legacy/build
+    to: pdfjs/legacy/build
+  - from: node_modules/pdfjs-dist/cmaps
+    to: pdfjs/cmaps
+  - from: node_modules/pdfjs-dist/standard_fonts
+    to: pdfjs/standard_fonts
 win:
   target:
     - target: nsis

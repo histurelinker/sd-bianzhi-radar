@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RulesBundle, SourceConfig } from '../shared/types';
+import { applyHolidayCalendarOverride } from './parser/holidays';
+import { parseSafeExternalUrl } from './security/net-guard';
 
 export function sha256Buffer(buf: Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -22,48 +24,170 @@ export function compareDotVersions(a: string, b: string): number {
 export function validateRulesBundle(obj: unknown): obj is RulesBundle {
   if (!obj || typeof obj !== 'object') return false;
   const b = obj as Partial<RulesBundle>;
-  if (typeof b.version !== 'string' || !Array.isArray(b.sources) || b.sources.length === 0) {
+  if (typeof b.version !== 'string' || !b.version.trim() || !Array.isArray(b.sources) || b.sources.length === 0) {
     return false;
   }
-  return b.sources.every(
-    (s) => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.url === 'string'
-  );
+  if (b.wechatDirectory !== undefined && !Array.isArray(b.wechatDirectory)) {
+    return false;
+  }
+  for (const s of b.sources) {
+    if (!s || typeof s.id !== 'string' || !s.id.trim() || typeof s.name !== 'string' || typeof s.url !== 'string') {
+      return false;
+    }
+    if (!parseSafeExternalUrl(s.url)) {
+      return false;
+    }
+    if (s.extraUrls !== undefined) {
+      if (!Array.isArray(s.extraUrls) || s.extraUrls.some((u) => typeof u !== 'string' || !parseSafeExternalUrl(u))) {
+        return false;
+      }
+    }
+    if (s.linkPattern) {
+      try {
+        // 验证正则语法合法
+        new RegExp(s.linkPattern);
+      } catch {
+        return false;
+      }
+    }
+    if (s.excludePattern) {
+      try {
+        new RegExp(s.excludePattern);
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (Array.isArray(b.wechatDirectory)) {
+    for (const w of b.wechatDirectory) {
+      if (!w || typeof w.id !== 'string' || typeof w.accountName !== 'string' || typeof w.city !== 'string') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export type ActiveRulesTrack = 'builtin' | 'signed_remote' | 'maintainer_draft';
+
+interface SignedRemoteRulesMeta {
+  version: string;
+  sha256: string;
+  sequence: number;
+  keyId: string;
+  verifiedAt: string;
 }
 
 /**
- * 规则库管理器：
- * 启动时对比“软件内置 rules-bundle.json”与“本地热更新目录 userData/rules-bundle.json”，
- * 自动采用版本号更高的一份；支持秒级热替换与维护者本地增删改。
+ * 规则库管理器（v2.0.0 三轨安全隔离）：
+ * 1) builtin：随底座安装包/已验签热更包携带的内置规则；
+ * 2) signed_remote：经 Ed25519 清单验签 + SHA-256 核验后落盘的远程规则（userData/rules-signed-v2.json + meta）；
+ * 3) maintainer_draft：维护者本地修改草稿（仅在 maintainerMode=true 时加载，绝不影响普通用户）。
+ * 旧版 v1.x 未签名的 userData/rules-bundle.json 在 v2 首次启动时自动隔离归档，不自动继承信任。
  */
 export class RulesManager {
   private bundle!: RulesBundle;
-  private userBundlePath: string;
-  private builtinBundlePath: string;
+  private activeTrack: ActiveRulesTrack = 'builtin';
+  private readonly signedBundlePath: string;
+  private readonly signedMetaPath: string;
+  private readonly draftBundlePath: string;
+  private readonly legacyUnsignedPath: string;
+  private readonly builtinBundlePath: string;
+  private readonly allowMaintainerDraft: boolean;
 
-  constructor(userDataDir: string, builtinBundlePath: string) {
-    this.userBundlePath = path.join(userDataDir, 'rules-bundle.json');
+  constructor(userDataDir: string, builtinBundlePath: string, allowMaintainerDraft = false) {
+    this.signedBundlePath = path.join(userDataDir, 'rules-signed-v2.json');
+    this.signedMetaPath = path.join(userDataDir, 'rules-signed-v2.meta.json');
+    this.draftBundlePath = path.join(userDataDir, 'rules-maintainer-draft.json');
+    this.legacyUnsignedPath = path.join(userDataDir, 'rules-bundle.json');
     this.builtinBundlePath = builtinBundlePath;
+    this.allowMaintainerDraft = allowMaintainerDraft;
+    this.quarantineLegacyUnsignedRules();
     this.loadBestBundle();
+  }
+
+  /**
+   * B01/B02：首次从 v1.x 升级到 v2.0.0 时，隔离旧版未签名的远程规则缓存
+   */
+  private quarantineLegacyUnsignedRules(): void {
+    try {
+      if (fs.existsSync(this.legacyUnsignedPath)) {
+        const quarantined = path.join(
+          path.dirname(this.legacyUnsignedPath),
+          `rules-bundle.legacy-v1-unsigned.bak`
+        );
+        if (!fs.existsSync(quarantined)) {
+          fs.renameSync(this.legacyUnsignedPath, quarantined);
+        } else {
+          fs.unlinkSync(this.legacyUnsignedPath);
+        }
+      }
+    } catch {
+      // ignore quarantine failure; legacy path is never read anyway
+    }
+  }
+
+  private tryLoadSignedRemote(): RulesBundle | null {
+    if (!fs.existsSync(this.signedBundlePath) || !fs.existsSync(this.signedMetaPath)) {
+      return null;
+    }
+    try {
+      const meta = JSON.parse(fs.readFileSync(this.signedMetaPath, 'utf-8')) as Partial<SignedRemoteRulesMeta>;
+      if (!meta.sha256 || !meta.version || !meta.keyId) return null;
+      const raw = fs.readFileSync(this.signedBundlePath, 'utf-8');
+      if (sha256Buffer(raw).toLowerCase() !== meta.sha256.toLowerCase()) {
+        return null;
+      }
+      const parsed = JSON.parse(raw);
+      if (!validateRulesBundle(parsed) || parsed.version !== meta.version) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private tryLoadMaintainerDraft(): RulesBundle | null {
+    if (!this.allowMaintainerDraft || !fs.existsSync(this.draftBundlePath)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.draftBundlePath, 'utf-8'));
+      return validateRulesBundle(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
 
   private loadBestBundle(): void {
     const builtin = JSON.parse(fs.readFileSync(this.builtinBundlePath, 'utf-8')) as RulesBundle;
-    if (fs.existsSync(this.userBundlePath)) {
-      try {
-        const user = JSON.parse(fs.readFileSync(this.userBundlePath, 'utf-8')) as RulesBundle;
-        if (validateRulesBundle(user) && compareDotVersions(user.version, builtin.version) >= 0) {
-          this.bundle = user;
-          return;
-        }
-      } catch {
-        // corrupted user bundle -> fall back to builtin
-      }
+    let best: RulesBundle = builtin;
+    let track: ActiveRulesTrack = 'builtin';
+
+    const signedRemote = this.tryLoadSignedRemote();
+    if (signedRemote && compareDotVersions(signedRemote.version, best.version) > 0) {
+      best = signedRemote;
+      track = 'signed_remote';
     }
-    this.bundle = builtin;
+
+    const draft = this.tryLoadMaintainerDraft();
+    if (draft && compareDotVersions(draft.version, best.version) >= 0) {
+      best = draft;
+      track = 'maintainer_draft';
+    }
+
+    this.bundle = best;
+    this.activeTrack = track;
+    applyHolidayCalendarOverride(this.bundle.holidays);
   }
 
   getBundle(): RulesBundle {
     return this.bundle;
+  }
+
+  getActiveTrack(): ActiveRulesTrack {
+    return this.activeTrack;
   }
 
   getSources(): SourceConfig[] {
@@ -75,25 +199,73 @@ export class RulesManager {
   }
 
   /**
-   * 热替换完整规则包（原子写入 + 内存秒级生效）
+   * 应用经 Ed25519 验签通过的远程规则包（写入 signed_remote 轨道并立生效）
    */
-  applyHotBundle(rawJson: string): RulesBundle {
+  applyVerifiedSignedBundle(
+    rawJson: string,
+    meta: { sha256: string; sequence: number; keyId: string }
+  ): RulesBundle {
+    const actualSha = sha256Buffer(rawJson);
+    if (actualSha.toLowerCase() !== meta.sha256.toLowerCase()) {
+      throw new Error('规则包 SHA-256 校验失败');
+    }
     const parsed = JSON.parse(rawJson);
     if (!validateRulesBundle(parsed)) {
-      throw new Error('规则包格式校验失败，请确认文件完整无损');
+      throw new Error('规则包格式或正则/URL 校验失败');
     }
-    fs.mkdirSync(path.dirname(this.userBundlePath), { recursive: true });
-    const tmp = `${this.userBundlePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2), 'utf-8');
-    fs.renameSync(tmp, this.userBundlePath);
+    fs.mkdirSync(path.dirname(this.signedBundlePath), { recursive: true });
+    const tmpBundle = `${this.signedBundlePath}.tmp.${Date.now()}`;
+    const tmpMeta = `${this.signedMetaPath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmpBundle, rawJson, 'utf-8');
+    fs.writeFileSync(
+      tmpMeta,
+      JSON.stringify(
+        {
+          version: parsed.version,
+          sha256: actualSha,
+          sequence: meta.sequence,
+          keyId: meta.keyId,
+          verifiedAt: new Date().toISOString(),
+        } satisfies SignedRemoteRulesMeta,
+        null,
+        2
+      ),
+      'utf-8'
+    );
+    fs.renameSync(tmpBundle, this.signedBundlePath);
+    fs.renameSync(tmpMeta, this.signedMetaPath);
+
     this.bundle = parsed;
+    this.activeTrack = 'signed_remote';
+    applyHolidayCalendarOverride(this.bundle.holidays);
     return this.bundle;
   }
 
   /**
-   * 维护者模式：在软件里直接新增/编辑/开关某个网站源
+   * 兼容维护者本地手动导入/草稿编辑（写入独立 maintainer_draft 轨道，绝不污染 signed_remote）
+   */
+  applyHotBundle(rawJson: string): RulesBundle {
+    const parsed = JSON.parse(rawJson);
+    if (!validateRulesBundle(parsed)) {
+      throw new Error('规则包格式校验失败，请确认文件完整无损且 URL/正则合法');
+    }
+    fs.mkdirSync(path.dirname(this.draftBundlePath), { recursive: true });
+    const tmp = `${this.draftBundlePath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2), 'utf-8');
+    fs.renameSync(tmp, this.draftBundlePath);
+    this.bundle = parsed;
+    this.activeTrack = 'maintainer_draft';
+    applyHolidayCalendarOverride(this.bundle.holidays);
+    return this.bundle;
+  }
+
+  /**
+   * 维护者模式：在本地草稿中新增/编辑/开关站点源
    */
   upsertSource(src: SourceConfig): RulesBundle {
+    if (!parseSafeExternalUrl(src.url)) {
+      throw new Error(`站点 URL 不合法：${src.url}`);
+    }
     const nextSources = [...this.bundle.sources];
     const idx = nextSources.findIndex((s) => s.id === src.id);
     if (idx >= 0) nextSources[idx] = src;

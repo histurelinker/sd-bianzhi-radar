@@ -4,199 +4,360 @@ import {
   AppSettings,
   CandidateProfile,
   EmploymentCategory,
+  PositionRow,
 } from '../../shared/types';
-import { calculateAgeYears, EDU_LABEL, TITLE_LABEL } from '../../shared/matcher';
-import { computeRegistrationStatus } from './deadline';
+import { assertPublicHttpUrl } from '../security/net-guard';
 
-export interface AiRefineResult {
-  regStartAt?: string | null;
-  regEndAt?: string | null;
-  isRolling?: boolean;
-  primaryCategory?: EmploymentCategory;
-  summary?: string;
+const VALID_CATEGORIES = new Set<EmploymentCategory>([
+  'civil_servant',
+  'public_official',
+  'control_quota',
+  'talent_intro',
+  'soe_direct',
+  'grassroots',
+  'contract_dispatch',
+]);
+
+export interface AiParsedAnnouncement {
+  regStartAt: string | null;
+  regEndAt: string | null;
+  isRolling: boolean;
+  primaryCategory: EmploymentCategory | null;
+  headcount: number | null;
+  summary: string;
 }
 
 /**
- * 可选免费大模型疑难公告增强（支持任意 OpenAI 兼容接口：DeepSeek / 智谱 / 硅基流动 / Gemini 等）
- * 不配置时完全不调用，100% 离线本地运行。
+ * 容错提取模型输出中的 JSON（自动剥离 DeepSeek/QwQ `<think>...</think>` 与前后说明文字 P1-5）
  */
+export function extractJsonObjectFromModelText(raw: string): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const stripped = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```json\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+
+  const start = stripped.indexOf('{');
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < stripped.length; i += 1) {
+    const ch = stripped[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else {
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return JSON.parse(stripped.slice(start, i + 1)) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 规范化 AI 返回的日期时间串（纯 YYYY-MM-DD 自动补 23:59 / 09:00 防 NaN 失效 P1-5）
+ */
+function normalizeAiDateTime(val: unknown, isEnd: boolean): string | null {
+  if (typeof val !== 'string') return null;
+  const s = val.trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} ${isEnd ? '23:59' : '09:00'}`;
+  const m = s.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:[日号\sT]+(\d{1,2}):(\d{1,2}))?/);
+  if (!m) return null;
+  const hh = m[4] ? m[4].padStart(2, '0') : isEnd ? '23' : '09';
+  const mm = m[5] ? m[5].padStart(2, '0') : isEnd ? '59' : '00';
+  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')} ${hh}:${mm}`;
+}
+
+/**
+ * 关键词窗口截取：精准抽取“报名时间/资格条件/聘用待遇”核心段，避免盲切前 2600 字漏掉中后段报名时间（P1-5）
+ */
+function buildFocusedExcerpt(plainText: string, maxChars = 3200): string {
+  if (plainText.length <= maxChars) return plainText;
+  const head = plainText.slice(0, 1200);
+  const rest = plainText.slice(1200);
+  const keywords = ['报名时间', '网上报名', '报名方式', '截止', '招聘条件', '资格条件', '应聘条件', '聘用', '备案制'];
+  const snippets: string[] = [];
+  for (const kw of keywords) {
+    const idx = rest.indexOf(kw);
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 120);
+      const end = Math.min(rest.length, idx + 420);
+      const seg = rest.slice(start, end).trim();
+      if (seg && !snippets.some((s) => s.includes(seg.slice(0, 40)))) {
+        snippets.push(seg);
+      }
+    }
+    if (snippets.join('\n...\n').length >= maxChars - 1200) break;
+  }
+  const merged = snippets.length > 0 ? `${head}\n...\n${snippets.join('\n...\n')}` : plainText.slice(0, maxChars);
+  return merged.slice(0, maxChars);
+}
+
+async function callChatCompletion(
+  settings: AppSettings,
+  prompt: string,
+  timeoutMs = 18000,
+  maxTokens = 400
+): Promise<string | null> {
+  if (!settings.aiEnabled || !settings.aiApiKey?.trim() || !settings.aiBaseUrl?.trim()) {
+    return null;
+  }
+  const baseUrl = settings.aiBaseUrl.replace(/\/+$/, '');
+  const endpoint = `${baseUrl}/chat/completions`;
+  assertPublicHttpUrl(endpoint, false);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.aiApiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model: settings.aiModel || 'deepseek-chat',
+        temperature: 0.1,
+        max_tokens: maxTokens,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    return data.choices?.[0]?.message?.content?.trim() || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function testAiConnection(
+  baseUrl: string,
+  apiKey: string,
+  model: string
+): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+  const t0 = Date.now();
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  if (!cleanBase || !apiKey.trim()) {
+    return { ok: false, latencyMs: 0, message: '请先填写接口地址与密钥' };
+  }
+  const endpoint = `${cleanBase}/chat/completions`;
+  try {
+    assertPublicHttpUrl(endpoint, false);
+  } catch (e) {
+    return { ok: false, latencyMs: 0, message: (e as Error).message };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model: model.trim() || 'deepseek-chat',
+        max_tokens: 16,
+        temperature: 0,
+        messages: [{ role: 'user', content: '回复 OK' }],
+      }),
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - t0;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return {
+        ok: false,
+        latencyMs,
+        message: `连接失败 (HTTP ${res.status})：${errBody.slice(0, 120) || '请检查密钥或模型名称'}`,
+      };
+    }
+    return { ok: true, latencyMs, message: `连接成功（耗时 ${latencyMs}ms），AI 助手可正常使用！` };
+  } catch (e) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      message: `网络请求失败：${e instanceof Error ? e.message : String(e)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function refineAmbiguousNoticeWithAI(
   title: string,
   plainText: string,
   publishDate: string,
   settings: AppSettings
-): Promise<AiRefineResult | null> {
-  if (!settings.aiEnabled || !settings.aiApiKey?.trim() || !settings.aiBaseUrl?.trim()) {
-    return null;
-  }
+): Promise<AiParsedAnnouncement | null> {
+  const excerpt = buildFocusedExcerpt(plainText, 3000);
+  const prompt = `你是山东省公职与国企招聘公告解析专家。请根据以下公告标题和正文，严格返回单个 JSON 对象（不要任何 Markdown 代码块或多余解释）：
+{
+  "regStartAt": "YYYY-MM-DD HH:mm 或 null",
+  "regEndAt": "YYYY-MM-DD HH:mm 或 null",
+  "isRolling": true或false,
+  "primaryCategory": "civil_servant|public_official|control_quota|talent_intro|soe_direct|grassroots|contract_dispatch",
+  "headcount": 整数或null,
+  "summary": "用1句大白话说明招什么单位、什么编制、主要学历/专业要求和报名截止时间，不超过55字"
+}
+注意：绝对不要把“年龄计算截止日期”或“工作年限截止日期”当成报名截止时间。
+发文日期：${publishDate}
+公告标题：${title}
+公告关键段落：
+${excerpt}`;
 
-  const endpoint = settings.aiBaseUrl.replace(/\/+$/, '') + '/chat/completions';
-  const prompt = [
-    '你是山东体制内与国企招聘公告解析助手。请阅读下面公告并严格返回一段 JSON（不要 Markdown 代码块）：',
-    '{"regStartAt":"YYYY-MM-DD HH:mm 或 null","regEndAt":"YYYY-MM-DD HH:mm 或 null","isRolling":false,"primaryCategory":"civil_servant|public_official|control_quota|talent_intro|soe_direct|grassroots|contract_dispatch","summary":"30字以内大白话摘要"}',
-    '注意：不要把“年龄计算截止日期”当成报名截止时间。',
-    `发布日期：${publishDate}`,
-    `公告标题：${title}`,
-    `公告正文节选：\n${plainText.slice(0, 2600)}`,
-  ].join('\n');
+  const content = await callChatCompletion(settings, prompt, 15000, 320);
+  if (!content) return null;
+  const parsed = extractJsonObjectFromModelText(content);
+  if (!parsed) return null;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.aiApiKey.trim()}`,
-      },
-      body: JSON.stringify({
-        model: settings.aiModel || 'deepseek-chat',
-        temperature: 0.1,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const content = data?.choices?.[0]?.message?.content?.trim();
-    if (!content) return null;
-    const jsonStr = content.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
-    const parsed = JSON.parse(jsonStr) as AiRefineResult;
-    // 验证时间格式合法性
-    if (parsed.regEndAt && !/^\d{4}-\d{2}-\d{2}/.test(parsed.regEndAt)) {
-      parsed.regEndAt = null;
-    }
-    if (parsed.regStartAt && !/^\d{4}-\d{2}-\d{2}/.test(parsed.regStartAt)) {
-      parsed.regStartAt = null;
-    }
-    // 顺手校验是否可算出状态
-    computeRegistrationStatus(parsed.regStartAt || null, parsed.regEndAt || null, !!parsed.isRolling);
-    return parsed;
-  } catch {
-    return null;
-  }
+  const rawCat = typeof parsed.primaryCategory === 'string' ? (parsed.primaryCategory as EmploymentCategory) : null;
+  const primaryCategory = rawCat && VALID_CATEGORIES.has(rawCat) ? rawCat : null;
+
+  return {
+    regStartAt: normalizeAiDateTime(parsed.regStartAt, false),
+    regEndAt: normalizeAiDateTime(parsed.regEndAt, true),
+    isRolling: Boolean(parsed.isRolling),
+    primaryCategory,
+    headcount: typeof parsed.headcount === 'number' && parsed.headcount > 0 ? Math.round(parsed.headcount) : null,
+    summary: typeof parsed.summary === 'string' ? parsed.summary.slice(0, 100) : '',
+  };
 }
 
-/**
- * 可选「让 AI 帮我逐条核对这篇公告」按需复核（仅当用户自己在设置中填写了大模型密钥且手动点击时触发）
- */
-export async function reviewAnnouncementEligibilityWithAI(
-  announcement: Announcement,
-  plainText: string,
-  profile: CandidateProfile,
-  settings: AppSettings,
-  cacheMeta?: { profileHash?: string; contentHash?: string }
-): Promise<AiEligibilityReview> {
-  if (!settings.aiEnabled || !settings.aiApiKey?.trim() || !settings.aiBaseUrl?.trim()) {
-    throw new Error('请先在右上角「设置」中开启并填写免费的 AI 接口密钥，再使用一键 AI 复核');
-  }
-
-  const age = calculateAgeYears(profile.birthYearMonth);
-  const profileLines = [
-    `学历：${profile.education ? EDU_LABEL[profile.education] : '未填写'}${profile.fullTime ? '（全日制）' : '（非全日制）'}${profile.hasDegree ? '有学位证' : '无学位证'}`,
-    `个人职称：${profile.professionalTitle ? TITLE_LABEL[profile.professionalTitle] : '未填写'}`,
-    `所学专业：${profile.majors.length ? profile.majors.join('、') : '未填写'}`,
-    `年龄：${age !== null ? `${age}周岁（出生${profile.birthYearMonth}）` : '未填写'}`,
-    `毕业状态：${
-      profile.gradStatus === 'fresh_current'
-        ? `当届应届生${profile.gradYear ? `（${profile.gradYear}届）` : ''}`
-        : profile.gradStatus === 'fresh_grace'
-        ? '择业期内未落实工作单位'
-        : profile.gradStatus === 'experienced'
-        ? '社会往届人员'
-        : '未填写'
-    }`,
-    `政治面貌：${
-      profile.politicalStatus === 'cpc'
-        ? '中共党员（含预备）'
-        : profile.politicalStatus === 'league'
-        ? '共青团员'
-        : profile.politicalStatus === 'mass'
-        ? '群众'
-        : '未填写'
-    }`,
+function summarizeCandidateForPrompt(profile: CandidateProfile): string {
+  const eduMap: Record<string, string> = {
+    college: '大专',
+    bachelor: '本科',
+    master: '硕士研究生',
+    doctor: '博士研究生',
+  };
+  const titleMap: Record<string, string> = {
+    none: '无职称',
+    junior: '初级职称',
+    intermediate: '中级职称',
+    associate_senior: '副高级职称',
+    senior: '正高级职称',
+  };
+  const gradMap: Record<string, string> = {
+    fresh_current: `当届应届生${profile.gradYear ? `(${profile.gradYear}届)` : ''}`,
+    fresh_grace: '择业期内往届毕业生（毕业2年内）',
+    experienced: '社会往届人员',
+  };
+  const polMap: Record<string, string> = {
+    cpc_full: '中共正式党员',
+    cpc_probationary: '中共预备党员',
+    cpc_unconfirmed: '中共党员（含预备）',
+    cpc: '中共党员（含预备）',
+    league: '共青团员',
+    mass: '群众',
+  };
+  return [
+    `最高学历：${eduMap[profile.education] || '未填'}（${profile.fullTime ? '全日制' : '非全日制'}，${profile.hasDegree ? '有相应学位' : '无学位'}）`,
+    profile.priorEducations?.length
+      ? `前置学历：${profile.priorEducations.map((pe) => `${eduMap[pe.level]}-${pe.major}`).join('、')}`
+      : '',
+    `个人职称：${titleMap[profile.professionalTitle] || '未填'}`,
+    `所学专业：${profile.majors.join('、') || '未填'}`,
+    `出生年月：${profile.birthYearMonth || '未填'}`,
+    `毕业状态：${gradMap[profile.gradStatus] || '未填'}`,
+    `政治面貌：${polMap[profile.politicalStatus] || '未填'}`,
     profile.workYears !== null ? `工作年限：${profile.workYears}年` : '',
-    profile.certificates.length ? `持有证书：${profile.certificates.join('、')}` : '',
-    profile.hukouCity ? `户籍/生源地：${profile.hukouCity}` : '',
+    profile.certificates.length ? `已持证书：${profile.certificates.join('、')}` : '',
+    profile.hukouCity ? `户籍地：${profile.hukouCity}${profile.hukouCounty ? '·' + profile.hukouCounty : ''}` : '',
     profile.gender ? `性别：${profile.gender === 'male' ? '男' : '女'}` : '',
   ]
     .filter(Boolean)
     .join('\n');
+}
 
-  const posPreview = (announcement.positions || [])
-    .slice(0, 45)
+function summarizePositionsForPrompt(positions: PositionRow[]): string {
+  if (!positions.length) return '（未拆出分列岗位表，请结合正文与附件完整度判断）';
+  return positions
+    .slice(0, 35)
     .map(
-      (p) =>
-        `[${p.rowIndex}] ${p.unit}｜${p.postName}｜学历:${p.education}｜职称:${p.professionalTitle || '-'}｜专业:${p.major}｜经验:${p.workExp || '-'}｜年龄:${p.age}｜面貌:${p.political || '-'}｜其他:${p.other.slice(0, 160)}`
+      (p, i) =>
+        `${i + 1}. [${p.unit || '-'}] ${p.postName} | 学历:${p.education || '-'} | 职称:${p.professionalTitle || '-'} | 专业:${p.major || '-'} | 年龄:${p.age || '-'} | 身份:${p.gradStatus || '-'} | 其他:${p.other.slice(0, 80) || '-'}`
     )
     .join('\n');
+}
 
-  const prompt = [
-    '你是资深山东考编/国企报名资格初审顾问。请对照下面的考生条件与招聘公告/岗位表，用通俗大白话判断该考生是否可以报考。',
-    '重要原则：如果专业要求属于该考生专业所属的一级大类（如软件工程可报计算机类），应判定为符合；如果不确定则判 maybe，严禁编造不存在的条件。',
-    '请严格只返回一段 JSON（不要 Markdown 代码块）：',
-    '{"verdict":"match|maybe|mismatch","summary":"一句话核心结论（30字以内）","reasons":["逐条核对说明，最多4条"],"suggestedPositions":["最推荐报的具体岗位名，没有则为空数组"]}',
-    '',
-    '【考生条件】',
-    profileLines,
-    '',
-    `【公告标题】${announcement.title}`,
-    `【所属地区】${announcement.city} ${announcement.county || ''}`,
-    `【公告正文节选】\n${plainText.slice(0, 3200)}`,
-    posPreview ? `\n【已解析岗位表明细（按相关性优先，前45行）】\n${posPreview.slice(0, 4200)}` : '',
-  ].join('\n');
+/**
+ * 可选按需 AI 资格逐条复核（显式告知 tableCoverage 防未拆全时误判 mismatch P1-5）
+ */
+export async function reviewEligibilityWithAI(
+  announcement: Announcement,
+  plainText: string,
+  profile: CandidateProfile,
+  settings: AppSettings
+): Promise<AiEligibilityReview | null> {
+  const coverage = announcement.requirements?.tableCoverage || 'unknown';
+  const prompt = `你是山东省公务员/事业编/国企资格审查助手。请严格对照候选人条件与招聘公告（及已拆解岗位表），判断候选人是否至少有 1 个岗位可报考。
+严格输出单个 JSON 对象（不要 Markdown 代码块、不要多余解释）：
+{
+  "verdict": "match | maybe | mismatch",
+  "summary": "用1句通俗大白话给出结论（不超过45字）",
+  "reasons": ["关键依据1（如专业对口/学历不符/需核对四级等）", "关键依据2"],
+  "suggestedPositions": ["如可报，列出最推荐的1~3个具体岗位名称，否则空数组"]
+}
+规则：
+1. 只有当你明确看到所有岗位硬门槛与候选人矛盾且岗位表完整(coverage=complete)时才判 mismatch；
+2. 若当前岗位表未完整拆解（coverage=${coverage}），禁止草率判 mismatch，应给 maybe 并提醒核对原表；
+3. 必须重点核对“专业大类包含关系”“学历及学位”“职称”“年龄上限”“是否限应届/中共党员”。
 
-  const endpoint = settings.aiBaseUrl.replace(/\/+$/, '') + '/chat/completions';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.aiApiKey.trim()}`,
-      },
-      body: JSON.stringify({
-        model: settings.aiModel || 'deepseek-chat',
-        temperature: 0.1,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) {
-      throw new Error(`AI 接口返回状态 ${res.status}，请检查密钥或额度`);
-    }
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const content = data?.choices?.[0]?.message?.content?.trim();
-    if (!content) throw new Error('AI 未返回有效内容');
-    const jsonStr = content.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
-    const parsed = JSON.parse(jsonStr) as {
-      verdict?: string;
-      summary?: string;
-      reasons?: string[];
-      suggestedPositions?: string[];
-    };
-    const verdict =
-      parsed.verdict === 'match' || parsed.verdict === 'mismatch' ? parsed.verdict : 'maybe';
-    return {
-      verdict,
-      summary: String(parsed.summary || 'AI 已完成核对，请结合下方说明查看').slice(0, 80),
-      reasons: Array.isArray(parsed.reasons) ? parsed.reasons.map(String).slice(0, 5) : [],
-      suggestedPositions: Array.isArray(parsed.suggestedPositions)
-        ? parsed.suggestedPositions.map(String).slice(0, 5)
-        : [],
-      checkedAt: new Date().toISOString(),
-      profileHash: cacheMeta?.profileHash,
-      contentHash: cacheMeta?.contentHash,
-      model: settings.aiModel || 'deepseek-chat',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+【候选人条件】
+${summarizeCandidateForPrompt(profile)}
+
+【招聘公告】
+标题：${announcement.title}
+地市：${announcement.city}${announcement.county ? '·' + announcement.county : ''}
+岗位表解析完整度：${coverage}（已拆出 ${announcement.positions?.length || 0} 条）
+正文核心摘要：
+${buildFocusedExcerpt(plainText, 2400)}
+
+【岗位表摘录】
+${summarizePositionsForPrompt(announcement.positions || [])}`;
+
+  const content = await callChatCompletion(settings, prompt, 22000, 480);
+  if (!content) return null;
+  const parsed = extractJsonObjectFromModelText(content);
+  if (!parsed) return null;
+
+  const verdict =
+    parsed.verdict === 'match' || parsed.verdict === 'maybe' || parsed.verdict === 'mismatch'
+      ? parsed.verdict
+      : 'maybe';
+
+  return {
+    verdict,
+    summary: typeof parsed.summary === 'string' ? parsed.summary.slice(0, 90) : 'AI 复核完成，请核对原文',
+    reasons: Array.isArray(parsed.reasons)
+      ? parsed.reasons.filter((x): x is string => typeof x === 'string').slice(0, 5)
+      : [],
+    suggestedPositions: Array.isArray(parsed.suggestedPositions)
+      ? parsed.suggestedPositions.filter((x): x is string => typeof x === 'string').slice(0, 4)
+      : [],
+    checkedAt: new Date().toISOString(),
+    positionsCount: announcement.positions?.length || 0,
+    tableCoverage: coverage,
+    model: settings.aiModel || 'deepseek-chat',
+  };
 }

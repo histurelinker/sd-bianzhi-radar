@@ -1,6 +1,6 @@
+import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,25 +14,50 @@ import {
   RulesUpdateInfo,
   UpdateDownloadProgress,
 } from '../../shared/types';
+import {
+  ACTIVE_SIGNING_KEY_ID,
+  ManifestSignatureEnvelope,
+  SignedManifestPurpose,
+  STRICT_INSTALLER_FILENAME_RE,
+  STRICT_PATCH_FILENAME_RE,
+  STRICT_SEMVER_RE,
+  STRICT_SHA256_RE,
+  TRUSTED_UPDATE_PUBLIC_KEYS,
+  signManifestObject,
+  verifySignedManifest,
+} from '../../shared/update-crypto';
 import { compareDotVersions, RulesManager, sha256Buffer } from '../rules-manager';
+import { assertPathInsideRoot, assertPublicHttpUrl } from '../security/net-guard';
 import { HotAppManager, RUNTIME_COMPAT_VERSION } from './hot-app-manager';
 
 const execFileAsync = promisify(execFile);
 
-interface RemoteRulesManifest {
+const MAX_MANIFEST_BYTES = 512 * 1024;      // 512 KB
+const MAX_RULES_BUNDLE_BYTES = 12 * 1024 * 1024; // 12 MB
+const MAX_PATCH_BYTES = 15 * 1024 * 1024;   // 15 MB
+const MAX_INSTALLER_BYTES = 220 * 1024 * 1024; // 220 MB
+const MAX_REDIRECT_HOPS = 6;
+const TEMP_INSTALLER_TTL_MS = 7 * 24 * 3600 * 1000;
+
+export interface RemoteRulesManifest {
+  manifestVersion: 2;
+  sequence: number;
   version: string;
   updatedAt: string;
   changelog: string;
   minAppVersion?: string;
   sourceCount?: number;
   sha256: string;
-  bundlePath?: string; // e.g. "resources/rules-bundle.json"
+  bundlePath?: string;
   releaseAssetUrl?: string;
   rolloutAll?: boolean;
   forceUpdate?: boolean;
+  signature: ManifestSignatureEnvelope;
 }
 
-interface RemoteAppManifest {
+export interface RemoteAppManifest {
+  manifestVersion: 2;
+  sequence: number;
   version: string;
   publishedAt: string;
   changelog: string;
@@ -45,13 +70,9 @@ interface RemoteAppManifest {
   hotPatch?: HotPatchMeta;
   rolloutAll?: boolean;
   forceUpdate?: boolean;
+  signature: ManifestSignatureEnvelope;
 }
 
-/**
- * 评估该更新是否应向当前设备推送：
- * - rolloutAll === true（全量升级）：全部已安装设备均会收到更新弹窗
- * - rolloutAll === false（仅灰度测试）：仅维护者模式设备可见预览，不打扰亲属设备
- */
 export function evaluateRolloutVisibility(
   latestVersion: string,
   currentVersion: string,
@@ -72,12 +93,6 @@ export function evaluateRolloutVisibility(
   return { hasUpdate: false, isCanaryPreview: false, rolloutAll: false };
 }
 
-/**
- * 分层构建更新清单候选 URL：
- * - realtimeUrls（第一梯队）：无分支长缓存的实时国内代理 + GitHub Releases 最新资产直链 + GitHub Raw 直连；
- * - fallbackUrls（第二梯队）：易残留数小时旧缓存的 jsDelivr，**仅当全部第一梯队实时源均失败时才启用**，
- *   从根源杜绝旧缓存抢答导致“刚更新完又弹下一个版本”。
- */
 export function buildManifestMirrorTiers(
   repo: string,
   relPath: string,
@@ -91,8 +106,10 @@ export function buildManifestMirrorTiers(
   const realtimeUrls: string[] = [];
   if (customMirrorBase?.trim()) {
     const base = customMirrorBase.trim().replace(/\/+$/, '');
-    realtimeUrls.push(`${base}/raw/${rel}`);
-    realtimeUrls.push(`${base}/${rawOrigin}`);
+    if (base.startsWith('https://')) {
+      realtimeUrls.push(`${base}/raw/${rel}`);
+      realtimeUrls.push(`${base}/${rawOrigin}`);
+    }
   }
   realtimeUrls.push(`https://ghfast.top/${rawOrigin}`);
   realtimeUrls.push(`https://gh-proxy.com/${rawOrigin}`);
@@ -102,9 +119,9 @@ export function buildManifestMirrorTiers(
     const latestOrigin = `https://github.com/${cleanRepo}/releases/latest/download/${encodeURIComponent(latestReleaseAssetName)}`;
     realtimeUrls.push(`https://ghfast.top/${latestOrigin}`);
     realtimeUrls.push(`https://gh-proxy.com/${latestOrigin}`);
+    realtimeUrls.push(latestOrigin);
   }
 
-  // 原始直连兜底（开代理或海外环境）
   realtimeUrls.push(rawOrigin);
 
   const fallbackUrls = [
@@ -118,9 +135,6 @@ export function buildManifestMirrorTiers(
   };
 }
 
-/**
- * 构建多条“国内免翻墙加速线路 + 直连兜底”候选 URL 列表
- */
 export function buildMirrorCandidateUrls(
   repo: string,
   kind: 'raw' | 'release',
@@ -138,13 +152,14 @@ export function buildMirrorCandidateUrls(
     );
     return [...realtimeUrls, ...fallbackUrls];
   } else {
-    // release format: "<tag>/<filename>"
     const asset = relPathOrTagAsset.replace(/^\/+/, '');
     const releaseOrigin = `https://github.com/${cleanRepo}/releases/download/${asset}`;
     if (customMirrorBase?.trim()) {
       const base = customMirrorBase.trim().replace(/\/+$/, '');
-      urls.push(`${base}/releases/${asset}`);
-      urls.push(`${base}/${releaseOrigin}`);
+      if (base.startsWith('https://')) {
+        urls.push(`${base}/releases/${asset}`);
+        urls.push(`${base}/${releaseOrigin}`);
+      }
     }
     urls.push(`https://ghfast.top/${releaseOrigin}`);
     urls.push(`https://gh-proxy.com/${releaseOrigin}`);
@@ -155,38 +170,56 @@ export function buildMirrorCandidateUrls(
   return [...new Set(urls)];
 }
 
-function downloadBufferOnce(
+/**
+ * 强安全更新下载器（Node HTTPS 通道）：
+ * 仅允许公网 HTTPS、严检 TLS 证书、手动逐跳检查重定向防 HTTPS→HTTP 降级、强制字节上限
+ */
+function downloadHttpsBufferNode(
   urlStr: string,
-  timeoutMs = 12000,
+  timeoutMs: number,
+  maxBytes: number,
   onProgress?: (loaded: number, total: number) => void,
   redirectDepth = 0
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try {
-      parsed = new URL(urlStr);
+      parsed = assertPublicHttpUrl(urlStr, true);
     } catch (e) {
       reject(e);
       return;
     }
-    const lib = parsed.protocol === 'https:' ? https : http;
-    const req = lib.request(
+
+    const req = https.request(
       parsed,
       {
         method: 'GET',
         timeout: timeoutMs,
+        rejectUnauthorized: true,
         headers: {
-          'User-Agent': 'QiluBianzhiRadar-Updater/1.2',
+          'User-Agent': 'QiluBianzhiRadar-Updater/2.0',
           'Cache-Control': 'no-cache, no-store',
           Pragma: 'no-cache',
         },
       },
       (res) => {
         const status = res.statusCode || 0;
-        if (status >= 300 && status < 400 && res.headers.location && redirectDepth < 6) {
+        if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          const next = new URL(res.headers.location, urlStr).toString();
-          downloadBufferOnce(next, timeoutMs, onProgress, redirectDepth + 1).then(resolve, reject);
+          if (redirectDepth >= MAX_REDIRECT_HOPS) {
+            reject(new Error('更新重定向次数过多'));
+            return;
+          }
+          try {
+            const next = new URL(res.headers.location, urlStr).toString();
+            assertPublicHttpUrl(next, true);
+            downloadHttpsBufferNode(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+              resolve,
+              reject
+            );
+          } catch (e) {
+            reject(e);
+          }
           return;
         }
         if (status < 200 || status >= 300) {
@@ -195,11 +228,20 @@ function downloadBufferOnce(
           return;
         }
         const total = Number(res.headers['content-length'] || 0);
+        if (total > maxBytes) {
+          req.destroy();
+          reject(new Error(`更新文件体积超限 (${total} > ${maxBytes})`));
+          return;
+        }
         const chunks: Buffer[] = [];
         let loaded = 0;
         res.on('data', (chunk: Buffer) => {
-          chunks.push(chunk);
           loaded += chunk.length;
+          if (loaded > maxBytes) {
+            req.destroy(new Error(`更新文件体积超过上限 (${maxBytes}B)`));
+            return;
+          }
+          chunks.push(chunk);
           onProgress?.(loaded, total);
         });
         res.on('end', () => resolve(Buffer.concat(chunks)));
@@ -212,206 +254,445 @@ function downloadBufferOnce(
   });
 }
 
-async function downloadBufferSmart(
-  urlStr: string,
-  timeoutMs = 12000,
-  onProgress?: (loaded: number, total: number) => void
-): Promise<Buffer> {
-  try {
-    return await downloadBufferOnce(urlStr, timeoutMs, onProgress);
-  } catch (directErr) {
-    // 兼容本地代理环境：安全使用 Electron net.request（绝不用易炸 ByteString 的 net.fetch）
-    try {
-      const electronMod = (() => {
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-var-requires
-          return require('electron') as {
-            net?: { request?: (opts: { method: string; url: string; redirect?: 'follow' }) => Electron.ClientRequest };
-          };
-        } catch {
-          return null;
-        }
-      })();
-      if (electronMod?.net?.request) {
-        return await new Promise<Buffer>((resolve, reject) => {
-          const req = electronMod.net!.request!({ method: 'GET', url: urlStr, redirect: 'follow' });
-          const timer = setTimeout(() => {
-            try {
-              req.abort();
-            } catch {
-              /* ignore */
-            }
-            reject(new Error(`更新下载超时 (${timeoutMs}ms)`));
-          }, timeoutMs);
-          req.setHeader('User-Agent', 'QiluBianzhiRadar-Updater/1.2');
-          req.setHeader('Cache-Control', 'no-cache, no-store');
-          req.on('response', (res) => {
-            const status = res.statusCode || 0;
-            if (status < 200 || status >= 300) {
-              clearTimeout(timer);
-              reject(new Error(`HTTP ${status}`));
-              return;
-            }
-            const rawLen = res.headers['content-length'];
-            const total = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen || 0);
-            const chunks: Buffer[] = [];
-            let loaded = 0;
-            res.on('data', (chunk: Buffer) => {
-              chunks.push(chunk);
-              loaded += chunk.length;
-              onProgress?.(loaded, total);
-            });
-            res.on('end', () => {
-              clearTimeout(timer);
-              resolve(Buffer.concat(chunks));
-            });
-            res.on('error', (err) => {
-              clearTimeout(timer);
-              reject(err);
-            });
-          });
-          req.on('error', (err) => {
-            clearTimeout(timer);
-            reject(err);
-          });
-          req.end();
-        });
-      }
-      throw directErr;
-    } catch {
-      throw directErr;
-    }
-  }
-}
-
-export interface VersionedManifestLike {
-  version?: string;
-  publishedAt?: string;
-  updatedAt?: string;
-}
-
 /**
- * 并行竞速并取最高版本号（单梯队内部使用）
+ * 强安全更新下载器（Electron net.request 代理兼容回退）：
+ * 使用 redirect: 'manual' 逐跳验证 HTTPS 与公网地址，补齐 B03 漏洞
  */
-async function raceHighestManifest<T extends VersionedManifestLike>(
-  urls: string[],
+function downloadHttpsBufferElectron(
+  urlStr: string,
   timeoutMs: number,
-  graceWindowMs: number,
-  fetcher: (url: string, timeoutMs: number) => Promise<T>
-): Promise<{ data: T; mirrorUsed: string }> {
-  if (urls.length === 0) {
-    throw new Error('未配置可用的更新线路');
+  maxBytes: number,
+  onProgress?: (loaded: number, total: number) => void,
+  redirectDepth = 0
+): Promise<Buffer> {
+  assertPublicHttpUrl(urlStr, true);
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const electronMod = (() => {
+    try {
+      return require('electron') as {
+        net?: {
+          request?: (opts: { method: string; url: string; redirect?: 'manual' }) => Electron.ClientRequest;
+        };
+      };
+    } catch {
+      return null;
+    }
+  })();
+
+  if (!electronMod?.net?.request) {
+    return Promise.reject(new Error('Electron net 模块不可用'));
   }
 
-  return new Promise((resolve, reject) => {
-    const successes: { data: T; mirrorUsed: string }[] = [];
-    const errors: string[] = [];
-    let settledCount = 0;
-    let finished = false;
-    let graceTimer: NodeJS.Timeout | null = null;
-
-    const finalize = () => {
-      if (finished) return;
-      finished = true;
-      if (graceTimer) clearTimeout(graceTimer);
-      if (successes.length > 0) {
-        successes.sort((a, b) => {
-          const verDiff = compareDotVersions(String(b.data?.version || '0'), String(a.data?.version || '0'));
-          if (verDiff !== 0) return verDiff;
-          const tA = Date.parse(a.data?.publishedAt || a.data?.updatedAt || '') || 0;
-          const tB = Date.parse(b.data?.publishedAt || b.data?.updatedAt || '') || 0;
-          return tB - tA;
-        });
-        resolve(successes[0]);
-      } else {
-        reject(new Error(`更新线路暂不可达：\n${errors.slice(0, 3).join('\n')}`));
-      }
+  return new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
     };
 
-    for (const u of urls) {
-      fetcher(u, timeoutMs)
-        .then((data) => {
-          if (!data || typeof data.version !== 'string' || !data.version.trim()) {
-            throw new Error('清单缺少有效版本号');
-          }
-          successes.push({ data, mirrorUsed: u });
-          if (!graceTimer && !finished) {
-            graceTimer = setTimeout(finalize, graceWindowMs);
-          }
-        })
-        .catch((err) => {
-          errors.push(`${u}: ${err instanceof Error ? err.message : String(err)}`);
-        })
-        .finally(() => {
-          settledCount += 1;
-          if (settledCount >= urls.length) {
-            finalize();
-          }
+    const req = electronMod.net!.request!({ method: 'GET', url: urlStr, redirect: 'manual' });
+    const timer = setTimeout(() => {
+      try {
+        req.abort();
+      } catch {
+        // ignore
+      }
+      done(() => reject(new Error(`更新下载超时 (${timeoutMs}ms)`)));
+    }, timeoutMs);
+
+    req.setHeader('User-Agent', 'QiluBianzhiRadar-Updater/2.0');
+    req.setHeader('Cache-Control', 'no-cache, no-store');
+
+    req.on('redirect', (_statusCode, _method, redirectUrl) => {
+      try {
+        req.abort();
+      } catch {
+        // ignore
+      }
+      if (redirectDepth >= MAX_REDIRECT_HOPS) {
+        done(() => reject(new Error('更新重定向次数过多')));
+        return;
+      }
+      try {
+        const next = new URL(redirectUrl, urlStr).toString();
+        assertPublicHttpUrl(next, true);
+        done(() => {
+          downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+            resolve,
+            reject
+          );
         });
-    }
+      } catch (e) {
+        done(() => reject(e));
+      }
+    });
+
+    req.on('response', (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400) {
+        const locRaw = res.headers.location;
+        const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
+        res.on('data', () => {});
+        if (loc && redirectDepth < MAX_REDIRECT_HOPS) {
+          try {
+            const next = new URL(loc, urlStr).toString();
+            assertPublicHttpUrl(next, true);
+            done(() => {
+              downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+                resolve,
+                reject
+              );
+            });
+          } catch (e) {
+            done(() => reject(e));
+          }
+          return;
+        }
+        done(() => reject(new Error(`非法更新重定向 HTTP ${status}`)));
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.on('data', () => {});
+        done(() => reject(new Error(`HTTP ${status}`)));
+        return;
+      }
+      const rawLen = res.headers['content-length'];
+      const total = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen || 0);
+      if (total > maxBytes) {
+        try {
+          req.abort();
+        } catch {
+          // ignore
+        }
+        done(() => reject(new Error(`更新文件体积超限 (${total} > ${maxBytes})`)));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let loaded = 0;
+      res.on('data', (chunk: Buffer) => {
+        loaded += chunk.length;
+        if (loaded > maxBytes) {
+          try {
+            req.abort();
+          } catch {
+            // ignore
+          }
+          done(() => reject(new Error(`更新文件体积超过上限 (${maxBytes}B)`)));
+          return;
+        }
+        chunks.push(chunk);
+        onProgress?.(loaded, total);
+      });
+      res.on('end', () => done(() => resolve(Buffer.concat(chunks))));
+      res.on('error', (err) => done(() => reject(err)));
+    });
+
+    req.on('error', (err) => done(() => reject(err)));
+    req.end();
   });
 }
 
-/**
- * 严格分层拉取 JSON 清单：
- * 1) 优先仅请求无长缓存的第一梯队实时源，等待合理窗口后取最高版本号；
- * 2) 仅当第一梯队全部不可达时，才降级到第二梯队 CDN 兜底。
- * 从机制上 100% 杜绝旧缓存节点截胡实时源。
- */
-export async function fetchJsonTieredWithMirrors<T extends VersionedManifestLike>(
-  realtimeUrls: string[],
-  fallbackUrls: string[],
-  timeoutMs = 8000,
-  customFetcher?: (url: string, timeoutMs: number) => Promise<T>,
-  graceWindowMs = 2500
-): Promise<{ data: T; mirrorUsed: string }> {
-  const stamp = Date.now();
-  const fetcher: (url: string, timeout: number) => Promise<T> =
-    customFetcher ||
-    (async (u, t) => {
-      const sep = u.includes('?') ? '&' : '?';
-      const buf = await downloadBufferSmart(`${u}${sep}_t=${stamp}`, t);
-      return JSON.parse(buf.toString('utf-8')) as T;
-    });
-
-  if (realtimeUrls.length > 0) {
+export async function downloadBufferSmart(
+  urlStr: string,
+  timeoutMs = 12000,
+  maxBytes = MAX_PATCH_BYTES,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<Buffer> {
+  try {
+    return await downloadHttpsBufferNode(urlStr, timeoutMs, maxBytes, onProgress);
+  } catch (directErr) {
     try {
-      return await raceHighestManifest(realtimeUrls, timeoutMs, graceWindowMs, fetcher);
-    } catch (tier1Err) {
-      if (fallbackUrls.length === 0) throw tier1Err;
+      return await downloadHttpsBufferElectron(urlStr, timeoutMs, maxBytes, onProgress);
+    } catch (electronErr) {
+      const dMsg = directErr instanceof Error ? directErr.message : String(directErr);
+      const eMsg = electronErr instanceof Error ? electronErr.message : String(electronErr);
+      throw new Error(`直连失败(${dMsg})，代理回退亦失败(${eMsg})`);
     }
   }
+}
 
-  return raceHighestManifest(fallbackUrls, timeoutMs, 1500, fetcher);
+/**
+ * 流式下载大体积完整安装包到临时文件并边写边算 SHA-256（避免 170 MB 内存峰值）
+ */
+function downloadHttpsToFileNode(
+  urlStr: string,
+  outFilePath: string,
+  timeoutMs: number,
+  maxBytes: number,
+  onProgress?: (loaded: number, total: number) => void,
+  redirectDepth = 0
+): Promise<{ sha256: string; bytes: number }> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = assertPublicHttpUrl(urlStr, true);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+
+    const req = https.request(
+      parsed,
+      {
+        method: 'GET',
+        timeout: timeoutMs,
+        rejectUnauthorized: true,
+        headers: {
+          'User-Agent': 'QiluBianzhiRadar-Updater/2.0',
+          'Cache-Control': 'no-cache, no-store',
+          Pragma: 'no-cache',
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirectDepth >= MAX_REDIRECT_HOPS) {
+            reject(new Error('安装包重定向次数过多'));
+            return;
+          }
+          try {
+            const next = new URL(res.headers.location, urlStr).toString();
+            assertPublicHttpUrl(next, true);
+            downloadHttpsToFileNode(next, outFilePath, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+              resolve,
+              reject
+            );
+          } catch (e) {
+            reject(e);
+          }
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${status}`));
+          return;
+        }
+
+        const total = Number(res.headers['content-length'] || 0);
+        if (total > maxBytes) {
+          req.destroy();
+          reject(new Error(`安装包体积超限 (${total} > ${maxBytes})`));
+          return;
+        }
+
+        const ws = fs.createWriteStream(outFilePath);
+        const hash = crypto.createHash('sha256');
+        let loaded = 0;
+        let failed = false;
+
+        const failWith = (err: Error) => {
+          if (failed) return;
+          failed = true;
+          try {
+            req.destroy();
+          } catch {
+            // ignore
+          }
+          ws.destroy();
+          try {
+            if (fs.existsSync(outFilePath)) fs.unlinkSync(outFilePath);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          if (failed) return;
+          loaded += chunk.length;
+          if (loaded > maxBytes) {
+            failWith(new Error(`安装包体积超过安全上限 (${maxBytes}B)`));
+            return;
+          }
+          hash.update(chunk);
+          if (!ws.write(chunk)) {
+            res.pause();
+            ws.once('drain', () => res.resume());
+          }
+          onProgress?.(loaded, total);
+        });
+        res.on('end', () => {
+          if (failed) return;
+          ws.end(() => {
+            resolve({ sha256: hash.digest('hex'), bytes: loaded });
+          });
+        });
+        res.on('error', failWith);
+        ws.on('error', failWith);
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error(`安装包下载超时 (${timeoutMs}ms)`)));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function appendCacheBuster(urlStr: string, bustToken: string): string {
+  const sep = urlStr.includes('?') ? '&' : '?';
+  return `${urlStr}${sep}_t=${bustToken}`;
+}
+
+/**
+ * 并行竞速拉取清单：严格先通过 Ed25519 数字签名 + 防重放 sequence 校验，再在合法结果中选版本号最高者（B01/B02）
+ */
+async function raceVerifiedHighestManifest<T extends { version: string; sequence: number }>(
+  urls: string[],
+  purpose: SignedManifestPurpose,
+  minAcceptedSequence: number,
+  timeoutMs: number,
+  publicKeys: Record<string, string> = TRUSTED_UPDATE_PUBLIC_KEYS,
+  fetcher: (url: string, timeoutMs: number) => Promise<Buffer> = (u, t) =>
+    downloadBufferSmart(u, t, MAX_MANIFEST_BYTES)
+): Promise<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> {
+  if (!urls.length) {
+    throw new Error('无可用更新检测线路');
+  }
+  const bust = `${Date.now()}`;
+  const results = await Promise.allSettled(
+    urls.map(async (url) => {
+      const buf = await fetcher(appendCacheBuster(url, bust), timeoutMs);
+      const text = buf.toString('utf-8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(text) as T;
+      const verRes = verifySignedManifest(parsed, purpose, minAcceptedSequence, publicKeys);
+      if (!verRes.valid) {
+        throw new Error(`验签拒绝(${url}): ${verRes.reason}`);
+      }
+      return {
+        data: parsed,
+        mirrorUsed: url,
+        keyId: verRes.keyId || ACTIVE_SIGNING_KEY_ID,
+        sequence: verRes.sequence || parsed.sequence,
+      };
+    })
+  );
+
+  const okList: Array<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> = [];
+  const errors: string[] = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled') okList.push(r.value);
+    else errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+  }
+
+  if (okList.length === 0) {
+    throw new Error(errors.slice(0, 3).join(' | ') || '所有线路均验签失败或不可达');
+  }
+
+  // 仅在全部通过 Ed25519 验签的可信清单中，优先取 sequence 最高、其次 version 最高者
+  okList.sort((a, b) => {
+    if (b.sequence !== a.sequence) return b.sequence - a.sequence;
+    return compareDotVersions(b.data.version, a.data.version);
+  });
+  return okList[0];
+}
+
+export async function fetchSignedJsonTieredWithMirrors<T extends { version: string; sequence: number }>(
+  realtimeUrls: string[],
+  fallbackUrls: string[],
+  purpose: SignedManifestPurpose,
+  minAcceptedSequence: number,
+  timeoutMs = 9000,
+  publicKeys: Record<string, string> = TRUSTED_UPDATE_PUBLIC_KEYS,
+  fetcher?: (url: string, timeoutMs: number) => Promise<Buffer>
+): Promise<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> {
+  try {
+    return await raceVerifiedHighestManifest<T>(
+      realtimeUrls,
+      purpose,
+      minAcceptedSequence,
+      timeoutMs,
+      publicKeys,
+      fetcher
+    );
+  } catch (rtErr) {
+    if (fallbackUrls.length > 0) {
+      try {
+        return await raceVerifiedHighestManifest<T>(
+          fallbackUrls,
+          purpose,
+          minAcceptedSequence,
+          timeoutMs,
+          publicKeys,
+          fetcher
+        );
+      } catch (fbErr) {
+        const m1 = rtErr instanceof Error ? rtErr.message : String(rtErr);
+        const m2 = fbErr instanceof Error ? fbErr.message : String(fbErr);
+        throw new Error(`实时线路(${m1})与兜底线路(${m2})均不可用或验签未通过`);
+      }
+    }
+    throw rtErr;
+  }
+}
+
+function cleanupOldTempInstallers(outDir: string): void {
+  try {
+    if (!fs.existsSync(outDir)) return;
+    const now = Date.now();
+    for (const ent of fs.readdirSync(outDir, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      const abs = path.join(outDir, ent.name);
+      const st = fs.statSync(abs);
+      if (now - st.mtimeMs > TEMP_INSTALLER_TTL_MS) {
+        fs.unlinkSync(abs);
+      }
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+function loadLocalSigningPrivateKey(): string {
+  const envPath = process.env.QILU_SIGNING_KEY_PATH?.trim();
+  const keyPath = envPath || path.join(os.homedir(), '.qilu-radar-release', 'ed25519-private.pem');
+  if (!fs.existsSync(keyPath)) {
+    throw new Error(`未找到本机离线 Ed25519 签名私钥：${keyPath}`);
+  }
+  return fs.readFileSync(keyPath, 'utf-8');
 }
 
 export class HotUpdater {
   private inflightStagePromises = new Map<string, Promise<{ version: string; alreadyStaged: boolean }>>();
+  /** 主进程权威缓存最近一次验签通过的更新元数据，拒绝渲染层篡改 URL/哈希（P0-2） */
+  private lastVerifiedRulesUpdate: (RulesUpdateInfo & { keyId: string; sequence: number }) | null = null;
+  private lastVerifiedAppUpdate: (AppUpdateInfo & { keyId: string; sequence: number }) | null = null;
 
   constructor(
-    private currentAppVersion: string,
-    private rulesManager: RulesManager,
-    private getSettings: () => AppSettings,
-    private onProgress: (p: UpdateDownloadProgress) => void,
-    private hotAppManager?: HotAppManager,
-    private runtimeCompat = RUNTIME_COMPAT_VERSION
+    private readonly currentAppVersion: string,
+    private readonly rulesManager: RulesManager,
+    private readonly getSettings: () => AppSettings,
+    private readonly onProgress: (p: UpdateDownloadProgress) => void,
+    private readonly hotAppManager?: HotAppManager,
+    private readonly runtimeCompat = RUNTIME_COMPAT_VERSION
   ) {}
 
-  /**
-   * 检查第 1 层：规则库热更新（网站清单 + 解析规则）
-   */
+  getLastVerifiedRulesUpdate(): RulesUpdateInfo | null {
+    return this.lastVerifiedRulesUpdate;
+  }
+
+  getLastVerifiedAppUpdate(): AppUpdateInfo | null {
+    return this.lastVerifiedAppUpdate;
+  }
+
   async checkRulesUpdate(): Promise<RulesUpdateInfo> {
     const settings = this.getSettings();
+    const minSeq = this.hotAppManager?.getTrustedRulesSequence() ?? 0;
     const { realtimeUrls, fallbackUrls } = buildManifestMirrorTiers(
       settings.updateRepo,
       'updates/rules-manifest.json',
       settings.customMirrorBase
     );
-    const { data, mirrorUsed } = await fetchJsonTieredWithMirrors<RemoteRulesManifest>(
+    const { data, mirrorUsed, keyId, sequence } = await fetchSignedJsonTieredWithMirrors<RemoteRulesManifest>(
       realtimeUrls,
       fallbackUrls,
+      'rules_manifest',
+      minSeq,
       9000
     );
+    this.hotAppManager?.recordTrustedSequence('rules', sequence);
+
     const currentVersion = this.rulesManager.getVersion();
     const vis = evaluateRolloutVisibility(
       data.version,
@@ -419,37 +700,53 @@ export class HotUpdater {
       data.rolloutAll,
       settings.maintainerMode
     );
-    const bundleRel = data.bundlePath || 'resources/rules-bundle.json';
+    const bundleRelPath = data.bundlePath || 'resources/rules-bundle.json';
     const downloadUrls = buildMirrorCandidateUrls(
       settings.updateRepo,
       'raw',
-      bundleRel,
+      bundleRelPath,
       settings.customMirrorBase
     );
-    if (data.releaseAssetUrl) {
-      downloadUrls.push(data.releaseAssetUrl);
+    if (data.releaseAssetUrl && data.releaseAssetUrl.startsWith('https://')) {
+      downloadUrls.unshift(data.releaseAssetUrl);
     }
 
-    return {
+    const info: RulesUpdateInfo & { keyId: string; sequence: number } = {
       hasUpdate: vis.hasUpdate,
       currentVersion,
       latestVersion: data.version,
-      changelog: data.changelog || '已更新山东各地招聘官网规则与修复失效栏目',
+      changelog: data.changelog || '优化山东省直/地市/区县招聘采集规则',
       publishedAt: data.updatedAt || '',
-      downloadUrls,
-      sha256: data.sha256 || '',
-      sourceCount: data.sourceCount || 0,
+      downloadUrls: [...new Set(downloadUrls)],
+      sha256: data.sha256,
+      sourceCount: data.sourceCount || 290,
       rolloutAll: vis.rolloutAll,
       forceUpdate: Boolean(data.forceUpdate),
       isCanaryPreview: vis.isCanaryPreview,
       mirrorUsed,
+      sequence,
+      verifiedBySignature: true,
+      keyId,
     };
+    this.lastVerifiedRulesUpdate = info;
+    return info;
   }
 
   /**
-   * 执行第 1 层热更新：下载规则包 -> SHA-256 校验 -> 原子热替换（无需重启！）
+   * 仅使用主进程已验签缓存的权威 RulesUpdateInfo 下载并应用规则包（绝不信任渲染层传参）
    */
-  async applyRulesUpdate(info: RulesUpdateInfo): Promise<{ version: string; sourceCount: number }> {
+  async applyRulesUpdate(expectedVersion?: string): Promise<{ version: string; sourceCount: number }> {
+    const info = this.lastVerifiedRulesUpdate;
+    if (!info || !info.hasUpdate) {
+      throw new Error('请先重新检测规则库更新');
+    }
+    if (expectedVersion && info.latestVersion !== expectedVersion) {
+      throw new Error(`规则版本不一致（期望 ${expectedVersion}，已验签 ${info.latestVersion}），请重新检测`);
+    }
+    if (!STRICT_SHA256_RE.test(info.sha256)) {
+      throw new Error('规则包缺少有效 64 位 SHA-256，已拒绝应用');
+    }
+
     let lastErr = '';
     for (const url of info.downloadUrls) {
       try {
@@ -460,10 +757,9 @@ export class HotUpdater {
           totalBytes: 0,
           mirrorUrl: url,
           stage: 'downloading',
-          message: '正在从国内高速通道下载最新网址规则库...',
+          message: '正在从国内高速通道拉取已签名招聘源规则库...',
         });
-        const sep = url.includes('?') ? '&' : '?';
-        const buf = await downloadBufferSmart(`${url}${sep}_t=${Date.now()}`, 15000, (loaded, total) => {
+        const buf = await downloadBufferSmart(url, 15000, MAX_RULES_BUNDLE_BYTES, (loaded, total) => {
           const pct = total > 0 ? Math.min(85, Math.round((loaded / total) * 85)) : 50;
           this.onProgress({
             kind: 'rules',
@@ -472,10 +768,9 @@ export class HotUpdater {
             totalBytes: total,
             mirrorUrl: url,
             stage: 'downloading',
-            message: '正在下载最新招聘网址规则库...',
+            message: '正在下载最新招聘源规则库...',
           });
         });
-
         this.onProgress({
           kind: 'rules',
           percent: 92,
@@ -483,17 +778,17 @@ export class HotUpdater {
           totalBytes: buf.length,
           mirrorUrl: url,
           stage: 'verifying',
-          message: '正在校验文件完整性...',
+          message: '正在校验文件完整性（SHA-256）...',
         });
-
-        if (info.sha256) {
-          const actual = sha256Buffer(buf);
-          if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
-            throw new Error(`规则包校验码不匹配（期望 ${info.sha256.slice(0, 8)}，实得 ${actual.slice(0, 8)}）`);
-          }
+        const actualSha = sha256Buffer(buf);
+        if (actualSha.toLowerCase() !== info.sha256.toLowerCase()) {
+          throw new Error(`SHA-256 不一致 (${actualSha.slice(0, 8)} != ${info.sha256.slice(0, 8)})`);
         }
-
-        const updated = this.rulesManager.applyHotBundle(buf.toString('utf-8'));
+        const applied = this.rulesManager.applyVerifiedSignedBundle(buf.toString('utf-8'), {
+          sha256: actualSha,
+          sequence: info.sequence,
+          keyId: info.keyId,
+        });
         this.onProgress({
           kind: 'rules',
           percent: 100,
@@ -501,9 +796,9 @@ export class HotUpdater {
           totalBytes: buf.length,
           mirrorUrl: url,
           stage: 'done',
-          message: `规则库已热更新至 v${updated.version}（共 ${updated.sources.length} 个站点），无需重启已生效！`,
+          message: `招聘源规则库已秒级热更新至 v${applied.version}（共 ${applied.sources.length} 个源）`,
         });
-        return { version: updated.version, sourceCount: updated.sources.length };
+        return { version: applied.version, sourceCount: applied.sources.length };
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
       }
@@ -520,22 +815,24 @@ export class HotUpdater {
     throw new Error(`规则库下载失败：${lastErr}`);
   }
 
-  /**
-   * 检查第 2 / 3 层：软件版本更新（优先走约 0.3~0.5 MB 轻量代码秒更，底座不兼容时自动走完整安装包）
-   */
   async checkAppUpdate(): Promise<AppUpdateInfo> {
     const settings = this.getSettings();
+    const minSeq = this.hotAppManager?.getTrustedAppSequence() ?? 0;
     const { realtimeUrls, fallbackUrls } = buildManifestMirrorTiers(
       settings.updateRepo,
       'updates/app-manifest.json',
       settings.customMirrorBase,
       'app-manifest.json'
     );
-    const { data, mirrorUsed } = await fetchJsonTieredWithMirrors<RemoteAppManifest>(
+    const { data, mirrorUsed, keyId, sequence } = await fetchSignedJsonTieredWithMirrors<RemoteAppManifest>(
       realtimeUrls,
       fallbackUrls,
+      'app_manifest',
+      minSeq,
       9000
     );
+    this.hotAppManager?.recordTrustedSequence('app', sequence);
+
     const vis = evaluateRolloutVisibility(
       data.version,
       this.currentAppVersion,
@@ -557,7 +854,10 @@ export class HotUpdater {
         this.hotAppManager &&
         hp &&
         hp.fileName &&
+        STRICT_PATCH_FILENAME_RE.test(hp.fileName) &&
         hp.version &&
+        STRICT_SEMVER_RE.test(hp.version) &&
+        STRICT_SHA256_RE.test(hp.sha256) &&
         hp.runtimeCompat === this.runtimeCompat &&
         compareDotVersions(hp.version, this.currentAppVersion) > 0 &&
         !this.hotAppManager.isBadVersion(hp.version)
@@ -576,7 +876,7 @@ export class HotUpdater {
       stagedReady = this.hotAppManager?.getStagedPendingVersion() === hp.version;
     }
 
-    return {
+    const info: AppUpdateInfo & { keyId: string; sequence: number } = {
       hasUpdate: vis.hasUpdate,
       currentVersion: this.currentAppVersion,
       latestVersion: canHotPatch && hp ? hp.version : data.version,
@@ -592,27 +892,33 @@ export class HotUpdater {
       includedRulesVersion: hp?.rulesVersion,
       installerUrls,
       installerFileName: data.installerFileName,
-      sha256: data.sha256 || '',
+      sha256: data.sha256,
       sizeBytes: data.sizeBytes,
       rolloutAll: vis.rolloutAll,
       forceUpdate: Boolean(data.forceUpdate),
       isCanaryPreview: vis.isCanaryPreview,
       mirrorUsed,
+      sequence,
+      verifiedBySignature: true,
+      keyId,
     };
+    this.lastVerifiedAppUpdate = info;
+    return info;
   }
 
-  /**
-   * 下载并预置第 2 层轻量代码热更包（约 0.3~0.5 MB），支持后台静默预下与防重入去重
-   */
   async stageHotPatch(
-    info: AppUpdateInfo,
+    expectedVersion?: string,
     silent = false
   ): Promise<{ version: string; alreadyStaged: boolean }> {
+    const info = this.lastVerifiedAppUpdate;
     if (!this.hotAppManager) {
       throw new Error('当前环境不支持轻量热更新');
     }
-    if (info.updateMode !== 'hot_patch' || !info.patchUrls?.length) {
-      throw new Error('当前版本缺少轻量更新包信息');
+    if (!info || !info.hasUpdate || info.updateMode !== 'hot_patch' || !info.patchUrls?.length || !info.patchSha256) {
+      throw new Error('缺少已验签的轻量更新包信息，请重新检查更新');
+    }
+    if (expectedVersion && info.latestVersion !== expectedVersion) {
+      throw new Error(`版本不一致（期望 ${expectedVersion}，已验签 ${info.latestVersion}），请重新检查更新`);
     }
     const targetVer = info.latestVersion;
     if (this.hotAppManager.getStagedPendingVersion() === targetVer) {
@@ -620,9 +926,7 @@ export class HotUpdater {
     }
 
     const existing = this.inflightStagePromises.get(targetVer);
-    if (existing) {
-      return existing;
-    }
+    if (existing) return existing;
 
     const run = (async (): Promise<{ version: string; alreadyStaged: boolean }> => {
       let lastErr = '';
@@ -636,11 +940,11 @@ export class HotUpdater {
               totalBytes: info.patchSizeBytes || 0,
               mirrorUrl: url,
               stage: 'downloading',
-              message: '正在高速下载轻量更新包...',
+              message: '正在下载轻量更新包...',
             });
           }
 
-          const buf = await downloadBufferSmart(url, 30000, (loaded, total) => {
+          const buf = await downloadBufferSmart(url, 30000, MAX_PATCH_BYTES, (loaded, total) => {
             if (silent) return;
             const denom = total || info.patchSizeBytes || 1;
             const pct = Math.min(88, Math.round((loaded / denom) * 88));
@@ -653,7 +957,7 @@ export class HotUpdater {
               totalBytes: total || info.patchSizeBytes || 0,
               mirrorUrl: url,
               stage: 'downloading',
-              message: `正在下载轻量更新 (${kb} KB${totalKb ? ` / ${totalKb} KB` : ''})...`,
+              message: `正在下载更新 (${kb} KB${totalKb ? ` / ${totalKb} KB` : ''})...`,
             });
           });
 
@@ -665,11 +969,14 @@ export class HotUpdater {
               totalBytes: buf.length,
               mirrorUrl: url,
               stage: 'verifying',
-              message: '正在校验更新包完整性（SHA-256）并解包...',
+              message: '正在校验更新包签名与完整性并解包...',
             });
           }
 
-          this.hotAppManager!.stagePatchArchive(buf, info.patchSha256, targetVer);
+          this.hotAppManager!.stagePatchArchive(buf, info.patchSha256!, targetVer, {
+            sequence: info.sequence,
+            keyId: info.keyId,
+          });
 
           if (!silent) {
             this.onProgress({
@@ -695,7 +1002,7 @@ export class HotUpdater {
           totalBytes: 0,
           mirrorUrl: '',
           stage: 'error',
-          message: `轻量更新下载失败：${lastErr}`,
+          message: `更新包下载失败：${lastErr}`,
         });
       }
       throw new Error(`无法从任何线路下载轻量更新包：${lastErr}`);
@@ -710,12 +1017,29 @@ export class HotUpdater {
   }
 
   /**
-   * 下载第 3 层新版 Windows 完整安装包并校验 SHA-256，返回本地待运行安装包路径
+   * 流式下载已验签的完整安装包并校验 SHA-256（拒绝路径穿越与空哈希）
    */
-  async downloadAppInstaller(info: AppUpdateInfo): Promise<string> {
+  async downloadAppInstaller(expectedVersion?: string): Promise<string> {
+    const info = this.lastVerifiedAppUpdate;
+    if (!info || !info.hasUpdate) {
+      throw new Error('缺少已验签的更新清单，请重新检查更新');
+    }
+    if (expectedVersion && info.latestVersion !== expectedVersion) {
+      throw new Error(`安装包版本不一致（期望 ${expectedVersion}，已验签 ${info.latestVersion}）`);
+    }
+    if (!STRICT_INSTALLER_FILENAME_RE.test(info.installerFileName)) {
+      throw new Error(`非法安装包文件名：${info.installerFileName}`);
+    }
+    if (!STRICT_SHA256_RE.test(info.sha256)) {
+      throw new Error('安装包缺少有效 64 位 SHA-256，已拒绝下载');
+    }
+
     const outDir = path.join(os.tmpdir(), 'sd-bianzhi-radar-updates');
     fs.mkdirSync(outDir, { recursive: true });
-    const outPath = path.join(outDir, info.installerFileName);
+    cleanupOldTempInstallers(outDir);
+
+    const outPath = assertPathInsideRoot(outDir, path.join(outDir, info.installerFileName));
+    const tmpPath = assertPathInsideRoot(outDir, path.join(outDir, `${info.installerFileName}.part.${Date.now()}`));
 
     let lastErr = '';
     for (const url of info.installerUrls) {
@@ -727,54 +1051,97 @@ export class HotUpdater {
           totalBytes: info.sizeBytes || 0,
           mirrorUrl: url,
           stage: 'downloading',
-          message: '正在连接国内高速线路下载完整安装包...',
+          message: '正在连接高速通道下载新版安装包...',
         });
 
-        const buf = await downloadBufferSmart(url, 180000, (loaded, total) => {
-          const denom = total || info.sizeBytes || 1;
-          const pct = Math.min(94, Math.round((loaded / denom) * 94));
-          const mb = (loaded / 1048576).toFixed(1);
-          const totalMb = total ? (total / 1048576).toFixed(1) : '?';
-          this.onProgress({
-            kind: 'app',
-            percent: pct,
-            downloadedBytes: loaded,
-            totalBytes: total || info.sizeBytes || 0,
-            mirrorUrl: url,
-            stage: 'downloading',
-            message: `正在下载新版本 (${mb} MB / ${totalMb} MB)...`,
-          });
-        });
+        let actualSha = '';
+        let totalWritten = 0;
+
+        try {
+          const streamRes = await downloadHttpsToFileNode(
+            url,
+            tmpPath,
+            180000,
+            MAX_INSTALLER_BYTES,
+            (loaded, total) => {
+              const denom = total || info.sizeBytes || 1;
+              const pct = Math.min(94, Math.round((loaded / denom) * 94));
+              const mb = (loaded / 1048576).toFixed(1);
+              const totalMb = total ? (total / 1048576).toFixed(1) : '?';
+              this.onProgress({
+                kind: 'app',
+                percent: pct,
+                downloadedBytes: loaded,
+                totalBytes: total || info.sizeBytes || 0,
+                mirrorUrl: url,
+                stage: 'downloading',
+                message: `正在下载新版本 (${mb} MB / ${totalMb} MB)...`,
+              });
+            }
+          );
+          actualSha = streamRes.sha256;
+          totalWritten = streamRes.bytes;
+        } catch {
+          // 代理环境回退 Electron net.request（同样严格 HTTPS + 手动逐跳重定向）
+          const buf = await downloadHttpsBufferElectron(
+            url,
+            180000,
+            MAX_INSTALLER_BYTES,
+            (loaded, total) => {
+              const denom = total || info.sizeBytes || 1;
+              const pct = Math.min(94, Math.round((loaded / denom) * 94));
+              const mb = (loaded / 1048576).toFixed(1);
+              const totalMb = total ? (total / 1048576).toFixed(1) : '?';
+              this.onProgress({
+                kind: 'app',
+                percent: pct,
+                downloadedBytes: loaded,
+                totalBytes: total || info.sizeBytes || 0,
+                mirrorUrl: url,
+                stage: 'downloading',
+                message: `正在下载新版本 (${mb} MB / ${totalMb} MB)...`,
+              });
+            }
+          );
+          actualSha = sha256Buffer(buf);
+          totalWritten = buf.length;
+          fs.writeFileSync(tmpPath, buf);
+        }
 
         this.onProgress({
           kind: 'app',
           percent: 96,
-          downloadedBytes: buf.length,
-          totalBytes: buf.length,
+          downloadedBytes: totalWritten,
+          totalBytes: totalWritten,
           mirrorUrl: url,
           stage: 'verifying',
           message: '正在校验安装包完整性（SHA-256）...',
         });
 
-        if (info.sha256) {
-          const actual = sha256Buffer(buf);
-          if (actual.toLowerCase() !== info.sha256.toLowerCase()) {
-            throw new Error(`安装包校验失败，自动切换下一线路重试`);
-          }
+        if (actualSha.toLowerCase() !== info.sha256.toLowerCase()) {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          throw new Error('安装包校验失败，自动切换下一线路重试');
         }
 
-        fs.writeFileSync(outPath, buf);
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+        fs.renameSync(tmpPath, outPath);
+
         this.onProgress({
           kind: 'app',
           percent: 100,
-          downloadedBytes: buf.length,
-          totalBytes: buf.length,
+          downloadedBytes: totalWritten,
+          totalBytes: totalWritten,
           mirrorUrl: url,
           stage: 'installing',
-          message: '下载校验完成，即将启动自动升级程序并重启软件...',
+          message: '校验完成，即将启动自动升级并重启软件...',
         });
         return outPath;
       } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
         lastErr = err instanceof Error ? err.message : String(err);
       }
     }
@@ -792,12 +1159,16 @@ export class HotUpdater {
   }
 
   /**
-   * 维护者一键发布当前规则库热更新到 GitHub（支持勾选是否全量推送给全部已安装设备）
+   * 维护者发布已签名的规则库热更新（必须开启维护者模式且本机存在 Ed25519 签名私钥）
    */
   async publishCurrentRules(
     opts: PublishRulesOptions
   ): Promise<{ version: string; sha256: string; rolloutAll: boolean }> {
     const settings = this.getSettings();
+    if (!settings.maintainerMode) {
+      throw new Error('仅维护者模式允许发布更新');
+    }
+    const privateKeyPem = loadLocalSigningPrivateKey();
     const repo = settings.updateRepo.trim();
     const changelog = opts.changelog.trim() || '修复并更新全山东招聘官网规则库';
     const rolloutAll = opts.rolloutAll !== false;
@@ -805,19 +1176,6 @@ export class HotUpdater {
     const updated = this.rulesManager.saveLocalEdit(this.rulesManager.getSources(), changelog);
     const bundleJson = JSON.stringify(updated, null, 2);
     const bundleSha = sha256Buffer(bundleJson);
-
-    const manifest: RemoteRulesManifest = {
-      version: updated.version,
-      updatedAt: updated.updatedAt,
-      changelog,
-      minAppVersion: updated.minAppVersion || '1.0.0',
-      sourceCount: updated.sources.length,
-      sha256: bundleSha,
-      bundlePath: 'resources/rules-bundle.json',
-      rolloutAll,
-      forceUpdate,
-    };
-    const manifestJson = JSON.stringify(manifest, null, 2);
 
     let token = settings.githubPublishToken?.trim() || '';
     if (!token) {
@@ -829,12 +1187,48 @@ export class HotUpdater {
       }
     }
 
+    // 读取远端已有 sequence 实现单调递增
+    let prevSeq = this.hotAppManager?.getTrustedRulesSequence() ?? 0;
+    try {
+      const prevRes = await fetch(`https://api.github.com/repos/${repo}/contents/updates/rules-manifest.json`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+      });
+      if (prevRes.ok) {
+        const meta = (await prevRes.json()) as { content?: string };
+        if (meta.content) {
+          const prev = JSON.parse(Buffer.from(meta.content, 'base64').toString('utf-8')) as { sequence?: number };
+          if (typeof prev.sequence === 'number' && prev.sequence > prevSeq) {
+            prevSeq = prev.sequence;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    const unsignedManifest = {
+      manifestVersion: 2 as const,
+      sequence: prevSeq + 1,
+      version: updated.version,
+      updatedAt: updated.updatedAt,
+      changelog,
+      minAppVersion: updated.minAppVersion || '2.0.0',
+      sourceCount: updated.sources.length,
+      sha256: bundleSha,
+      bundlePath: 'resources/rules-bundle.json',
+      rolloutAll,
+      forceUpdate,
+    };
+    const signature = signManifestObject('rules_manifest', unsignedManifest, privateKeyPem, ACTIVE_SIGNING_KEY_ID);
+    const manifest: RemoteRulesManifest = { ...unsignedManifest, signature };
+    const manifestJson = JSON.stringify(manifest, null, 2);
+
     const putGithubFile = async (filePath: string, contentUtf8: string, commitMsg: string) => {
       const apiUrl = `https://api.github.com/repos/${repo}/contents/${filePath}`;
       const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'QiluBianzhiRadar-Publisher/1.2',
+        'User-Agent': 'QiluBianzhiRadar-Publisher/2.0',
         'Content-Type': 'application/json',
       };
       let existingSha: string | undefined;
@@ -860,6 +1254,7 @@ export class HotUpdater {
       }
     };
 
+    // 先传规则内容，再推已签名清单（防清单领先于数据）
     const tagLabel = rolloutAll ? '[全量推送]' : '[仅维护者灰度]';
     await putGithubFile(
       'resources/rules-bundle.json',
@@ -872,7 +1267,6 @@ export class HotUpdater {
       `rules-manifest: v${updated.version} ${tagLabel}`
     );
 
-    // 自动通知 jsDelivr 清理边缘缓存，兼容老版本客户端
     for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
       try {
         await fetch(`https://purge.jsdelivr.net/gh/${repo}@main/${rel}`);
@@ -885,33 +1279,36 @@ export class HotUpdater {
   }
 
   /**
-   * 维护者在软件内一键发布新版（默认极速只发约 0.3 MB 轻量热更包，勾选后才同步重打完整安装包）
+   * 维护者在软件内触发离线签名打包发布（失败自动回滚 package.json 与 rules-bundle.json 防脏写）
    */
   async publishAppUpdate(
     opts: PublishAppOptions
   ): Promise<{ version: string; rolloutAll: boolean; logTail: string }> {
     const settings = this.getSettings();
-    const projectRoot = (settings.projectRoot || 'E:\\开发项目\\sd-bianzhi-radar').trim();
+    if (!settings.maintainerMode) {
+      throw new Error('仅维护者模式允许发布软件更新');
+    }
+    const projectRoot = (settings.projectRoot || '').trim();
+    if (!projectRoot) {
+      throw new Error('请先在维护者设置中填写本机开发工程目录路径');
+    }
     const pkgPath = path.join(projectRoot, 'package.json');
     const releaseScript = path.join(projectRoot, 'scripts', 'release-app.mjs');
+    const rulesFilePath = path.join(projectRoot, 'resources', 'rules-bundle.json');
     if (!fs.existsSync(pkgPath) || !fs.existsSync(releaseScript)) {
-      throw new Error(`未在 ${projectRoot} 找到开发工程目录，请先在设置中确认工程路径`);
+      throw new Error(`未在 ${projectRoot} 找到合法开发工程目录`);
     }
 
     const nextVer = opts.nextVersion.trim().replace(/^v/i, '');
-    if (!/^\d+\.\d+\.\d+$/.test(nextVer)) {
-      throw new Error('新版本号格式应为如 1.2.1（三位数字）');
+    if (!STRICT_SEMVER_RE.test(nextVer)) {
+      throw new Error('新版本号格式应为如 2.0.1（三位数字）');
     }
 
-    // 同步当前维护者本地最新规则到工程 resources/rules-bundle.json
-    fs.writeFileSync(
-      path.join(projectRoot, 'resources', 'rules-bundle.json'),
-      JSON.stringify(this.rulesManager.getBundle(), null, 2),
-      'utf-8'
-    );
+    const origPkgRaw = fs.readFileSync(pkgPath, 'utf-8');
+    const origRulesRaw = fs.existsSync(rulesFilePath) ? fs.readFileSync(rulesFilePath, 'utf-8') : null;
 
-    // 自动更新 package.json 版本号
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version: string };
+    fs.writeFileSync(rulesFilePath, JSON.stringify(this.rulesManager.getBundle(), null, 2), 'utf-8');
+    const pkg = JSON.parse(origPkgRaw) as { version: string };
     pkg.version = nextVer;
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
 
@@ -924,17 +1321,33 @@ export class HotUpdater {
     ];
 
     return new Promise((resolve, reject) => {
-      const child = spawn('node', args, { cwd: projectRoot, windowsHide: true });
+      const child = spawn(process.execPath, args, {
+        cwd: projectRoot,
+        windowsHide: true,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      });
       const logs: string[] = [];
       child.stdout.on('data', (d: Buffer) => logs.push(d.toString('utf-8')));
       child.stderr.on('data', (d: Buffer) => logs.push(d.toString('utf-8')));
-      child.on('error', reject);
+      const restoreFiles = () => {
+        try {
+          fs.writeFileSync(pkgPath, origPkgRaw, 'utf-8');
+          if (origRulesRaw !== null) fs.writeFileSync(rulesFilePath, origRulesRaw, 'utf-8');
+        } catch {
+          // ignore
+        }
+      };
+      child.on('error', (err) => {
+        restoreFiles();
+        reject(err);
+      });
       child.on('close', (code) => {
-        const tail = logs.join('').slice(-600);
+        const tail = logs.join('').slice(-800);
         if (code === 0) {
           resolve({ version: nextVer, rolloutAll: opts.rolloutAll, logTail: tail });
         } else {
-          reject(new Error(`一键打包发布失败 (退出码 ${code})：\n${tail}`));
+          restoreFiles();
+          reject(new Error(`一键打包发布失败 (退出码 ${code})，已回滚本地文件：\n${tail}`));
         }
       });
     });
