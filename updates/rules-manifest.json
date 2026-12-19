@@ -1,11 +1,19 @@
 {
-  "version": "2026.12.14.1",
-  "updatedAt": "2026-12-14T02:31:12.620Z",
-  "changelog": "初始全量五层规则库：覆盖省级超级母源、全16地市、全136区县、47所省内公办高校、32家重点公立医院、28家央国企及银行、3个免登录补漏源与16市公众号核查目录",
-  "minAppVersion": "1.0.0",
+  "manifestVersion": 2,
+  "sequence": 1,
+  "version": "2026.12.20.1",
+  "updatedAt": "2026-12-19T16:19:32.510Z",
+  "changelog": "v2.0.0 规则大升级：修复德州平原/菏泽郓城/临沂人民医院 3 处外省错误源与山建大 404；为 32 个老旧高校/医院/银行站配置白名单 TLS 兼容；收紧国企全国站山东过滤；内置 2027 年法定节假日调休日历。",
+  "minAppVersion": "2.0.0",
   "sourceCount": 290,
-  "sha256": "28cf8d972e486c81178ecf964a3d2233cf0f65c49e0f4de4da20a842a39fbfb0",
+  "sha256": "2ad424520d11893eee0b309a82e93700b234b209f693cf4c3f571f35632e9039",
   "bundlePath": "resources/rules-bundle.json",
   "rolloutAll": true,
-  "forceUpdate": false
+  "forceUpdate": false,
+  "signature": {
+    "algorithm": "ed25519",
+    "keyId": "qilu-root-2026-v1",
+    "purpose": "rules_manifest",
+    "signature": "z2aweTCEDLOCyvpjHn1imI9g5gEGza1yOVQi3mbALpXRDpGxdjrZfwCSJi+fDod5ylENR3h/AoxNYGRY1bkbBg=="
+  }
 }
