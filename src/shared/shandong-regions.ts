@@ -121,15 +121,70 @@ export const SHANDONG_REGIONS: CityRegion[] = [
 
 export const ALL_CITIES = ['省直', ...SHANDONG_REGIONS.map((r) => r.city)];
 
+/**
+ * 山东省高频独立招考功能区 / 新区别名映射（补齐区划盲区，避免落入省直或误归他市）
+ */
+export const FUNCTIONAL_ZONE_ALIASES: Array<{ keyword: string; city: string; county: string }> = [
+  { keyword: '青岛西海岸新区', city: '青岛', county: '黄岛区' },
+  { keyword: '西海岸新区', city: '青岛', county: '黄岛区' },
+  { keyword: '青岛高新区', city: '青岛', county: '城阳区' },
+  { keyword: '上合示范区', city: '青岛', county: '胶州市' },
+  { keyword: '青岛蓝谷', city: '青岛', county: '即墨区' },
+  { keyword: '济南高新区', city: '济南', county: '历城区' },
+  { keyword: '济南新旧动能转换起步区', city: '济南', county: '济阳区' },
+  { keyword: '济南起步区', city: '济南', county: '济阳区' },
+  { keyword: '南部山区管委会', city: '济南', county: '历城区' },
+  { keyword: '烟台黄渤海新区', city: '烟台', county: '福山区' },
+  { keyword: '黄渤海新区', city: '烟台', county: '福山区' },
+  { keyword: '烟台开发区', city: '烟台', county: '福山区' },
+  { keyword: '烟台高新区', city: '烟台', county: '莱山区' },
+  { keyword: '长岛海洋生态文明综合试验区', city: '烟台', county: '蓬莱区' },
+  { keyword: '长岛综合试验区', city: '烟台', county: '蓬莱区' },
+  { keyword: '威海高区', city: '威海', county: '环翠区' },
+  { keyword: '威海火炬高技术产业开发区', city: '威海', county: '环翠区' },
+  { keyword: '威海经区', city: '威海', county: '环翠区' },
+  { keyword: '威海经济技术开发区', city: '威海', county: '环翠区' },
+  { keyword: '威海临港区', city: '威海', county: '环翠区' },
+  { keyword: '威海南海新区', city: '威海', county: '文登区' },
+  { keyword: '临沂沂河新区', city: '临沂', county: '河东区' },
+  { keyword: '沂河新区', city: '临沂', county: '河东区' },
+  { keyword: '临沂高新区', city: '临沂', county: '罗庄区' },
+  { keyword: '德州天衢新区', city: '德州', county: '德城区' },
+  { keyword: '天衢新区', city: '德州', county: '德城区' },
+  { keyword: '菏泽鲁西新区', city: '菏泽', county: '牡丹区' },
+  { keyword: '鲁西新区', city: '菏泽', county: '牡丹区' },
+  { keyword: '潍坊高新区', city: '潍坊', county: '奎文区' },
+  { keyword: '潍坊滨海经济技术开发区', city: '潍坊', county: '寒亭区' },
+  { keyword: '潍坊滨海区', city: '潍坊', county: '寒亭区' },
+  { keyword: '峡山生态经济开发区', city: '潍坊', county: '坊子区' },
+  { keyword: '济宁太白湖新区', city: '济宁', county: '任城区' },
+  { keyword: '太白湖新区', city: '济宁', county: '任城区' },
+  { keyword: '济宁高新区', city: '济宁', county: '任城区' },
+  { keyword: '东营经济技术开发区', city: '东营', county: '东营区' },
+  { keyword: '东营港经济开发区', city: '东营', county: '河口区' },
+  { keyword: '黄河三角洲农业高新技术产业示范区', city: '东营', county: '广饶县' },
+  { keyword: '黄三角农高区', city: '东营', county: '广饶县' },
+  { keyword: '淄博高新区', city: '淄博', county: '张店区' },
+  { keyword: '淄博经开区', city: '淄博', county: '张店区' },
+  { keyword: '泰安高新区', city: '泰安', county: '岱岳区' },
+  { keyword: '泰山景区', city: '泰安', county: '泰山区' },
+  { keyword: '日照经济技术开发区', city: '日照', county: '东港区' },
+  { keyword: '日照高新区', city: '日照', county: '东港区' },
+  { keyword: '枣庄高新区', city: '枣庄', county: '薛城区' },
+  { keyword: '聊城高新区', city: '聊城', county: '东昌府区' },
+  { keyword: '滨州经济技术开发区', city: '滨州', county: '滨城区' },
+];
+
 export const CATEGORY_META: Record<
   string,
-  { label: string; shortLabel: string; color: string; bg: string; desc: string }
+  { label: string; shortLabel: string; color: string; bg: string; colorClass: string; desc: string }
 > = {
   civil_servant: {
     label: '公务员 / 选调',
     shortLabel: '公务员',
     color: '#b91c1c',
     bg: '#fef2f2',
+    colorClass: 'bg-red-50 text-red-700 border-red-200',
     desc: '省考、国考山东岗、选调生、参公及公务员遴选',
   },
   public_official: {
@@ -137,6 +192,7 @@ export const CATEGORY_META: Record<
     shortLabel: '事业编',
     color: '#1d4ed8',
     bg: '#eff6ff',
+    colorClass: 'bg-blue-50 text-blue-700 border-blue-200',
     desc: '省市县统考或自主招考的正式事业编制（含公办教师编、医疗编）',
   },
   control_quota: {
@@ -144,6 +200,7 @@ export const CATEGORY_META: Record<
     shortLabel: '备案制',
     color: '#0f766e',
     bg: '#f0fdfa',
+    colorClass: 'bg-teal-50 text-teal-700 border-teal-200',
     desc: '山东高校与公立医院特有，同工同酬、待遇和稳定性基本看齐正式编',
   },
   talent_intro: {
@@ -151,6 +208,7 @@ export const CATEGORY_META: Record<
     shortLabel: '人才引进',
     color: '#7c3aed',
     bg: '#f5f3ff',
+    colorClass: 'bg-violet-50 text-violet-700 border-violet-200',
     desc: '各地市/区县“青年优秀人才引进”“优才计划”“急需紧缺人才”等（多带编制或免笔试）',
   },
   soe_direct: {
@@ -158,6 +216,7 @@ export const CATEGORY_META: Record<
     shortLabel: '央国企',
     color: '#c2410c',
     bg: '#fff7ed',
+    colorClass: 'bg-orange-50 text-orange-700 border-orange-200',
     desc: '央企驻鲁、省属国企及市县城投/交投/水发/国有银行正式直签岗位',
   },
   grassroots: {
@@ -165,6 +224,7 @@ export const CATEGORY_META: Record<
     shortLabel: '基层专项',
     color: '#15803d',
     bg: '#f0fdf4',
+    colorClass: 'bg-green-50 text-green-700 border-green-200',
     desc: '三支一扶、社区工作者、军队文职、大学生乡村医生、特岗教师等',
   },
   contract_dispatch: {
@@ -172,6 +232,7 @@ export const CATEGORY_META: Record<
     shortLabel: '编外派遣',
     color: '#4b5563',
     bg: '#f3f4f6',
+    colorClass: 'bg-slate-100 text-slate-600 border-slate-200',
     desc: '政府购买服务、辅助人员（辅警/协管）、临聘合同制或劳务派遣岗位',
   },
 };
@@ -188,12 +249,48 @@ export const LAYER_LABELS: Record<string, string> = {
 
 export const STATUS_META: Record<
   string,
-  { label: string; color: string; bg: string; border: string }
+  { label: string; color: string; bg: string; border: string; colorClass: string }
 > = {
-  urgent: { label: '即将截止', color: '#dc2626', bg: '#fef2f2', border: '#fecaca' },
-  open: { label: '正在报名', color: '#16a34a', bg: '#f0fdf4', border: '#bbf7d0' },
-  upcoming: { label: '即将开报', color: '#2563eb', bg: '#eff6ff', border: '#bfdbfe' },
-  rolling: { label: '长期/招满即止', color: '#b45309', bg: '#fffbeb', border: '#fde68a' },
-  needs_verify: { label: '时间待核实', color: '#ea580c', bg: '#fff7ed', border: '#fed7aa' },
-  expired: { label: '已截止', color: '#6b7280', bg: '#f3f4f6', border: '#e5e7eb' },
+  urgent: {
+    label: '即将截止',
+    color: '#dc2626',
+    bg: '#fef2f2',
+    border: '#fecaca',
+    colorClass: 'bg-red-50 text-red-700 border-red-200',
+  },
+  open: {
+    label: '正在报名',
+    color: '#16a34a',
+    bg: '#f0fdf4',
+    border: '#bbf7d0',
+    colorClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  upcoming: {
+    label: '即将开报',
+    color: '#2563eb',
+    bg: '#eff6ff',
+    border: '#bfdbfe',
+    colorClass: 'bg-blue-50 text-blue-700 border-blue-200',
+  },
+  rolling: {
+    label: '长期/招满即止',
+    color: '#b45309',
+    bg: '#fffbeb',
+    border: '#fde68a',
+    colorClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  needs_verify: {
+    label: '时间待核实',
+    color: '#ea580c',
+    bg: '#fff7ed',
+    border: '#fed7aa',
+    colorClass: 'bg-orange-50 text-orange-700 border-orange-200',
+  },
+  expired: {
+    label: '已截止',
+    color: '#6b7280',
+    bg: '#f3f4f6',
+    border: '#e5e7eb',
+    colorClass: 'bg-slate-100 text-slate-500 border-slate-200',
+  },
 };

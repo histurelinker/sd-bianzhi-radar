@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import zlib from 'node:zlib';
 import iconv from 'iconv-lite';
+import { assertPublicHttpUrl } from '../security/net-guard';
 
 export interface FetchResponse {
   status: number;
@@ -28,9 +30,16 @@ export interface FetchOptions {
   lastModified?: string;
   maxRedirects?: number;
   extraHeaders?: Record<string, string>;
+  /** 仅允许经实测确认的老旧政府/高校站点启用 legacy TLS 或 http 降级（B03：禁止全局盲降级） */
+  allowLegacyTls?: boolean;
+  allowHttpFallback?: boolean;
 }
 
-// 单主机礼貌限速表：同一政府站点两次请求至少间隔 350ms
+const MAX_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES = 15 * 1024 * 1024;
+const HOST_ROUTE_TTL_MS = 15 * 60 * 1000;
+
+// 单主机礼貌限速表：同一政府站点两次请求至少间隔 320ms
 const hostLastHit = new Map<string, number>();
 
 async function politeDelay(urlStr: string): Promise<void> {
@@ -38,7 +47,7 @@ async function politeDelay(urlStr: string): Promise<void> {
     const host = new URL(urlStr).hostname;
     const now = Date.now();
     const prev = hostLastHit.get(host) || 0;
-    const wait = Math.max(0, 350 - (now - prev));
+    const wait = Math.max(0, 320 - (now - prev));
     hostLastHit.set(host, now + wait);
     if (wait > 0) {
       await new Promise((r) => setTimeout(r, wait));
@@ -49,15 +58,65 @@ async function politeDelay(urlStr: string): Promise<void> {
 }
 
 const DEFAULT_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
-// 复用 Keep-Alive 连接池，直连模式不走系统代理
+// 隔离网络池：默认严格校验证书；legacyHttpsAgent 仅对白名单老旧高校/政府站按需使用（B03）
 const directHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 40 });
-const directHttpsAgent = new https.Agent({
+const strictHttpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 40,
-  rejectUnauthorized: false, // 兼容部分地市/区县政府旧版或自签国密 HTTPS 证书
+  rejectUnauthorized: true,
 });
+const legacyHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 24,
+  rejectUnauthorized: false,
+  minVersion: 'TLSv1',
+  ciphers: 'DEFAULT:@SECLEVEL=0',
+  secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+});
+
+// 按域名带 TTL 的通道自学习（取代旧版全局永久锁死 autoPreferElectronNet）
+interface HostRouteHint {
+  preferElectron: boolean;
+  useHttpDowngrade?: boolean;
+  useLegacyTls?: boolean;
+  expiresAt: number;
+}
+const hostRouteHints = new Map<string, HostRouteHint>();
+
+function getHostHint(urlStr: string): HostRouteHint | null {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    const hit = hostRouteHints.get(host);
+    if (!hit) return null;
+    if (Date.now() > hit.expiresAt) {
+      hostRouteHints.delete(host);
+      return null;
+    }
+    return hit;
+  } catch {
+    return null;
+  }
+}
+
+function setHostHint(urlStr: string, patch: Partial<Omit<HostRouteHint, 'expiresAt'>>): void {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    const prev = getHostHint(urlStr) || { preferElectron: false, expiresAt: 0 };
+    hostRouteHints.set(host, {
+      ...prev,
+      ...patch,
+      expiresAt: Date.now() + HOST_ROUTE_TTL_MS,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function clearHostRouteHints(): void {
+  hostRouteHints.clear();
+}
 
 export function decodeBodyBuffer(
   buf: Buffer,
@@ -71,18 +130,22 @@ export function decodeBodyBuffer(
   if (ctLower.includes('gbk') || ctLower.includes('gb2312') || ctLower.includes('gb18030')) {
     return iconv.decode(buf, 'gb18030');
   }
-  const utf8Sample = buf.subarray(0, Math.min(buf.length, 4096)).toString('utf-8');
+  // 扩大头+中段抽检（解决大内联 <style> 挤掉 <meta charset=gbk> 的乱码问题 P1-2）
+  const headSample = buf.subarray(0, Math.min(buf.length, 16384)).toString('utf-8');
   if (
     encodingHint === 'auto' &&
-    /charset\s*=\s*["']?\s*(?:gbk|gb2312|gb18030)/i.test(utf8Sample)
+    /charset\s*=\s*["']?\s*(?:gbk|gb2312|gb18030)/i.test(headSample)
   ) {
     return iconv.decode(buf, 'gb18030');
   }
   const text = buf.toString('utf-8');
-  // 容错：若出现大量 UTF-8 替换符 \uFFFD，则回退 GB18030
   if (encodingHint === 'auto') {
-    const badCount = (text.slice(0, 4000).match(/\uFFFD/g) || []).length;
-    if (badCount >= 6) {
+    const sample =
+      text.length > 16000
+        ? text.slice(0, 6000) + text.slice(Math.floor(text.length / 2), Math.floor(text.length / 2) + 6000)
+        : text;
+    const badCount = (sample.match(/\uFFFD/g) || []).length;
+    if (badCount >= 5) {
       return iconv.decode(buf, 'gb18030');
     }
   }
@@ -92,31 +155,56 @@ export function decodeBodyBuffer(
 function decompressBuffer(buf: Buffer, contentEncoding: string): Buffer {
   const enc = (contentEncoding || '').toLowerCase();
   try {
-    if (enc.includes('gzip')) return zlib.gunzipSync(buf);
-    if (enc.includes('deflate')) return zlib.inflateSync(buf);
-    if (enc.includes('br')) return zlib.brotliDecompressSync(buf);
+    if (enc.includes('gzip')) {
+      return zlib.gunzipSync(buf, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    }
+    if (enc.includes('deflate')) {
+      return zlib.inflateSync(buf, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    }
+    if (enc.includes('br')) {
+      return zlib.brotliDecompressSync(buf, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    }
   } catch {
     return buf;
   }
   return buf;
 }
 
+function mergeCookies(prevCookie: string, setCookies?: string | string[]): string {
+  if (!setCookies) return prevCookie;
+  const list = Array.isArray(setCookies) ? setCookies : [setCookies];
+  const map = new Map<string, string>();
+  for (const seg of prevCookie.split(';')) {
+    const idx = seg.indexOf('=');
+    if (idx > 0) map.set(seg.slice(0, idx).trim(), seg.slice(idx + 1).trim());
+  }
+  for (const raw of list) {
+    const first = raw.split(';')[0] || '';
+    const idx = first.indexOf('=');
+    if (idx > 0) map.set(first.slice(0, idx).trim(), first.slice(idx + 1).trim());
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 /**
- * 直连 Node HTTP/HTTPS 请求（不继承系统 HTTP_PROXY，专门免疫科学上网代理引发的政府站 502/断连）
+ * 直连 Node HTTP/HTTPS 请求（内置公网 SSRF 防护、Cookie 重定向透传、gzip 防截断与防炸弹）
  */
 export function fetchDirectRaw(
   targetUrl: string,
   opts: FetchOptions = {},
-  redirectDepth = 0
+  redirectDepth = 0,
+  cookieHeader = ''
 ): Promise<FetchResponse> {
   const timeoutMs = opts.timeoutMs ?? 10000;
-  const maxRedirects = opts.maxRedirects ?? 4;
+  const maxRedirects = opts.maxRedirects ?? 5;
   const t0 = Date.now();
 
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try {
-      parsed = new URL(targetUrl);
+      parsed = assertPublicHttpUrl(targetUrl, false);
     } catch (e) {
       reject(e);
       return;
@@ -126,128 +214,184 @@ export function fetchDirectRaw(
     const lib = isHttps ? https : http;
     const headers: Record<string, string> = {
       'User-Agent': DEFAULT_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9',
-      'Accept-Encoding': 'gzip, deflate',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Accept-Encoding': 'gzip, deflate, br',
       Connection: 'keep-alive',
       ...(opts.extraHeaders || {}),
     };
+    if (cookieHeader) headers['Cookie'] = cookieHeader;
     if (opts.etag) headers['If-None-Match'] = opts.etag;
     if (opts.lastModified) headers['If-Modified-Since'] = opts.lastModified;
+
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      fn();
+    };
 
     const req = lib.request(
       parsed,
       {
         method: 'GET',
+        agent: isHttps ? (opts.allowLegacyTls ? legacyHttpsAgent : strictHttpsAgent) : directHttpAgent,
         headers,
-        agent: isHttps ? directHttpsAgent : directHttpAgent,
         timeout: timeoutMs,
       },
       (res) => {
         const status = res.statusCode || 0;
         const respHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(res.headers)) {
-          if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
-          else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join('; ');
+          respHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join('; ') : v || '';
+        }
+
+        const nextCookie = mergeCookies(cookieHeader, res.headers['set-cookie']);
+
+        if (status === 304) {
+          res.resume();
+          finish(() =>
+            resolve({
+              status: 304,
+              finalUrl: targetUrl,
+              body: '',
+              headers: respHeaders,
+              latencyMs: Date.now() - t0,
+              notModified: true,
+            })
+          );
+          return;
         }
 
         if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < maxRedirects) {
           res.resume();
-          const nextUrl = new URL(respHeaders.location, targetUrl).toString();
-          fetchDirectRaw(nextUrl, opts, redirectDepth + 1).then(resolve, reject);
-          return;
-        }
-
-        if (status === 304) {
-          res.resume();
-          resolve({
-            status: 304,
-            finalUrl: targetUrl,
-            body: '',
-            headers: respHeaders,
-            latencyMs: Date.now() - t0,
-            notModified: true,
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(respHeaders.location, targetUrl).toString();
+            assertPublicHttpUrl(nextUrl, false);
+          } catch (e) {
+            finish(() => reject(e));
+            return;
+          }
+          finish(() => {
+            fetchDirectRaw(nextUrl, opts, redirectDepth + 1, nextCookie).then(resolve, reject);
           });
           return;
         }
 
         const chunks: Buffer[] = [];
-        let totalLen = 0;
-        const MAX_BYTES = 1_500_000;
+        let totalBytes = 0;
+        let truncated = false;
+
         res.on('data', (chunk: Buffer) => {
-          totalLen += chunk.length;
-          if (totalLen <= MAX_BYTES) chunks.push(chunk);
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_HTML_BYTES) {
+            // 超限时对压缩流立即销毁避免损坏 gzip，对明文保留已读前段
+            truncated = true;
+            if ((respHeaders['content-encoding'] || '').trim()) {
+              req.destroy(new Error(`压缩响应体超过上限 (${MAX_HTML_BYTES}B)`));
+              return;
+            }
+            res.destroy();
+            return;
+          }
+          chunks.push(chunk);
         });
         res.on('end', () => {
           const rawBuf = Buffer.concat(chunks);
-          const unz = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
-          const body = decodeBodyBuffer(unz, respHeaders['content-type'] || '', opts.encoding || 'auto');
-          resolve({
-            status,
-            finalUrl: targetUrl,
-            body,
-            headers: respHeaders,
-            latencyMs: Date.now() - t0,
-          });
+          const decompressed = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
+          const body = decodeBodyBuffer(decompressed, respHeaders['content-type'] || '', opts.encoding || 'auto');
+          finish(() =>
+            resolve({
+              status,
+              finalUrl: targetUrl,
+              body,
+              headers: respHeaders,
+              latencyMs: Date.now() - t0,
+            })
+          );
         });
-        res.on('error', reject);
+        res.on('close', () => {
+          if (!settled && truncated) {
+            const rawBuf = Buffer.concat(chunks);
+            const body = decodeBodyBuffer(rawBuf, respHeaders['content-type'] || '', opts.encoding || 'auto');
+            finish(() =>
+              resolve({
+                status,
+                finalUrl: targetUrl,
+                body,
+                headers: respHeaders,
+                latencyMs: Date.now() - t0,
+              })
+            );
+          }
+        });
+        res.on('error', (err) => finish(() => reject(err)));
       }
     );
+
+    const hardTimer = setTimeout(() => {
+      req.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
+      finish(() => reject(new Error(`请求超时 (${timeoutMs}ms)`)));
+    }, timeoutMs + 500);
 
     req.on('timeout', () => {
       req.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
     });
-    req.on('error', reject);
+    req.on('error', (err) => finish(() => reject(err)));
     req.end();
   });
 }
 
-// 允许由主进程注入 Electron net.request 与隐身渲染器，实现双通道容错与 SPA 动态页渲染
-export type ElectronFallbackFetcher = (url: string, timeoutMs: number) => Promise<FetchResponse>;
-export type ElectronBinaryFetcher = (
-  url: string,
-  timeoutMs: number,
-  maxBytes: number,
-  referer?: string
-) => Promise<BinaryFetchResponse>;
-export type BrowserRendererFn = (url: string, timeoutMs: number) => Promise<FetchResponse>;
+// 由 Electron 主进程注册的可选钩子
+let electronNetFallback: ((url: string, timeoutMs: number) => Promise<FetchResponse>) | null = null;
+let electronSpaRenderer: ((url: string, timeoutMs: number, allowInsecureCert?: boolean) => Promise<FetchResponse>) | null = null;
+let electronBinaryFallback:
+  | ((url: string, timeoutMs: number, maxBytes: number, referer?: string) => Promise<BinaryFetchResponse>)
+  | null = null;
 
-let electronNetFallback: ElectronFallbackFetcher | null = null;
-let electronBinaryFallback: ElectronBinaryFetcher | null = null;
-let browserRenderer: BrowserRendererFn | null = null;
-// 自适应网络学习：若本机环境存在 TUN/代理拦截导致 Node 直连连续被重置，自动优先走 Electron 原生 net.request（提速 5~10 倍）
-let consecutiveDirectResets = 0;
-let autoPreferElectronNet = false;
-
-export function registerElectronNetworkHooks(
-  netFallback: ElectronFallbackFetcher,
-  spaRenderer: BrowserRendererFn,
-  binaryFallback?: ElectronBinaryFetcher
-): void {
-  electronNetFallback = netFallback;
-  browserRenderer = spaRenderer;
-  electronBinaryFallback = binaryFallback || null;
+export function registerElectronNetworkHooks(hooks: {
+  netFallback?: (url: string, timeoutMs: number) => Promise<FetchResponse>;
+  spaRenderer?: (url: string, timeoutMs: number, allowInsecureCert?: boolean) => Promise<FetchResponse>;
+  binaryFallback?: (
+    url: string,
+    timeoutMs: number,
+    maxBytes: number,
+    referer?: string
+  ) => Promise<BinaryFetchResponse>;
+}): void {
+  electronNetFallback = hooks.netFallback || null;
+  electronSpaRenderer = hooks.spaRenderer || null;
+  electronBinaryFallback = hooks.binaryFallback || null;
 }
 
-/**
- * 直连下载二进制附件（Excel / Word / PDF），带 Referer 与大小上限保护
- */
 export function fetchBinaryDirectRaw(
   targetUrl: string,
-  timeoutMs = 15000,
-  maxBytes = 6_500_000,
-  referer?: string,
-  redirectDepth = 0
+  opts: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    maxRedirects?: number;
+    referer?: string;
+    allowLegacyTls?: boolean;
+  } = {},
+  redirectDepth = 0,
+  cookieHeader = ''
 ): Promise<BinaryFetchResponse> {
+  const timeoutMs = opts.timeoutMs ?? 15000;
+  const maxBytes = opts.maxBytes ?? 12 * 1024 * 1024;
+  const maxRedirects = opts.maxRedirects ?? 5;
   const t0 = Date.now();
+
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try {
-      parsed = new URL(targetUrl);
+      parsed = assertPublicHttpUrl(targetUrl, false);
     } catch (e) {
       reject(e);
       return;
     }
+
     const isHttps = parsed.protocol === 'https:';
     const lib = isHttps ? https : http;
     const headers: Record<string, string> = {
@@ -256,181 +400,386 @@ export function fetchBinaryDirectRaw(
       'Accept-Language': 'zh-CN,zh;q=0.9',
       Connection: 'keep-alive',
     };
-    if (referer) headers.Referer = referer;
+    if (opts.referer) headers['Referer'] = opts.referer;
+    if (cookieHeader) headers['Cookie'] = cookieHeader;
+
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      fn();
+    };
 
     const req = lib.request(
       parsed,
       {
         method: 'GET',
+        agent: isHttps ? (opts.allowLegacyTls ? legacyHttpsAgent : strictHttpsAgent) : directHttpAgent,
         headers,
-        agent: isHttps ? directHttpsAgent : directHttpAgent,
         timeout: timeoutMs,
       },
       (res) => {
         const status = res.statusCode || 0;
         const respHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(res.headers)) {
-          if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
-          else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join('; ');
+          respHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join('; ') : v || '';
         }
+        const nextCookie = mergeCookies(cookieHeader, res.headers['set-cookie']);
 
-        if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < 4) {
+        if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < maxRedirects) {
           res.resume();
-          const nextUrl = new URL(respHeaders.location, targetUrl).toString();
-          fetchBinaryDirectRaw(nextUrl, timeoutMs, maxBytes, referer, redirectDepth + 1).then(resolve, reject);
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(respHeaders.location, targetUrl).toString();
+            assertPublicHttpUrl(nextUrl, false);
+          } catch (e) {
+            finish(() => reject(e));
+            return;
+          }
+          finish(() => {
+            fetchBinaryDirectRaw(nextUrl, opts, redirectDepth + 1, nextCookie).then(resolve, reject);
+          });
           return;
         }
 
-        const contentLen = Number(respHeaders['content-length'] || 0);
-        if (contentLen > maxBytes) {
-          res.destroy();
-          reject(new Error(`附件体积过大 (${(contentLen / 1048576).toFixed(1)}MB)`));
+        const declaredLen = Number(respHeaders['content-length'] || 0);
+        if (declaredLen > maxBytes) {
+          req.destroy(new Error(`附件体积 (${(declaredLen / 1048576).toFixed(1)}MB) 超出自动解析上限`));
           return;
         }
 
         const chunks: Buffer[] = [];
         let total = 0;
-        let overflow = false;
         res.on('data', (chunk: Buffer) => {
           total += chunk.length;
           if (total > maxBytes) {
-            overflow = true;
-            res.destroy();
-            reject(new Error('附件超出 6.5MB 自动解析上限'));
+            req.destroy(new Error('附件超出自动解析大小上限'));
             return;
           }
           chunks.push(chunk);
         });
         res.on('end', () => {
-          if (overflow) return;
           const rawBuf = Buffer.concat(chunks);
-          const finalBuf = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
-          resolve({
-            status,
-            finalUrl: targetUrl,
-            buffer: finalBuf,
-            headers: respHeaders,
-            latencyMs: Date.now() - t0,
-          });
+          const buf = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
+          finish(() =>
+            resolve({
+              status,
+              finalUrl: targetUrl,
+              buffer: buf,
+              headers: respHeaders,
+              latencyMs: Date.now() - t0,
+            })
+          );
         });
-        res.on('error', reject);
+        res.on('error', (err) => finish(() => reject(err)));
       }
     );
 
+    const hardTimer = setTimeout(() => {
+      req.destroy(new Error(`附件下载超时 (${timeoutMs}ms)`));
+      finish(() => reject(new Error(`附件下载超时 (${timeoutMs}ms)`)));
+    }, timeoutMs + 500);
+
     req.on('timeout', () => req.destroy(new Error(`附件下载超时 (${timeoutMs}ms)`)));
-    req.on('error', reject);
+    req.on('error', (err) => finish(() => reject(err)));
     req.end();
   });
 }
 
+/**
+ * 下载二进制附件（支持防盗链 Referer 自动切换：原 Referer -> 同源 Origin Referer -> 无 Referer，修复 6 份省市官表 ERR_BLOCKED_BY_CLIENT）
+ */
 export async function smartFetchBinary(
   url: string,
-  opts: { timeoutMs?: number; maxBytes?: number; referer?: string; bypassProxy?: boolean } = {}
+  opts: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    bypassProxy?: boolean;
+    referer?: string;
+    allowLegacyTls?: boolean;
+    allowHttpFallback?: boolean;
+  } = {}
 ): Promise<BinaryFetchResponse> {
   await politeDelay(url);
+  assertPublicHttpUrl(url, false);
   const timeoutMs = opts.timeoutMs ?? 15000;
-  const maxBytes = opts.maxBytes ?? 6_500_000;
+  const maxBytes = opts.maxBytes ?? 12 * 1024 * 1024;
+  const bypass = opts.bypassProxy ?? true;
 
-  if ((opts.bypassProxy === false || autoPreferElectronNet) && electronBinaryFallback) {
-    try {
-      const res = await electronBinaryFallback(url, timeoutMs, maxBytes, opts.referer);
-      if (res.status >= 200 && res.status < 400 && res.buffer.length > 0) return res;
-    } catch {
-      // fall through to direct
+  let sameOriginReferer = '';
+  try {
+    sameOriginReferer = `${new URL(url).origin}/`;
+  } catch {
+    sameOriginReferer = '';
+  }
+
+  const refererOrder: Array<string | undefined> = [];
+  // 跨站聚合链接优先尝试同源 Referer 与无 Referer，避开政府防盗链与 Chromium ERR_BLOCKED_BY_CLIENT
+  if (opts.referer && sameOriginReferer && !opts.referer.startsWith(sameOriginReferer)) {
+    refererOrder.push(sameOriginReferer, undefined, opts.referer);
+  } else {
+    refererOrder.push(opts.referer, sameOriginReferer || undefined, undefined);
+  }
+  const uniqueReferers = refererOrder.filter((v, idx, arr) => arr.indexOf(v) === idx);
+
+  let lastErr: unknown = null;
+
+  for (const ref of uniqueReferers) {
+    // 1. 直连尝试（含白名单 legacy TLS）
+    if (bypass || !electronBinaryFallback) {
+      try {
+        const res = await fetchBinaryDirectRaw(url, {
+          timeoutMs,
+          maxBytes,
+          referer: ref,
+          allowLegacyTls: opts.allowLegacyTls,
+        });
+        if (res.status >= 200 && res.status < 300 && res.buffer.length > 0) {
+          return res;
+        }
+        if (res.status !== 403 && res.status !== 401 && res.status !== 412) {
+          lastErr = new Error(`HTTP ${res.status}`);
+        } else {
+          lastErr = new Error(`HTTP ${res.status}`);
+          continue;
+        }
+      } catch (err) {
+        lastErr = err;
+        // 若允许老站 legacy TLS 兜底，单独试一次
+        if (!opts.allowLegacyTls && isTlsHandshakeError(err) && isKnownGovEduOrgHost(url)) {
+          try {
+            const res = await fetchBinaryDirectRaw(url, {
+              timeoutMs,
+              maxBytes,
+              referer: ref,
+              allowLegacyTls: true,
+            });
+            if (res.status >= 200 && res.status < 300 && res.buffer.length > 0) return res;
+          } catch (e2) {
+            lastErr = e2;
+          }
+        }
+      }
+    }
+
+    // 2. Electron 回退
+    if (electronBinaryFallback) {
+      try {
+        const res = await electronBinaryFallback(url, timeoutMs, maxBytes, ref);
+        if (res.status >= 200 && res.status < 300 && res.buffer.length > 0) {
+          return res;
+        }
+        lastErr = new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        lastErr = err;
+      }
     }
   }
 
+  // 3. 若配置允许 HTTP 回退且 HTTPS 握手断开
+  if (opts.allowHttpFallback && url.startsWith('https://')) {
+    const httpUrl = url.replace(/^https:\/\//i, 'http://');
+    try {
+      const res = await fetchBinaryDirectRaw(httpUrl, { timeoutMs, maxBytes, referer: undefined });
+      if (res.status >= 200 && res.status < 300 && res.buffer.length > 0) return res;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '附件下载失败'));
+}
+
+function isTlsHandshakeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /TLS|SSL|EPROTO|CERT|UNABLE_TO_VERIFY|SELF_SIGNED|HANDSHAKE|socket disconnected before secure/i.test(msg);
+}
+
+function isRetryableNetError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /ECONNRESET|ETIMEDOUT|socket hang up|EAI_AGAIN/i.test(msg);
+}
+
+function isKnownGovEduOrgHost(urlStr: string): boolean {
   try {
-    const res = await fetchBinaryDirectRaw(url, timeoutMs, maxBytes, opts.referer);
-    if (res.status >= 200 && res.status < 400) return res;
-    if ((res.status === 403 || res.status === 502 || res.status === 503) && electronBinaryFallback) {
-      try {
-        const fb = await electronBinaryFallback(url, timeoutMs, maxBytes, opts.referer);
-        if (fb.status >= 200 && fb.status < 400) return fb;
-      } catch {
-        // keep original
-      }
-    }
-    return res;
-  } catch (err) {
-    if (electronBinaryFallback) {
-      return electronBinaryFallback(url, timeoutMs, maxBytes, opts.referer);
-    }
-    throw err;
+    const h = new URL(urlStr).hostname.toLowerCase();
+    return h.endsWith('.gov.cn') || h.endsWith('.edu.cn') || h.endsWith('.org.cn');
+  } catch {
+    return false;
   }
 }
 
 /**
- * 智能抗断连请求：
- * 1. 礼貌单站限速
- * 2. 普通国内宽带走 Node 直连；若检测到本机代理/TUN 导致直连频繁断连，自动切用 Electron 原生 net.request
+ * 智能拉取网页（按 host 隔离学习 + 严格默认 TLS + 仅白名单/gov.cn/edu.cn 老站允许 legacy TLS 与 HTTP 降级 + 502/503 指数退避重试）
  */
 export async function smartFetch(url: string, opts: FetchOptions = {}): Promise<FetchResponse> {
   await politeDelay(url);
-  const timeoutMs = opts.timeoutMs ?? 8000;
+  assertPublicHttpUrl(url, false);
 
-  // 若显式要求遵循系统代理，或本机已自动学习到 Electron 原生网络更稳，则直接走 Electron net.request
-  if ((opts.bypassProxy === false || autoPreferElectronNet) && electronNetFallback) {
+  const timeoutMs = opts.timeoutMs ?? 10000;
+  const bypass = opts.bypassProxy ?? true;
+  const hint = getHostHint(url);
+  const effectiveLegacyTls = Boolean(opts.allowLegacyTls || hint?.useLegacyTls);
+  const allowHttpDowngrade = Boolean(opts.allowHttpFallback || hint?.useHttpDowngrade);
+
+  const tryDirectWithRetry = async (targetUrl: string, legacyTls: boolean): Promise<FetchResponse> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetchDirectRaw(targetUrl, {
+          ...opts,
+          timeoutMs,
+          allowLegacyTls: legacyTls,
+        });
+        if ((res.status === 502 || res.status === 503 || res.status === 429) && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0 && isRetryableNetError(err)) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  };
+
+  // 如果之前学习到该 host 需 HTTP 降级且允许降级，直接使用 http
+  if (allowHttpDowngrade && hint?.useHttpDowngrade && url.startsWith('https://')) {
+    const httpUrl = url.replace(/^https:\/\//i, 'http://');
+    try {
+      const res = await tryDirectWithRetry(httpUrl, false);
+      if (res.status >= 200 && res.status < 400 && res.body.length > 0) return res;
+    } catch {
+      // fall through
+    }
+  }
+
+  // 若 host 学习为需 Electron 代理通道，先走 Electron
+  if (hint?.preferElectron && electronNetFallback) {
     try {
       const res = await electronNetFallback(url, timeoutMs);
-      if (res.status >= 200 && res.status < 400) return res;
-      if (res.status >= 400 && res.status !== 502 && res.status !== 503) return res;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/abort|timeout|超时/i.test(msg)) throw e;
+      if (res.status >= 200 && res.status < 400 && res.body.length > 0) return res;
+    } catch {
+      // fall back to direct
     }
   }
 
-  try {
-    const res = await fetchDirectRaw(url, { ...opts, timeoutMs: Math.min(timeoutMs, 6500) });
-    if (res.status >= 200 && res.status < 400) {
-      consecutiveDirectResets = 0;
+  let directErr: unknown = null;
+  if (bypass || !electronNetFallback) {
+    try {
+      const res = await tryDirectWithRetry(url, effectiveLegacyTls);
+      if (res.status >= 200 && res.status < 400 && res.body.length > 0) {
+        return res;
+      }
+      // 412/403/502 时若有 Electron 回退尝试一次
+      if (electronNetFallback && (res.status === 502 || res.status === 503 || res.status === 403)) {
+        try {
+          const fb = await electronNetFallback(url, timeoutMs);
+          if (fb.status >= 200 && fb.status < 400 && fb.body.length > 0) {
+            setHostHint(url, { preferElectron: true });
+            return fb;
+          }
+        } catch {
+          // ignore
+        }
+      }
       return res;
-    }
-    if ((res.status === 502 || res.status === 503 || res.status === 403) && electronNetFallback) {
-      try {
-        const fallback = await electronNetFallback(url, Math.min(timeoutMs, 6500));
-        if (fallback.status >= 200 && fallback.status < 400) return fallback;
-      } catch {
-        // keep original
+    } catch (err) {
+      directErr = err;
+
+      // 针对白名单源或山东老旧 .gov.cn/.edu.cn TLS 握手错误：尝试 legacy HTTPS agent（不降级全局默认！）
+      if (
+        url.startsWith('https://') &&
+        isTlsHandshakeError(err) &&
+        !effectiveLegacyTls &&
+        (opts.allowLegacyTls || isKnownGovEduOrgHost(url))
+      ) {
+        try {
+          const legRes = await tryDirectWithRetry(url, true);
+          if (legRes.status >= 200 && legRes.status < 400 && legRes.body.length > 0) {
+            setHostHint(url, { useLegacyTls: true });
+            return legRes;
+          }
+        } catch (legErr) {
+          directErr = legErr;
+        }
+      }
+
+      // 仅对显式允许 http 回退的白名单源（如已实测仅支持 HTTP 的高校/医院官网）在 TLS 失败后回退 http://
+      if (url.startsWith('https://') && isTlsHandshakeError(directErr) && allowHttpDowngrade) {
+        try {
+          const httpRes = await tryDirectWithRetry(url.replace(/^https:\/\//i, 'http://'), false);
+          if (httpRes.status >= 200 && httpRes.status < 400 && httpRes.body.length > 0) {
+            setHostHint(url, { useHttpDowngrade: true });
+            return httpRes;
+          }
+        } catch {
+          // ignore
+        }
       }
     }
-    return res;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isTimeout = /超时|timeout|abort/i.test(msg);
-    if (!isTimeout) {
-      consecutiveDirectResets += 1;
-      if (consecutiveDirectResets >= 3 && electronNetFallback) {
-        autoPreferElectronNet = true;
-      }
-    }
-    // 仅对连接拒绝/TLS重置快速回退一次 Electron 原生网络栈
-    if (!isTimeout && electronNetFallback) {
-      try {
-        return await electronNetFallback(url, Math.min(timeoutMs, 6500));
-      } catch {
-        // continue
-      }
-    }
-    if (!isTimeout && url.startsWith('http://')) {
-      try {
-        return await fetchDirectRaw(url.replace(/^http:\/\//, 'https://'), {
-          ...opts,
-          timeoutMs: Math.min(timeoutMs, 5000),
-        });
-      } catch {
-        // ignore
-      }
-    }
-    throw err;
   }
+
+  // Electron 回退
+  if (electronNetFallback) {
+    try {
+      const res = await electronNetFallback(url, timeoutMs);
+      if (res.status >= 200 && res.status < 400 && res.body.length > 0) {
+        setHostHint(url, { preferElectron: true });
+        return res;
+      }
+      // http -> https 升级重试
+      if (url.startsWith('http://')) {
+        const httpsUrl = url.replace(/^http:\/\//i, 'https://');
+        try {
+          const upRes = await tryDirectWithRetry(httpsUrl, effectiveLegacyTls);
+          if (upRes.status >= 200 && upRes.status < 400 && upRes.body.length > 0) return upRes;
+        } catch {
+          // ignore
+        }
+      }
+      return res;
+    } catch (eErr) {
+      if (url.startsWith('http://')) {
+        const httpsUrl = url.replace(/^http:\/\//i, 'https://');
+        try {
+          const upRes = await tryDirectWithRetry(httpsUrl, effectiveLegacyTls);
+          if (upRes.status >= 200 && upRes.status < 400 && upRes.body.length > 0) return upRes;
+        } catch {
+          // ignore
+        }
+      }
+      throw directErr || eErr;
+    }
+  }
+
+  if (url.startsWith('http://')) {
+    const httpsUrl = url.replace(/^http:\/\//i, 'https://');
+    try {
+      const upRes = await tryDirectWithRetry(httpsUrl, effectiveLegacyTls);
+      if (upRes.status >= 200 && upRes.status < 400 && upRes.body.length > 0) return upRes;
+    } catch {
+      // ignore
+    }
+  }
+
+  throw directErr || new Error(`请求失败: ${url}`);
 }
 
-export async function renderSpaPage(url: string, timeoutMs = 15000): Promise<FetchResponse> {
-  await politeDelay(url);
-  if (browserRenderer) {
-    return browserRenderer(url, timeoutMs);
+export async function renderSpaPage(
+  url: string,
+  timeoutMs = 15000,
+  allowInsecureCert = false
+): Promise<FetchResponse> {
+  assertPublicHttpUrl(url, false);
+  if (electronSpaRenderer) {
+    return electronSpaRenderer(url, timeoutMs, allowInsecureCert);
   }
-  return smartFetch(url, { timeoutMs });
+  return smartFetch(url, { timeoutMs, bypassProxy: true });
 }

@@ -1,7 +1,7 @@
 {
   "name": "sd-bianzhi-radar",
   "productName": "齐鲁编制雷达",
-  "version": "1.2.2",
+  "version": "2.0.0",
   "description": "全山东在报公务员、事业编、控制总量备案制、人才引进及央国企招聘公告单机雷达（支持规则库、轻量代码包与底座三层热更新）",
   "main": "dist-electron/main/index.js",
   "author": "histurelinker",
@@ -25,10 +25,11 @@
   "dependencies": {
     "cheerio": "^1.0.0",
     "iconv-lite": "^0.6.3",
-    "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^5.4.149",
     "sql.js": "^1.12.0",
     "word-extractor": "^1.0.4",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "yauzl": "^2.10.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.14",
@@ -36,9 +37,10 @@
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@types/sql.js": "^1.4.9",
+    "@types/yauzl": "^2.10.3",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^35.1.5",
-    "electron-builder": "^26.0.12",
+    "electron": "45.6.2",
+    "electron-builder": "^26.18.0",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

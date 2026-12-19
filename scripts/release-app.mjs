@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -11,6 +12,7 @@ const REPO = 'histurelinker/sd-bianzhi-radar';
 const args = process.argv.slice(2);
 const noPush = args.includes('--no-push');
 const skipBuild = args.includes('--skip-build');
+const skipTests = args.includes('--skip-tests');
 const rolloutAll = !args.includes('--canary');
 const forceUpdate = args.includes('--force');
 const withPortable = args.includes('--with-portable');
@@ -18,12 +20,66 @@ let includeFullInstaller = args.includes('--full-installer');
 const changelog =
   args.filter((a) => !a.startsWith('--')).join(' ').trim() || '功能升级与全山东采集规则优化';
 
+function resolveNpmCliJs() {
+  const candidates = [
+    process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function runNpm(npmArgs) {
+  const npmCli = resolveNpmCliJs();
+  if (npmCli) {
+    execFileSync(process.execPath, [npmCli, ...npmArgs], { cwd: ROOT, stdio: 'inherit' });
+    return;
+  }
+  // 兜底：无 shell 字符串拼接，仅使用受控固定参数数组
+  const bin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  execFileSync(bin, npmArgs, { cwd: ROOT, stdio: 'inherit', shell: process.platform === 'win32' });
+}
+
+function runGit(gitArgs, capture = false) {
+  return execFileSync('git', gitArgs, {
+    cwd: ROOT,
+    stdio: capture ? 'pipe' : 'inherit',
+    encoding: 'utf-8',
+  });
+}
+
+function runGh(ghArgs, quiet = false) {
+  return execFileSync('gh', ghArgs, {
+    cwd: ROOT,
+    stdio: quiet ? 'ignore' : 'inherit',
+    encoding: 'utf-8',
+  });
+}
+
+function loadPrivateKeyPem() {
+  const keyPath =
+    process.env.QILU_SIGNING_KEY_PATH?.trim() ||
+    path.join(os.homedir(), '.qilu-radar-release', 'ed25519-private.pem');
+  if (!fs.existsSync(keyPath)) {
+    throw new Error(`未找到离线 Ed25519 签名私钥：${keyPath}`);
+  }
+  return fs.readFileSync(keyPath, 'utf-8');
+}
+
 const pkgPath = path.join(ROOT, 'package.json');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
 const version = pkg.version;
+if (!/^\d+\.\d+\.\d+$/.test(version)) {
+  throw new Error(`package.json 版本号必须为严格三段 semver：${version}`);
+}
 
 const manifestPath = path.join(ROOT, 'updates', 'app-manifest.json');
+const rulesManifestPath = path.join(ROOT, 'updates', 'rules-manifest.json');
 let prevManifest = null;
+let prevRulesManifest = null;
 if (fs.existsSync(manifestPath)) {
   try {
     prevManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
@@ -31,25 +87,37 @@ if (fs.existsSync(manifestPath)) {
     prevManifest = null;
   }
 }
-
-// 1. 先编译业务代码（轻量模式只需 ~3 秒；完整安装包模式随后再打包 NSIS）
-if (!skipBuild) {
-  if (includeFullInstaller) {
-    console.log(`正在编译并打包 齐鲁编制雷达 v${version} 瘦身版 Windows 安装包...`);
-    execSync(withPortable ? 'npm.cmd run dist:win:all' : 'npm.cmd run dist:win', {
-      cwd: ROOT,
-      stdio: 'inherit',
-    });
-  } else {
-    console.log(`正在极速编译 齐鲁编制雷达 v${version} 轻量热更代码包...`);
-    execSync('npm.cmd run build', { cwd: ROOT, stdio: 'inherit' });
+if (fs.existsSync(rulesManifestPath)) {
+  try {
+    prevRulesManifest = JSON.parse(fs.readFileSync(rulesManifestPath, 'utf-8'));
+  } catch {
+    prevRulesManifest = null;
   }
 }
 
-// 2. 使用编译好的 hot-app-manager 打包约 0.3~0.5 MB 轻量代码热更包 (.json.gz)
+// 0. 强制单测门禁（防未过测代码推出去）
+if (!skipTests) {
+  console.log('正在执行发版前单元测试门禁...');
+  runNpm(['test']);
+}
+
+// 1. 先编译业务代码（轻量模式 ~3 秒；完整安装包模式打 NSIS）
+if (!skipBuild) {
+  if (includeFullInstaller) {
+    console.log(`正在编译并打包 齐鲁编制雷达 v${version} Windows 完整安装包...`);
+    runNpm(['run', withPortable ? 'dist:win:all' : 'dist:win']);
+  } else {
+    console.log(`正在编译 齐鲁编制雷达 v${version} 轻量热更代码包...`);
+    runNpm(['run', 'build']);
+  }
+}
+
+// 2. 加载编译后的热更模块与 Ed25519 签名模块
 const hotManagerJs = path.join(ROOT, 'dist-electron', 'main', 'updater', 'hot-app-manager.js');
+const cryptoJs = path.join(ROOT, 'dist-electron', 'shared', 'update-crypto.js');
 const hotManagerMod = await import(pathToFileURL(hotManagerJs).href);
-const runtimeCompat = hotManagerMod.RUNTIME_COMPAT_VERSION || 1;
+const cryptoMod = await import(pathToFileURL(cryptoJs).href);
+const runtimeCompat = hotManagerMod.RUNTIME_COMPAT_VERSION || 2;
 
 // 若历史清单缺少兼容底座安装包信息或底座代号变更，自动补打完整安装包
 if (
@@ -61,10 +129,7 @@ if (
   console.log('检测到尚无当前底座的完整安装包记录或底座代号已变更，自动切换为完整安装包 + 轻量热更包双发布...');
   includeFullInstaller = true;
   if (!skipBuild) {
-    execSync(withPortable ? 'npm.cmd run dist:win:all' : 'npm.cmd run dist:win', {
-      cwd: ROOT,
-      stdio: 'inherit',
-    });
+    runNpm(['run', withPortable ? 'dist:win:all' : 'dist:win']);
   }
 }
 
@@ -79,7 +144,7 @@ console.log(
   `已生成轻量热更包: ${patchFileName} (${(patchResult.buffer.length / 1024).toFixed(1)} KB, 共 ${patchResult.fileCount} 个文件, sha256=${patchResult.sha256.slice(0, 12)})`
 );
 
-// 3. 整理完整安装包元数据（完整模式读取刚编的 Setup.exe；轻量模式沿用最近一版兼容底座安装包）
+// 3. 整理完整安装包元数据
 let installerFileName = prevManifest?.installerFileName || '';
 let installerSha256 = prevManifest?.sha256 || '';
 let installerSizeBytes = prevManifest?.sizeBytes || 0;
@@ -108,11 +173,15 @@ if (includeFullInstaller) {
   installerTag = `v${version}`;
   installerVersion = version;
   console.log(
-    `已生成瘦身完整安装包: ${nsisFile} (${(stat.size / 1048576).toFixed(1)} MB, sha256=${installerSha256.slice(0, 12)})`
+    `已生成完整安装包: ${nsisFile} (${(stat.size / 1048576).toFixed(1)} MB, sha256=${installerSha256.slice(0, 12)})`
   );
 }
 
-const appManifest = {
+const privateKeyPem = loadPrivateKeyPem();
+const nextAppSeq = (Number(prevManifest?.sequence) || 0) + 1;
+const unsignedAppManifest = {
+  manifestVersion: 2,
+  sequence: nextAppSeq,
   version,
   publishedAt: new Date().toISOString(),
   changelog,
@@ -134,136 +203,173 @@ const appManifest = {
   rolloutAll,
   forceUpdate,
 };
+const appSignature = cryptoMod.signManifestObject(
+  'app_manifest',
+  unsignedAppManifest,
+  privateKeyPem,
+  cryptoMod.ACTIVE_SIGNING_KEY_ID
+);
+const appManifest = { ...unsignedAppManifest, signature: appSignature };
+const appVerify = cryptoMod.verifySignedManifest(appManifest, 'app_manifest', nextAppSeq);
+if (!appVerify.valid) {
+  throw new Error(`自检 app-manifest 验签失败：${appVerify.reason}`);
+}
 
 fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
 fs.writeFileSync(manifestPath, JSON.stringify(appManifest, null, 2), 'utf-8');
 console.log(
-  `已更新 updates/app-manifest.json: v${version}, 模式=${includeFullInstaller ? '完整安装包+轻量热更' : '极速轻量热更'}, 轻量包=${(patchResult.buffer.length / 1024).toFixed(1)} KB, 全量推送=${rolloutAll}, 强提醒=${forceUpdate}`
+  `已生成并签名 updates/app-manifest.json: v${version} (seq=${nextAppSeq}, keyId=${appSignature.keyId})`
 );
 
-// 4. 同步生成规则库清单
+// 4. 同步生成并签名规则库清单
 const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
 const bundleRaw = fs.readFileSync(bundlePath, 'utf-8');
 const bundle = JSON.parse(bundleRaw);
 const rulesSha = crypto.createHash('sha256').update(bundleRaw, 'utf-8').digest('hex');
-fs.writeFileSync(
-  path.join(ROOT, 'updates', 'rules-manifest.json'),
-  JSON.stringify(
-    {
-      version: bundle.version,
-      updatedAt: bundle.updatedAt,
-      changelog: bundle.changelog,
-      minAppVersion: bundle.minAppVersion || '1.0.0',
-      sourceCount: bundle.sources.length,
-      sha256: rulesSha,
-      bundlePath: 'resources/rules-bundle.json',
-      rolloutAll,
-      forceUpdate,
-    },
-    null,
-    2
-  ),
-  'utf-8'
+const nextRulesSeq = (Number(prevRulesManifest?.sequence) || 0) + 1;
+const unsignedRulesManifest = {
+  manifestVersion: 2,
+  sequence: nextRulesSeq,
+  version: bundle.version,
+  updatedAt: bundle.updatedAt,
+  changelog: bundle.changelog,
+  minAppVersion: bundle.minAppVersion || '2.0.0',
+  sourceCount: bundle.sources.length,
+  sha256: rulesSha,
+  bundlePath: 'resources/rules-bundle.json',
+  rolloutAll,
+  forceUpdate,
+};
+const rulesSignature = cryptoMod.signManifestObject(
+  'rules_manifest',
+  unsignedRulesManifest,
+  privateKeyPem,
+  cryptoMod.ACTIVE_SIGNING_KEY_ID
 );
+const rulesManifest = { ...unsignedRulesManifest, signature: rulesSignature };
+const rulesVerify = cryptoMod.verifySignedManifest(rulesManifest, 'rules_manifest', nextRulesSeq);
+if (!rulesVerify.valid) {
+  throw new Error(`自检 rules-manifest 验签失败：${rulesVerify.reason}`);
+}
+fs.writeFileSync(rulesManifestPath, JSON.stringify(rulesManifest, null, 2), 'utf-8');
 
-async function purgeAndVerifyLegacyJsDelivr(expectedVersion) {
+// 5. 清理历史过旧 release 产物（始终保留当前有效清单引用的底座安装包 + 最近 2 个版本）
+function pruneOldReleaseArtifacts() {
+  const keepNames = new Set([installerFileName, `${installerFileName}.blockmap`, patchFileName]);
+  const allFiles = fs
+    .readdirSync(releaseDir, { withFileTypes: true })
+    .filter((e) => e.isFile() && /\.(exe|blockmap|gz)$/i.test(e.name))
+    .map((e) => ({ name: e.name, mtime: fs.statSync(path.join(releaseDir, e.name)).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime);
+  // 额外保留最近 2 个 Setup 与 3 个 Patch
+  let keptSetups = 0;
+  let keptPatches = 0;
+  for (const f of allFiles) {
+    if (f.name.includes('-Setup-') && f.name.endsWith('.exe') && keptSetups < 2) {
+      keepNames.add(f.name);
+      keepNames.add(`${f.name}.blockmap`);
+      keptSetups += 1;
+    } else if (f.name.includes('-Patch-') && f.name.endsWith('.json.gz') && keptPatches < 3) {
+      keepNames.add(f.name);
+      keptPatches += 1;
+    }
+  }
+  for (const f of allFiles) {
+    if (!keepNames.has(f.name)) {
+      try {
+        fs.unlinkSync(path.join(releaseDir, f.name));
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+pruneOldReleaseArtifacts();
+
+async function purgeLegacyJsDelivr() {
   const targets = [
     'updates/app-manifest.json',
     'updates/rules-manifest.json',
     'resources/rules-bundle.json',
   ];
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    for (const rel of targets) {
-      const purgeUrl = `https://purge.jsdelivr.net/gh/${REPO}@main/${rel}`;
-      try {
-        await fetch(purgeUrl, { signal: AbortSignal.timeout(8000) });
-      } catch {
-        try {
-          execSync(`curl.exe -sS -m 10 "${purgeUrl}" -o NUL`, { cwd: ROOT, stdio: 'ignore' });
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    await new Promise((r) => setTimeout(r, 1500));
+  for (const rel of targets) {
     try {
-      const checkRes = await fetch(
-        `https://cdn.jsdelivr.net/gh/${REPO}@main/updates/app-manifest.json`,
-        { signal: AbortSignal.timeout(8000) }
-      );
-      if (checkRes.ok) {
-        const j = await checkRes.json();
-        if (j?.version === expectedVersion) {
-          console.log(`legacy CDN (cdn.jsdelivr.net) 缓存刷新校验通过: v${j.version}`);
-          return;
-        }
-        console.log(
-          `第 ${attempt}/3 次校验 cdn.jsdelivr.net 仍为 v${j?.version || '?'}，重试刷新中...`
-        );
-      }
+      await fetch(`https://purge.jsdelivr.net/gh/${REPO}@main/${rel}`, {
+        signal: AbortSignal.timeout(8000),
+      });
     } catch {
-      // ignore probe failure
+      // ignore
     }
   }
-  console.log(
-    `提示：新版客户端已完全绕过 jsDelivr 实时拉取 v${expectedVersion}；jsDelivr 边缘节点稍后会自动同步。`
-  );
 }
 
 if (!noPush) {
-  const dirtySrc = execSync('git status --porcelain -- src electron-builder.yml', {
-    cwd: ROOT,
-    encoding: 'utf-8',
-  }).trim();
-  if (dirtySrc) {
+  const dirtyFiles = runGit(
+    ['status', '--porcelain', '--', 'src', 'scripts', 'build', 'electron-builder.yml', 'vite.config.ts'],
+    true
+  ).trim();
+  if (dirtyFiles) {
     throw new Error(
-      `检测到 src/ 或打包配置有未提交修改，请先 git commit 源码后再执行正式发版，避免发布包与 GitHub 源码不一致：\n${dirtySrc}`
+      `检测到源码或构建配置有未提交修改，请先 git commit 再正式发版，防止产物与源码不一致：\n${dirtyFiles}`
     );
   }
-  execSync(
-    'git add updates/app-manifest.json updates/rules-manifest.json package.json resources/rules-bundle.json',
-    {
-      cwd: ROOT,
-      stdio: 'inherit',
-    }
-  );
-  try {
-    execSync(`git commit -m "release: v${version} ${changelog.replace(/"/g, '')}"`, {
-      cwd: ROOT,
-      stdio: 'inherit',
-    });
-  } catch {
-    console.log('无新 git 变更需要提交，继续上传 Release 资产...');
-  }
-  execSync('git push origin main', { cwd: ROOT, stdio: 'inherit' });
 
-  const uploadArgs = [patchPath, manifestPath];
-  if (includeFullInstaller && nsisPath) uploadArgs.push(nsisPath);
-  if (includeFullInstaller && portablePath) uploadArgs.push(portablePath);
-
+  // M05 铁律：先上传并校验 Release 资产，再推送已签名清单到 main（杜绝资产未上传清单已 404）
   const tag = `v${version}`;
+  const uploadFiles = [patchPath, manifestPath];
+  if (includeFullInstaller && nsisPath) uploadFiles.push(nsisPath);
+  if (includeFullInstaller && portablePath) uploadFiles.push(portablePath);
+
+  let releaseExists = true;
   try {
-    execSync(`gh release view ${tag}`, { cwd: ROOT, stdio: 'ignore' });
+    runGh(['release', 'view', tag], true);
   } catch {
-    const prereleaseFlag = rolloutAll ? '' : ' --prerelease';
-    execSync(
-      `gh release create ${tag}${prereleaseFlag} --title "齐鲁编制雷达 ${tag}" --notes "${changelog.replace(/"/g, '\\"')}"`,
-      { cwd: ROOT, stdio: 'inherit' }
-    );
+    releaseExists = false;
+  }
+  if (!releaseExists) {
+    const createArgs = [
+      'release',
+      'create',
+      tag,
+      ...(rolloutAll ? [] : ['--prerelease']),
+      '--title',
+      `齐鲁编制雷达 ${tag}`,
+      '--notes',
+      changelog,
+    ];
+    runGh(createArgs);
   }
 
-  for (const filePath of uploadArgs) {
-    const fileName = path.basename(filePath);
-    console.log(`正在上传 ${fileName}...`);
-    execSync(`gh release upload ${tag} "${filePath}" --clobber`, {
-      cwd: ROOT,
-      stdio: 'inherit',
-    });
+  for (const filePath of uploadFiles) {
+    console.log(`正在上传 Release 资产: ${path.basename(filePath)}...`);
+    runGh(['release', 'upload', tag, filePath, '--clobber']);
   }
 
-  await purgeAndVerifyLegacyJsDelivr(version);
+  // 校验资产已在 GitHub Releases 可见
+  runGh(['release', 'view', tag], true);
+
+  // 再提交并推送签名清单至 main
+  runGit([
+    'add',
+    'updates/app-manifest.json',
+    'updates/rules-manifest.json',
+    'package.json',
+    'resources/rules-bundle.json',
+  ]);
+  let hasStagedDiff = false;
+  try {
+    execFileSync('git', ['diff', '--cached', '--quiet'], { cwd: ROOT });
+    hasStagedDiff = false;
+  } catch {
+    hasStagedDiff = true;
+  }
+  if (hasStagedDiff) {
+    runGit(['commit', '-m', `release: v${version} ${changelog}`]);
+  }
+  runGit(['push', 'origin', 'main']);
+
+  await purgeLegacyJsDelivr();
   console.log(
-    `发布完成！已安装 v1.2.0+ 的设备将在后台自动预下 ${(patchResult.buffer.length / 1024).toFixed(1)} KB 轻量包并提示 1 秒重启升至 v${version}。`
+    `发布完成！已先验证 Release 资产再推送 Ed25519 签名清单 (v${version}, seq=${nextAppSeq})。`
   );
 }

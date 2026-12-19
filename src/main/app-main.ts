@@ -1,25 +1,35 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
+  nativeImage,
   net,
   Notification,
+  powerMonitor,
+  safeStorage,
+  session,
   shell,
+  Tray,
 } from 'electron';
 import {
   AnnouncementFilter,
   AppSettings,
   AppUpdateInfo,
+  ApplicationStage,
   CandidateProfile,
+  ExamSchedule,
+  PositionRow,
   PublishAppOptions,
   PublishRulesOptions,
   RulesUpdateInfo,
+  SessionMode,
   SourceConfig,
+  UiPreferences,
 } from '../shared/types';
 import { evaluateAnnouncementFit, hasConfiguredProfile } from '../shared/matcher';
 import { CrawlEngine } from './crawler/engine';
@@ -29,74 +39,320 @@ import {
   FetchResponse,
   registerElectronNetworkHooks,
 } from './crawler/http-client';
+import { RollingLogger } from './logger';
+import { testAiConnection } from './parser/ai-enhancer';
+import { probeLocalOcrCapability, registerOcrScriptPath } from './parser/local-ocr';
+import { registerAttachmentWorkerPaths } from './parser/worker-client';
+import { ReminderService } from './reminder-service';
 import { RulesManager } from './rules-manager';
-import { RadarDatabase } from './storage/db';
-import { HotAppManager, RUNTIME_COMPAT_VERSION } from './updater/hot-app-manager';
+import { assertPublicHttpUrl, parseSafeExternalUrl } from './security/net-guard';
+import { RadarDatabase, SecretCryptoAdapter } from './storage/db';
+import { HotAppBootTarget, HotAppManager, RUNTIME_COMPAT_VERSION } from './updater/hot-app-manager';
 import { HotUpdater } from './updater/hot-updater';
 
 export interface RuntimeLaunchContext {
+  bootId: string;
+  bootPhase: HotAppBootTarget['bootPhase'];
+  isTrial: boolean;
+  safeModeReason?: string;
   effectiveAppVersion: string;
   builtinAppVersion: string;
   runtimeCompat: number;
   isHotLoaded: boolean;
   appCodeRoot: string;
+  shellAppPath: string;
+  baseNodeModulesPath: string;
+  workerScriptPath: string;
+  ocrScriptPath: string;
+  pdfjsResourcesDir: string;
   preloadPath: string;
   rendererIndexHtml: string;
   builtinRulesPath: string;
+  shellBuiltinRulesPath: string;
   sqlWasmPath: string;
   userDataDir: string;
   isSmokeTest: boolean;
   isLiveCrawlTest: boolean;
   isStressTest: boolean;
   hotAppManager: HotAppManager;
-  confirmBootHealthy: () => void;
+  confirmBootHealthy: (receivedBootId?: string) => boolean;
+  markNormalShutdown: () => void;
+  reportAsyncBootFailureAndRollback: (reason: string) => boolean;
+}
+
+function createElectronSecretCrypto(): SecretCryptoAdapter {
+  return {
+    isAvailable(): boolean {
+      try {
+        return safeStorage.isEncryptionAvailable();
+      } catch {
+        return false;
+      }
+    },
+    encrypt(plain: string): string {
+      if (!plain) return '';
+      try {
+        if (safeStorage.isEncryptionAvailable()) {
+          return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+        }
+      } catch {
+        // fallback below
+      }
+      return `b64:${Buffer.from(plain, 'utf-8').toString('base64')}`;
+    },
+    decrypt(encoded: string): string {
+      if (!encoded) return '';
+      if (encoded.startsWith('dpapi:')) {
+        try {
+          if (safeStorage.isEncryptionAvailable()) {
+            return safeStorage.decryptString(Buffer.from(encoded.slice(6), 'base64'));
+          }
+        } catch {
+          return '';
+        }
+      }
+      if (encoded.startsWith('b64:')) {
+        try {
+          return Buffer.from(encoded.slice(4), 'base64').toString('utf-8');
+        } catch {
+          return '';
+        }
+      }
+      return encoded;
+    },
+  };
 }
 
 export function startRadarApp(ctx: RuntimeLaunchContext): void {
   const IS_SMOKE_TEST = ctx.isSmokeTest;
   const IS_LIVE_CRAWL_TEST = ctx.isLiveCrawlTest;
   const IS_STRESS_TEST = ctx.isStressTest;
+  const STARTED_HIDDEN_TO_TRAY = process.argv.includes('--hidden-to-tray');
 
-  // 全局主进程防崩溃兜底：个别政府/医院网站返回畸形响应头或断连时，只记录日志，绝不弹红叉报错窗中断使用
-  let uncaughtCount = 0;
-  function logRuntimeError(tag: string, err: unknown): void {
-    uncaughtCount += 1;
-    const msg = err instanceof Error ? err.stack || err.message : String(err);
-    try {
-      const logPath = path.join(ctx.userDataDir, 'runtime-errors.log');
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${tag}] ${msg}\n`, 'utf-8');
-    } catch {
-      // ignore logging failure
-    }
-  }
+  const logger = new RollingLogger(ctx.userDataDir, 'runtime.log');
 
   process.on('uncaughtException', (err) => {
-    logRuntimeError('uncaughtException', err);
+    logger.error('uncaughtException', err);
   });
 
   process.on('unhandledRejection', (reason) => {
-    logRuntimeError('unhandledRejection', reason);
+    logger.error('unhandledRejection', reason);
   });
 
+  // 注册隔离附件解析子进程与 Windows 本地免费 OCR 路径
+  registerAttachmentWorkerPaths({
+    workerScriptPath: ctx.workerScriptPath,
+    baseNodeModulesPath: ctx.baseNodeModulesPath,
+    pdfjsMjsPath: path.join(ctx.pdfjsResourcesDir, 'legacy', 'build', 'pdf.mjs'),
+    pdfCmapsDir: path.join(ctx.pdfjsResourcesDir, 'cmaps'),
+    pdfStandardFontsDir: path.join(ctx.pdfjsResourcesDir, 'standard_fonts'),
+  });
+  registerOcrScriptPath(ctx.ocrScriptPath);
+
   let isQuitting = false;
+  let shutdownPromise: Promise<void> | null = null;
+  let bootConfirmed = false;
   let mainWindow: BrowserWindow | null = null;
+  let tray: Tray | null = null;
   let db!: RadarDatabase;
   let rulesManager!: RulesManager;
   let crawler!: CrawlEngine;
   let updater!: HotUpdater;
-  let autoCrawlTimer: NodeJS.Timeout | null = null;
+  let reminderService!: ReminderService;
+
+  let fastCrawlTimer: NodeJS.Timeout | null = null;
+  let fullCrawlTimer: NodeJS.Timeout | null = null;
   let autoUpdateTimer: NodeJS.Timeout | null = null;
+  let reminderTimer: NodeJS.Timeout | null = null;
+  let statusRecalcTimer: NodeJS.Timeout | null = null;
+  let renderWatchdogTimer: NodeJS.Timeout | null = null;
+  let windowBoundsTimer: NodeJS.Timeout | null = null;
+  let lastUpdateCheckAt = 0;
+
+  const activeSpaWindows = new Set<BrowserWindow>();
+  let spaInFlight = 0;
+  const spaWaitQueue: Array<() => void> = [];
+
+  async function acquireSpaSlot(): Promise<void> {
+    if (spaInFlight < 2) {
+      spaInFlight += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => spaWaitQueue.push(resolve));
+    spaInFlight += 1;
+  }
+
+  function releaseSpaSlot(): void {
+    spaInFlight = Math.max(0, spaInFlight - 1);
+    const next = spaWaitQueue.shift();
+    if (next) next();
+  }
+
+  function clearAllTimers(): void {
+    if (fastCrawlTimer) clearInterval(fastCrawlTimer);
+    if (fullCrawlTimer) clearInterval(fullCrawlTimer);
+    if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+    if (reminderTimer) clearInterval(reminderTimer);
+    if (statusRecalcTimer) clearInterval(statusRecalcTimer);
+    if (renderWatchdogTimer) clearTimeout(renderWatchdogTimer);
+    if (windowBoundsTimer) clearTimeout(windowBoundsTimer);
+    fastCrawlTimer = null;
+    fullCrawlTimer = null;
+    autoUpdateTimer = null;
+    reminderTimer = null;
+    statusRecalcTimer = null;
+    renderWatchdogTimer = null;
+    windowBoundsTimer = null;
+  }
 
   /**
-   * 注册 Electron Chromium 原生 net.request 回退与隐身 SPA 动态页面渲染器。
-   * 重要：严禁使用 Electron net.fetch！因为部分国内政府/医院官网的响应头包含未编码中文字符（如左引号“ / 8220），
-   * 会触发 Undici Headers.set ByteString 未捕获异常；改用 net.request 原生流完全免疫此类畸形响应头并支持 GBK 自动解码。
+   * 统一优雅关闭流程（覆盖热更重启、安装包启动、托盘彻底退出、before-quit 与 Windows 关机 B05）
+   */
+  async function gracefulShutdown(): Promise<void> {
+    if (shutdownPromise) return shutdownPromise;
+    isQuitting = true;
+    shutdownPromise = (async () => {
+      clearAllTimers();
+      try {
+        if (crawler) {
+          await Promise.race([
+            crawler.waitForIdle(),
+            new Promise((r) => setTimeout(r, 2500)),
+          ]);
+        }
+      } catch {
+        // ignore
+      }
+      for (const win of [...activeSpaWindows]) {
+        try {
+          if (!win.isDestroyed()) win.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeSpaWindows.clear();
+      try {
+        if (db) await db.flushAndCloseAsync();
+      } catch (e) {
+        logger.error('shutdown.db', e);
+      }
+      try {
+        ctx.markNormalShutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        if (tray && !tray.isDestroyed()) tray.destroy();
+        tray = null;
+      } catch {
+        // ignore
+      }
+    })();
+    return shutdownPromise;
+  }
+
+  function sendToRenderer(channel: string, payload: unknown): void {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(channel, payload);
+    }
+  }
+
+  function restoreAndFocusMainWindow(): void {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+
+  function showClickableNotification(title: string, body: string, announcementId?: string): void {
+    if (IS_SMOKE_TEST || IS_LIVE_CRAWL_TEST || IS_STRESS_TEST) return;
+    if (!Notification.isSupported()) return;
+    try {
+      const n = new Notification({ title, body });
+      n.on('click', () => {
+        restoreAndFocusMainWindow();
+        if (announcementId) {
+          sendToRenderer('app:open-announcement', { announcementId });
+        }
+      });
+      n.show();
+    } catch (e) {
+      logger.warn('notification', e);
+    }
+  }
+
+  function resolveTrayIconPath(): string | null {
+    const candidates = [
+      path.join(process.resourcesPath || '', 'icon.png'),
+      path.join(ctx.shellAppPath, 'build', 'icon.png'),
+      path.join(ctx.appCodeRoot, 'build', 'icon.png'),
+    ];
+    return candidates.find((p) => p && fs.existsSync(p)) || null;
+  }
+
+  function ensureSystemTray(): void {
+    if (IS_SMOKE_TEST || IS_LIVE_CRAWL_TEST || IS_STRESS_TEST) return;
+    if (tray && !tray.isDestroyed()) return;
+    try {
+      const iconPath = resolveTrayIconPath();
+      const img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+      tray = new Tray(img.isEmpty() ? img : img.resize({ width: 16, height: 16 }));
+      tray.setToolTip(`齐鲁编制雷达 v${ctx.effectiveAppVersion}（后台守护中）`);
+      const menu = Menu.buildFromTemplate([
+        {
+          label: '打开齐鲁编制雷达',
+          click: () => restoreAndFocusMainWindow(),
+        },
+        {
+          label: '立即极速刷新',
+          click: () => {
+            if (!crawler.getProgress().running) {
+              void crawler.run({ mode: 'fast' });
+            }
+            restoreAndFocusMainWindow();
+          },
+        },
+        { type: 'separator' },
+        {
+          label: '彻底退出',
+          click: () => {
+            void gracefulShutdown().then(() => app.exit(0));
+          },
+        },
+      ]);
+      tray.setContextMenu(menu);
+      tray.on('click', () => restoreAndFocusMainWindow());
+      tray.on('double-click', () => restoreAndFocusMainWindow());
+    } catch (e) {
+      logger.warn('tray.init', e);
+    }
+  }
+
+  function syncLaunchAtStartup(enabled: boolean): void {
+    if (IS_SMOKE_TEST || IS_LIVE_CRAWL_TEST || IS_STRESS_TEST || !app.isPackaged) return;
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(enabled),
+        args: enabled ? ['--hidden-to-tray'] : [],
+      });
+    } catch (e) {
+      logger.warn('loginItem', e);
+    }
+  }
+
+  /**
+   * 注册硬化后的 Electron 网络回退与隐身 SPA 渲染器（零 unhandledRejection、并发<=2、SSRF/权限隔离）
    */
   function setupElectronCrawlerHooks(): void {
     const netFallback = (url: string, timeoutMs: number): Promise<FetchResponse> => {
       const t0 = Date.now();
       return new Promise<FetchResponse>((resolve, reject) => {
+        try {
+          assertPublicHttpUrl(url, false);
+        } catch (e) {
+          reject(e);
+          return;
+        }
         let settled = false;
         let finalUrl = url;
         const done = (fn: () => void) => {
@@ -108,11 +364,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
         let req: Electron.ClientRequest;
         try {
-          req = net.request({
-            method: 'GET',
-            url,
-            redirect: 'follow',
-          });
+          req = net.request({ method: 'GET', url, redirect: 'follow' });
         } catch (e) {
           reject(e);
           return;
@@ -129,12 +381,23 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
         req.setHeader(
           'User-Agent',
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
         );
         req.setHeader('Accept-Language', 'zh-CN,zh;q=0.9');
 
         req.on('redirect', (_statusCode, _method, redirectUrl) => {
-          if (redirectUrl) finalUrl = redirectUrl;
+          if (redirectUrl) {
+            if (!parseSafeExternalUrl(redirectUrl)) {
+              try {
+                req.abort();
+              } catch {
+                // ignore
+              }
+              done(() => reject(new Error('阻止不安全的重定向目标')));
+              return;
+            }
+            finalUrl = redirectUrl;
+          }
         });
 
         req.on('response', (response) => {
@@ -142,17 +405,15 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           const headers: Record<string, string> = {};
           try {
             for (const [k, v] of Object.entries(response.headers || {})) {
-              const rawVal = Array.isArray(v) ? v.join('; ') : String(v ?? '');
-              headers[k.toLowerCase()] = rawVal;
+              headers[k.toLowerCase()] = Array.isArray(v) ? v.join('; ') : String(v ?? '');
             }
           } catch {
-            // 忽略畸形响应头
+            // ignore malformed headers
           }
 
           const chunks: Buffer[] = [];
           let totalBytes = 0;
-          const MAX_BYTES = 1_500_000;
-
+          const MAX_BYTES = 2 * 1024 * 1024;
           response.on('data', (chunk: Buffer) => {
             totalBytes += chunk.length;
             if (totalBytes <= MAX_BYTES) chunks.push(chunk);
@@ -170,15 +431,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
               })
             );
           });
-          response.on('error', (err) => {
-            done(() => reject(err));
-          });
+          response.on('error', (err) => done(() => reject(err)));
         });
 
-        req.on('error', (err) => {
-          done(() => reject(err));
-        });
-
+        req.on('error', (err) => done(() => reject(err)));
         try {
           req.end();
         } catch (e) {
@@ -187,9 +443,19 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       });
     };
 
-    // 隐身浏览器窗口渲染动态 SPA（如山东高速、国聘网、国家电网招聘平台）
-    const spaRenderer = async (url: string, timeoutMs: number): Promise<FetchResponse> => {
+    // 单 Promise 严格封装的隐身 SPA 渲染器：彻底消灭 SPA 渲染超时 unhandledRejection（P1-1 / P1-4）
+    const spaRenderer = async (
+      url: string,
+      timeoutMs: number,
+      allowInsecureCert = false
+    ): Promise<FetchResponse> => {
+      assertPublicHttpUrl(url, false);
+      if (isQuitting) throw new Error('应用正在退出');
+      await acquireSpaSlot();
       const t0 = Date.now();
+      const spaSession = session.fromPartition('ephemeral-spa', { cache: false });
+      spaSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+
       const win = new BrowserWindow({
         show: false,
         width: 1280,
@@ -197,27 +463,106 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         webPreferences: {
           sandbox: true,
           contextIsolation: true,
-          images: false, // 禁加载图片加速 SPA 渲染
+          nodeIntegration: false,
+          images: false,
+          session: spaSession,
         },
       });
+      activeSpaWindows.add(win);
+      win.webContents.setAudioMuted(true);
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+      let targetHost = '';
       try {
-        const loadPromise = new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error(`SPA 渲染超时 (${timeoutMs}ms)`)), timeoutMs);
+        targetHost = new URL(url).hostname.toLowerCase();
+      } catch {
+        targetHost = '';
+      }
+
+      win.webContents.on('will-navigate', (ev, navUrl) => {
+        if (!parseSafeExternalUrl(navUrl)) {
+          ev.preventDefault();
+        }
+      });
+
+      if (allowInsecureCert && targetHost) {
+        win.webContents.on('certificate-error', (ev, reqUrl, _err, _cert, cb) => {
+          try {
+            if (new URL(reqUrl).hostname.toLowerCase() === targetHost) {
+              ev.preventDefault();
+              cb(true);
+              return;
+            }
+          } catch {
+            // fall through
+          }
+          cb(false);
+        });
+      }
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          let settlePoll: NodeJS.Timeout | null = null;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            if (settlePoll) clearTimeout(settlePoll);
+            if (err) reject(err);
+            else resolve();
+          };
+
+          const hardTimer = setTimeout(() => {
+            finish(new Error(`SPA 渲染超时 (${timeoutMs}ms)`));
+          }, timeoutMs);
+
           win.webContents.once('did-finish-load', () => {
-            // 给 Vue/React 额外 2.2 秒拉取列表 API 并渲染 DOM
-            setTimeout(() => {
-              clearTimeout(timer);
-              resolve();
-            }, 2200);
+            // 智能 DOM 稳定轮询（最多 3.2s，连续两次锚点数稳定且有正文立即返回，替代盲睡 2200ms）
+            let prevScore = -1;
+            let ticks = 0;
+            const pollDom = () => {
+              if (settled || win.isDestroyed()) return;
+              ticks += 1;
+              win.webContents
+                .executeJavaScript(
+                  '(() => ({ a: document.querySelectorAll("a[href]").length, t: (document.body?.innerText || "").length }))()'
+                )
+                .then((metrics: { a: number; t: number }) => {
+                  if (settled) return;
+                  const score = (metrics?.a || 0) * 10 + Math.min(2000, metrics?.t || 0);
+                  if ((score > 200 && score === prevScore && ticks >= 2) || ticks >= 9) {
+                    finish();
+                  } else {
+                    prevScore = score;
+                    settlePoll = setTimeout(pollDom, 350);
+                  }
+                })
+                .catch(() => {
+                  if (!settled) finish();
+                });
+            };
+            settlePoll = setTimeout(pollDom, 450);
           });
-          win.webContents.once('did-fail-load', (_, code, desc) => {
-            clearTimeout(timer);
-            reject(new Error(`SPA 加载失败 (${code}): ${desc}`));
+
+          win.webContents.once('did-fail-load', (_e, code, desc, _val, isMainFrame) => {
+            if (!isMainFrame || code === -3) return; // 忽略子框架及主动中止 ERR_ABORTED
+            finish(new Error(`SPA 加载失败 (${code}): ${desc}`));
+          });
+
+          win.webContents.once('render-process-gone', (_e, details) => {
+            finish(new Error(`SPA 渲染进程异常退出 (${details.reason})`));
+          });
+
+          win.loadURL(url).catch((e) => {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (!/ERR_ABORTED/i.test(msg)) {
+              finish(new Error(`SPA 导航失败: ${msg}`));
+            }
           });
         });
 
-        await win.loadURL(url);
-        await loadPromise;
+        if (win.isDestroyed()) throw new Error('SPA 窗口已销毁');
         const html = (await win.webContents.executeJavaScript(
           'document.documentElement ? document.documentElement.outerHTML : ""'
         )) as string;
@@ -229,11 +574,16 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           latencyMs: Date.now() - t0,
         };
       } finally {
-        if (!win.isDestroyed()) win.destroy();
+        activeSpaWindows.delete(win);
+        try {
+          if (!win.isDestroyed()) win.destroy();
+        } catch {
+          // ignore
+        }
+        releaseSpaSlot();
       }
     };
 
-    // Electron 原生流式二进制附件下载回退（同样免疫畸形中文响应头，供 Excel/Word/PDF 拆表使用）
     const binaryFallback = (
       url: string,
       timeoutMs: number,
@@ -242,6 +592,12 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ): Promise<BinaryFetchResponse> => {
       const t0 = Date.now();
       return new Promise<BinaryFetchResponse>((resolve, reject) => {
+        try {
+          assertPublicHttpUrl(url, false);
+        } catch (e) {
+          reject(e);
+          return;
+        }
         let settled = false;
         let finalUrl = url;
         const done = (fn: () => void) => {
@@ -267,11 +623,22 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         }, timeoutMs);
         req.setHeader(
           'User-Agent',
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
         );
         if (referer) req.setHeader('Referer', referer);
         req.on('redirect', (_s, _m, rUrl) => {
-          if (rUrl) finalUrl = rUrl;
+          if (rUrl) {
+            if (!parseSafeExternalUrl(rUrl)) {
+              try {
+                req.abort();
+              } catch {
+                // ignore
+              }
+              done(() => reject(new Error('阻止不安全的附件重定向')));
+              return;
+            }
+            finalUrl = rUrl;
+          }
         });
         req.on('response', (response) => {
           const status = response.statusCode || 0;
@@ -293,7 +660,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
               } catch {
                 // ignore
               }
-              done(() => reject(new Error('附件超出 6.5MB 自动解析上限')));
+              done(() => reject(new Error('附件超出安全解析大小上限')));
               return;
             }
             chunks.push(chunk);
@@ -320,50 +687,78 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       });
     };
 
-    registerElectronNetworkHooks(netFallback, spaRenderer, binaryFallback);
-  }
-
-  function sendToRenderer(channel: string, payload: unknown): void {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(channel, payload);
-    }
+    registerElectronNetworkHooks({ netFallback, spaRenderer, binaryFallback });
   }
 
   function scheduleBackgroundTasks(): void {
-    if (autoCrawlTimer) clearInterval(autoCrawlTimer);
+    if (fastCrawlTimer) clearInterval(fastCrawlTimer);
+    if (fullCrawlTimer) clearInterval(fullCrawlTimer);
     if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+    if (reminderTimer) clearInterval(reminderTimer);
+    if (statusRecalcTimer) clearInterval(statusRecalcTimer);
 
     const settings = db.getSettings();
+    syncLaunchAtStartup(Boolean(settings.launchAtStartup));
+
+    // 1. 定时极速巡检（默认 4 小时）：仅当发现匹配个人条件的新公告时推送桌面提醒（M04）
     if (settings.autoCrawlIntervalHours > 0) {
-      autoCrawlTimer = setInterval(() => {
-        if (!crawler.getProgress().running) {
-          crawler.run({ mode: 'fast' }).then((prog) => {
-            if (settings.notifyOnUrgentOrNew && prog.newFound > 0 && Notification.isSupported()) {
-              new Notification({
-                title: '齐鲁编制雷达发现新招聘公告',
-                body: `本次巡检新发现 ${prog.newFound} 条公告，其中 ${prog.activeFound} 条正在报名期，点击查看！`,
-              }).show();
-            }
-          }).catch(() => {});
+      fastCrawlTimer = setInterval(() => {
+        if (!crawler.getProgress().running && !isQuitting) {
+          crawler
+            .run({ mode: 'fast' })
+            .then((prog) => {
+              const curSettings = db.getSettings();
+              const matchedNew = prog.matchedNewFound ?? prog.newFound;
+              if (curSettings.notifyOnUrgentOrNew && matchedNew > 0) {
+                showClickableNotification(
+                  '齐鲁编制雷达发现新匹配机会',
+                  `本次后台巡检新发现 ${matchedNew} 条符合关注条件的新招聘公告，点击查看！`
+                );
+              }
+            })
+            .catch((e) => logger.warn('autoCrawl.fast', e));
         }
-      }, settings.autoCrawlIntervalHours * 3600 * 1000);
+      }, Math.max(1, settings.autoCrawlIntervalHours) * 3600 * 1000);
+
+      // 2. 每 24 小时后台低速全量巡检（保护长尾区县源，不抢带宽）
+      fullCrawlTimer = setInterval(() => {
+        if (!crawler.getProgress().running && !isQuitting) {
+          void crawler.run({ mode: 'full' }).catch((e) => logger.warn('autoCrawl.full', e));
+        }
+      }, 24 * 3600 * 1000);
     }
 
-    // 每 30 分钟静默检测规则库与软件更新（发现约 0.3 MB 轻量包时后台静默预下，60 MB 大包绝不偷跑）
+    // 3. 每 15 分钟检查报考日程提醒（24h/6h报名截止、12h缴费截止、准考证当日、笔面试前1天）
+    reminderTimer = setInterval(() => {
+      if (!isQuitting) reminderService.checkAndNotify();
+    }, 15 * 60 * 1000);
+
+    // 4. 每 10 分钟本地重算公告报名截止状态，防止跨点卡在“正在报名”
+    statusRecalcTimer = setInterval(() => {
+      if (!isQuitting) {
+        db.recalculateAllStatuses();
+        sendToRenderer('data:updated', {});
+      }
+    }, 10 * 60 * 1000);
+
+    // 5. 每 30 分钟静默检查已签名规则与软件更新
     autoUpdateTimer = setInterval(() => {
       void silentCheckUpdatesAndPrompt();
     }, 30 * 60 * 1000);
   }
 
-  /**
-   * 统一查版并自动对约 0.3~0.5 MB 轻量代码更新执行静默预下载
-   */
-  async function checkUpdatesWithSilentPrestage(): Promise<{
+  async function checkUpdatesWithSilentPrestage(force = false): Promise<{
     rulesUpdate: RulesUpdateInfo | null;
     rulesError: string | null;
     appUpdate: AppUpdateInfo | null;
     appError: string | null;
   }> {
+    const now = Date.now();
+    if (!force && now - lastUpdateCheckAt < 60_000) {
+      return { rulesUpdate: null, rulesError: null, appUpdate: null, appError: null };
+    }
+    lastUpdateCheckAt = now;
+
     const [rulesRes, appRes] = await Promise.allSettled([
       updater.checkRulesUpdate(),
       updater.checkAppUpdate(),
@@ -375,10 +770,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
     if (appUpdate?.hasUpdate && appUpdate.updateMode === 'hot_patch' && !appUpdate.stagedReady) {
       try {
-        await updater.stageHotPatch(appUpdate, true);
+        await updater.stageHotPatch(appUpdate.latestVersion, true);
         appUpdate = { ...appUpdate, stagedReady: true };
-      } catch {
-        // 后台预下偶发失败时仍保留卡片，允许用户手动点按钮重试
+      } catch (e) {
+        logger.warn('updater.prestage', e);
       }
     }
 
@@ -387,80 +782,232 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
   async function silentCheckUpdatesAndPrompt(): Promise<void> {
     try {
-      const res = await checkUpdatesWithSilentPrestage();
+      const res = await checkUpdatesWithSilentPrestage(false);
       const rulesUpdate = res.rulesUpdate?.hasUpdate ? res.rulesUpdate : null;
       const appUpdate = res.appUpdate?.hasUpdate ? res.appUpdate : null;
       if (rulesUpdate || appUpdate) {
         sendToRenderer('updater:available', { rulesUpdate, appUpdate });
       }
     } catch {
-      // quiet on background check failure
+      // quiet
+    }
+  }
+
+  function assertNotTrialWrite(sessionMode?: SessionMode): void {
+    if (sessionMode === 'trial') {
+      throw new Error('当前处于临时试算模式，不能修改本人收藏、进度或备注；切回“本人档案”即可操作');
+    }
+  }
+
+  function assertMaintainerEnabled(): void {
+    if (!db.getSettings().maintainerMode) {
+      throw new Error('该操作仅限维护者模式使用');
     }
   }
 
   function registerIpcHandlers(): void {
     ipcMain.handle('app:get-meta', () => ({
+      bootId: ctx.bootId,
+      bootPhase: ctx.bootPhase,
+      isTrial: ctx.isTrial,
+      safeModeReason: ctx.safeModeReason || '',
+      dbRecoveryMode: db.recoveryMode,
+      dbRecoveryReason: db.recoveryMessage,
       appVersion: ctx.effectiveAppVersion,
       builtinAppVersion: ctx.builtinAppVersion,
       isHotLoaded: ctx.isHotLoaded,
       runtimeCompat: ctx.runtimeCompat,
       rulesVersion: rulesManager.getVersion(),
+      rulesTrack: rulesManager.getActiveTrack(),
       rulesUpdatedAt: rulesManager.getBundle().updatedAt,
       rulesChangelog: rulesManager.getBundle().changelog,
       userDataDir: ctx.userDataDir,
     }));
 
-    ipcMain.handle('announcements:query', (_, filter: AnnouncementFilter) => {
-      db.recalculateAllStatuses();
-      return db.queryAnnouncements(filter);
+    // Stage 2 渲染健康确认（仅接受主窗口主框架发来的有效 bootId，B04）
+    ipcMain.handle('app:confirm-rendered', (event, receivedBootId?: string) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+        return false;
+      }
+      bootConfirmed = true;
+      if (renderWatchdogTimer) {
+        clearTimeout(renderWatchdogTimer);
+        renderWatchdogTimer = null;
+      }
+      return ctx.confirmBootHealthy(receivedBootId || ctx.bootId);
     });
+
+    ipcMain.handle('app:quit-completely', async () => {
+      await gracefulShutdown();
+      app.exit(0);
+      return true;
+    });
+
+    ipcMain.handle('announcements:query', (_, filter: AnnouncementFilter) => {
+      return db.queryAnnouncements({ ...filter, lightweight: filter.lightweight !== false });
+    });
+
+    ipcMain.handle(
+      'announcements:get-detail',
+      (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        const ann = db.getAnnouncementById(id);
+        if (!ann) return null;
+        if (opts?.sessionMode === 'trial') {
+          // H09：试算模式下强制剥离本人私人笔记、AI复核与报考进度，防止隐私与状态串线
+          return {
+            ...ann,
+            isBookmarked: false,
+            isApplied: false,
+            trackerStage: null,
+            manualSchedule: null,
+            savedPositionCount: 0,
+            userNote: '',
+            aiReview: null,
+          };
+        }
+        return ann;
+      }
+    );
 
     ipcMain.handle('announcements:stats', () => db.getStats(rulesManager.getSources()));
 
     ipcMain.handle(
-      'announcements:update-state',
-      (
-        _,
-        id: string,
-        patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
-      ) => {
-        db.updateUserState(id, patch);
-        return true;
+      'announcements:global-fit-stats',
+      (_, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        if (opts?.sessionMode === 'trial' && opts.trialProfileId) {
+          const preset = db.getTrialProfileById(opts.trialProfileId);
+          if (preset) return db.getGlobalFitStats(preset.profile);
+        }
+        return db.getGlobalFitStats();
       }
     );
 
     ipcMain.handle(
+      'announcements:update-state',
+      async (
+        _,
+        id: string,
+        patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string },
+        sessionMode?: SessionMode
+      ) => {
+        assertNotTrialWrite(sessionMode);
+        const rev = db.updateUserState(id, patch);
+        // 高价值写入（备注/收藏/已报名）真实等待落盘完成后才回传成功（B05）
+        if (
+          patch.userNote !== undefined ||
+          patch.isBookmarked !== undefined ||
+          patch.isApplied !== undefined
+        ) {
+          await db.waitForPersisted(rev);
+        }
+        return { ok: true, persistedRevision: rev };
+      }
+    );
+
+    ipcMain.handle('announcements:mark-all-read', async (_, sessionMode?: SessionMode) => {
+      assertNotTrialWrite(sessionMode);
+      const rev = db.markAllVisibleRead();
+      await db.waitForPersisted(rev);
+      return { ok: true };
+    });
+
+    ipcMain.handle(
       'announcements:export-excel',
       async (_, filter: AnnouncementFilter, onlyQualified = false, selectedIds?: string[]) => {
-        let list = db.queryAnnouncements(filter);
-        const profile = db.getCandidateProfile();
+        const isTrial = filter.sessionMode === 'trial';
+        const trialPreset =
+          isTrial && filter.trialProfileId ? db.getTrialProfileById(filter.trialProfileId) : null;
+        const activeProfile = trialPreset ? trialPreset.profile : db.getCandidateProfile();
+
+        let list = db.queryAnnouncements({ ...filter, lightweight: false });
         if (Array.isArray(selectedIds) && selectedIds.length > 0) {
           const mapById = new Map(list.map((a) => [a.id, a]));
           list = selectedIds
             .map((id) => mapById.get(id))
             .filter((a): a is NonNullable<typeof a> => Boolean(a));
-        } else if (onlyQualified && hasConfiguredProfile(profile)) {
-          list = list.filter((a) => evaluateAnnouncementFit(a, profile).fitLevel !== 'mismatch');
+        } else if (onlyQualified && hasConfiguredProfile(activeProfile)) {
+          list = list.filter((a) => evaluateAnnouncementFit(a, activeProfile).fitLevel !== 'mismatch');
         }
         const { canceled, filePath } = await dialog.showSaveDialog({
           title: '导出山东在报编制岗位表',
-          defaultPath: `齐鲁编制雷达-在报岗位-${new Date().toISOString().slice(0, 10)}.xlsx`,
+          defaultPath: `齐鲁编制雷达-${trialPreset ? `试算-${trialPreset.label}-` : ''}${new Date().toISOString().slice(0, 10)}.xlsx`,
           filters: [{ name: 'Excel 表格', extensions: ['xlsx'] }],
         });
         if (canceled || !filePath) return { canceled: true };
-        db.exportToExcel(list, filePath, profile);
+        db.exportToExcel(list, filePath, activeProfile, trialPreset ? { trialLabel: trialPreset.label } : undefined);
         shell.showItemInFolder(filePath);
         return { canceled: false, filePath, count: list.length };
       }
     );
 
-    // 考生条件档案（本机单档案）
+    // 报考进度状态机、单行岗位收藏与日历（H10）
+    ipcMain.handle('tracker:list', () => db.listApplicationTrackers());
+    ipcMain.handle(
+      'tracker:upsert',
+      async (
+        _,
+        announcementId: string,
+        patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule },
+        sessionMode?: SessionMode
+      ) => {
+        assertNotTrialWrite(sessionMode);
+        const { record, rev } = db.upsertApplicationTracker(announcementId, patch);
+        await db.waitForPersisted(rev);
+        sendToRenderer('data:updated', {});
+        return record;
+      }
+    );
+
+    ipcMain.handle('saved-positions:list', (_, announcementId?: string) =>
+      db.listSavedPositions(announcementId)
+    );
+    ipcMain.handle(
+      'saved-positions:toggle',
+      async (_, announcementId: string, position: PositionRow, note?: string, sessionMode?: SessionMode) => {
+        assertNotTrialWrite(sessionMode);
+        const res = db.toggleSavedPosition(announcementId, position, note || '');
+        await db.waitForPersisted(res.rev);
+        sendToRenderer('data:updated', {});
+        return { saved: res.saved, record: res.record };
+      }
+    );
+    ipcMain.handle(
+      'saved-positions:update-note',
+      async (_, savedPosId: string, note: string, sessionMode?: SessionMode) => {
+        assertNotTrialWrite(sessionMode);
+        const rev = db.updateSavedPositionNote(savedPosId, note);
+        await db.waitForPersisted(rev);
+        return { ok: true };
+      }
+    );
+
+    ipcMain.handle('calendar:events', () => db.getCalendarEvents());
+
+    // 本人档案 & 亲友临时试算画像（D4 / H09）
     ipcMain.handle('profile:get', () => db.getCandidateProfile());
-    ipcMain.handle('profile:save', (_, patch: Partial<CandidateProfile>) => {
-      return db.saveCandidateProfile(patch);
+    ipcMain.handle('profile:save', async (_, patch: Partial<CandidateProfile>) => {
+      const saved = db.saveCandidateProfile(patch);
+      await db.waitForPersisted();
+      return saved;
     });
 
-    // 后台岗位表自动拆解与单条复核
+    ipcMain.handle('trial-profiles:list', () => db.listTrialProfiles());
+    ipcMain.handle(
+      'trial-profiles:save',
+      async (_, preset: { id?: string; label: string; profile: CandidateProfile }) => {
+        const res = db.saveTrialProfile(preset);
+        await db.waitForPersisted(res.rev);
+        return { preset: res.preset, list: res.list };
+      }
+    );
+    ipcMain.handle('trial-profiles:delete', async (_, id: string) => {
+      const res = db.deleteTrialProfile(id);
+      await db.waitForPersisted(res.rev);
+      return res.list;
+    });
+
+    // 后台岗位表自动拆解、本地免费 OCR 与 AI 复核
     ipcMain.handle('enrich:start', async (_, limit?: number) => {
       void crawler.enrichPendingAnnouncements({ limit: limit ?? 150 });
       return crawler.getEnrichProgress();
@@ -473,39 +1020,71 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle('enrich:single', async (_, id: string) => {
       return crawler.enrichSingleAnnouncement(id);
     });
-    ipcMain.handle('ai:review-eligibility', async (_, id: string) => {
-      return crawler.reviewAnnouncementWithAI(id);
+
+    ipcMain.handle('ocr:probe', async (_, forceReprobe = false) => {
+      return probeLocalOcrCapability(Boolean(forceReprobe));
+    });
+    ipcMain.handle('ocr:run', async (_, announcementId: string) => {
+      return crawler.runLocalOcrForAnnouncement(announcementId);
     });
 
     ipcMain.handle(
+      'ai:review-eligibility',
+      async (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        if (opts?.sessionMode === 'trial' && opts.trialProfileId) {
+          const preset = db.getTrialProfileById(opts.trialProfileId);
+          if (preset) {
+            return crawler.reviewAnnouncementWithAI(id, { profileOverride: preset.profile, persist: false });
+          }
+        }
+        return crawler.reviewAnnouncementWithAI(id, { persist: true });
+      }
+    );
+
+    ipcMain.handle(
+      'ai:test-connection',
+      async (_, params: { baseUrl?: string; apiKey?: string; model?: string }) => {
+        const cur = db.getSettings();
+        const baseUrl = (params.baseUrl ?? cur.aiBaseUrl ?? '').trim();
+        const apiKey = (params.apiKey?.trim() ? params.apiKey.trim() : cur.aiApiKey) || '';
+        const model = (params.model ?? cur.aiModel ?? 'deepseek-chat').trim();
+        return testAiConnection(baseUrl, apiKey, model);
+      }
+    );
+
+    // 采集任务
+    ipcMain.handle(
       'crawl:start',
-      async (_, opts: { mode: 'full' | 'fast' | 'single'; singleSourceId?: string; onlyCity?: string }) => {
+      async (_, opts: { mode: 'full' | 'fast' | 'single'; singleSourceId?: string; onlyCity?: string; ignoreBackoff?: boolean }) => {
         void crawler.run(opts);
         return crawler.getProgress();
       }
     );
-
     ipcMain.handle('crawl:cancel', () => {
       crawler.cancel();
       return crawler.getProgress();
     });
-
     ipcMain.handle('crawl:progress', () => crawler.getProgress());
 
+    // 规则与站点健康
     ipcMain.handle('rules:get-bundle', () => rulesManager.getBundle());
     ipcMain.handle('rules:get-health', () => db.getAllSourceHealth());
 
     ipcMain.handle('rules:upsert-source', (_, src: SourceConfig) => {
+      assertMaintainerEnabled();
       return rulesManager.upsertSource(src);
     });
 
     ipcMain.handle('rules:delete-source', (_, sourceId: string) => {
+      assertMaintainerEnabled();
+      db.deleteSourceHealth(sourceId);
       return rulesManager.deleteSource(sourceId);
     });
 
     ipcMain.handle('rules:export-local', async () => {
+      assertMaintainerEnabled();
       const { canceled, filePath } = await dialog.showSaveDialog({
-        title: '导出网址规则包（可发给亲属直接拖入导入）',
+        title: '导出网址规则包（维护者本地备份）',
         defaultPath: `sd-rules-v${rulesManager.getVersion()}.json`,
         filters: [{ name: '规则配置文件', extensions: ['json'] }],
       });
@@ -515,12 +1094,12 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return { canceled: false, filePath };
     });
 
-    ipcMain.handle('rules:import-local', async (_, rawOrPath?: string) => {
-      let rawJson = '';
-      if (rawOrPath && rawOrPath.trim().startsWith('{')) {
-        rawJson = rawOrPath;
-      } else if (rawOrPath && fs.existsSync(rawOrPath)) {
-        rawJson = fs.readFileSync(rawOrPath, 'utf-8');
+    // B01/B03：移除任意本地路径读取，仅允许系统文件弹窗或维护者草稿 JSON
+    ipcMain.handle('rules:import-local', async (_, rawJson?: string) => {
+      assertMaintainerEnabled();
+      let payload = '';
+      if (rawJson && rawJson.trim().startsWith('{')) {
+        payload = rawJson;
       } else {
         const { canceled, filePaths } = await dialog.showOpenDialog({
           title: '选择新版网址规则配置文件 (.json)',
@@ -528,33 +1107,105 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           properties: ['openFile'],
         });
         if (canceled || !filePaths.length) return { canceled: true };
-        rawJson = fs.readFileSync(filePaths[0], 'utf-8');
+        payload = fs.readFileSync(filePaths[0], 'utf-8');
       }
-      const updated = rulesManager.applyHotBundle(rawJson);
+      const updated = rulesManager.applyHotBundle(payload);
       return { canceled: false, version: updated.version, sourceCount: updated.sources.length };
     });
 
-    ipcMain.handle('settings:get', () => db.getSettings());
-    ipcMain.handle('settings:save', (_, patch: Partial<AppSettings>) => {
+    // 设置与密钥（M01：永不返回明文密钥给渲染进程）
+    ipcMain.handle('settings:get', () => db.getSanitizedSettings());
+    ipcMain.handle('settings:save', async (_, patch: Partial<AppSettings>) => {
       const saved = db.saveSettings(patch);
+      await db.waitForPersisted();
       scheduleBackgroundTasks();
       return saved;
     });
-
-    // 三层热更新 IPC
-    ipcMain.handle('updater:check-all', async () => {
-      return checkUpdatesWithSilentPrestage();
+    ipcMain.handle(
+      'settings:update-secret',
+      async (_, kind: 'aiApiKey' | 'githubPublishToken', plainValue: string) => {
+        const { sanitized, rev } = db.updateSecret(kind, plainValue);
+        await db.waitForPersisted(rev);
+        return sanitized;
+      }
+    );
+    ipcMain.handle('settings:save-ui-prefs', (_, patch: Partial<UiPreferences>) => {
+      return db.saveUiPreferences(patch);
     });
 
-    ipcMain.handle('updater:apply-rules', async (_, info: RulesUpdateInfo) => {
-      const res = await updater.applyRulesUpdate(info);
+    // 个人数据备份导出 / 导入与脱敏诊断包
+    ipcMain.handle('backup:export', async () => {
+      const data = db.exportPersonalBackup();
+      const { canceled, filePath } = await dialog.showSaveDialog({
+        title: '导出个人档案与报考记录备份',
+        defaultPath: `齐鲁编制雷达-个人备份-${new Date().toISOString().slice(0, 10)}.json`,
+        filters: [{ name: '备份文件', extensions: ['json'] }],
+      });
+      if (canceled || !filePath) return { canceled: true };
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+      shell.showItemInFolder(filePath);
+      return { canceled: false, filePath };
+    });
+
+    ipcMain.handle('backup:import', async () => {
+      const { canceled, filePaths } = await dialog.showOpenDialog({
+        title: '选择个人备份文件 (.json) 进行恢复',
+        filters: [{ name: '备份文件', extensions: ['json'] }],
+        properties: ['openFile'],
+      });
+      if (canceled || !filePaths.length) return { canceled: true };
+      const raw = JSON.parse(fs.readFileSync(filePaths[0], 'utf-8'));
+      const res = db.importPersonalBackup(raw);
+      await db.waitForPersisted(res.rev);
+      sendToRenderer('data:updated', {});
+      return { canceled: false, ...res };
+    });
+
+    ipcMain.handle('diagnostics:export', async () => {
+      const stats = db.getStats(rulesManager.getSources());
+      const ocrCap = await probeLocalOcrCapability(false);
+      const diag = logger.buildSanitizedDiagnostics({
+        effectiveAppVersion: ctx.effectiveAppVersion,
+        builtinAppVersion: ctx.builtinAppVersion,
+        runtimeCompat: ctx.runtimeCompat,
+        isHotLoaded: ctx.isHotLoaded,
+        rulesVersion: rulesManager.getVersion(),
+        hotAppState: ctx.hotAppManager.readState(),
+        dbStats: { ...stats, recoveryMode: db.recoveryMode, recoveryReason: db.recoveryMessage },
+        sourceHealthSummary: {
+          healthy: stats.healthySources,
+          warn: stats.warnSources,
+          error: stats.errorSources,
+          total: stats.totalSources,
+        },
+        ocrCapability: { ...ocrCap },
+      });
+      const { canceled, filePath } = await dialog.showSaveDialog({
+        title: '导出脱敏运行诊断报告（不含隐私与密钥）',
+        defaultPath: `齐鲁编制雷达-诊断报告-${new Date().toISOString().slice(0, 10)}.json`,
+        filters: [{ name: '诊断报告', extensions: ['json'] }],
+      });
+      if (canceled || !filePath) return { canceled: true };
+      fs.writeFileSync(filePath, JSON.stringify(diag, null, 2), 'utf-8');
+      shell.showItemInFolder(filePath);
+      return { canceled: false, filePath };
+    });
+
+    // 三层验签热更新 IPC（B01：只接受版本号校验，从主进程已验签缓存读取 URL/SHA）
+    ipcMain.handle('updater:check-all', async () => {
+      return checkUpdatesWithSilentPrestage(true);
+    });
+
+    ipcMain.handle('updater:apply-rules', async (_, infoOrVersion?: RulesUpdateInfo | string) => {
+      const expectedVer = typeof infoOrVersion === 'string' ? infoOrVersion : infoOrVersion?.latestVersion;
+      const res = await updater.applyRulesUpdate(expectedVer);
       sendToRenderer('data:updated', {});
       return res;
     });
 
     ipcMain.handle('updater:install-app', async (_, info: AppUpdateInfo) => {
       if (info.updateMode === 'hot_patch') {
-        await updater.stageHotPatch(info, false);
+        await updater.stageHotPatch(info.latestVersion, false);
         sendToRenderer('updater:progress', {
           kind: 'app',
           percent: 100,
@@ -562,81 +1213,156 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           totalBytes: info.patchSizeBytes || 0,
           mirrorUrl: '',
           stage: 'installing',
-          message: `新版 v${info.latestVersion} 已就绪，正在 1 秒重启生效...`,
+          message: `新版 v${info.latestVersion} 已校验完成，正在重启生效...`,
         });
         setTimeout(() => {
-          isQuitting = true;
-          try {
-            crawler.cancel();
-          } catch {
-            // ignore
-          }
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-          app.relaunch({
-            args: process.argv.slice(1).filter((a) => !a.startsWith('--smoke')),
+          void gracefulShutdown().then(() => {
+            const cleanArgs = process.argv
+              .slice(1)
+              .filter((a) => !a.startsWith('--smoke') && a !== '--relaunch-wait' && a !== '--hidden-to-tray');
+            app.relaunch({ args: [...cleanArgs, '--relaunch-wait'] });
+            app.exit(0);
           });
-          app.exit(0);
-        }, 350);
+        }, 300);
         return { started: true, mode: 'hot_patch' as const, installerPath: '' };
       }
 
-      const installerPath = await updater.downloadAppInstaller(info);
-      // 保留当前已安装目录（如 D:\齐鲁编制雷达\sd-bianzhi-radar），升级向导默认回填原路径且仍允许用户自选更改
-      const installArgs = app.isPackaged ? [`/D=${path.dirname(process.execPath)}`] : [];
+      const installerPath = await updater.downloadAppInstaller(info.latestVersion);
+      // M02 修复 NSIS /D= 含空格路径问题：windowsVerbatimArguments + 无引号且置于末尾
+      const installDir = path.dirname(process.execPath);
+      const installArgs = app.isPackaged ? [`/D=${installDir}`] : [];
+      await gracefulShutdown();
       const child = spawn(installerPath, installArgs, {
         detached: true,
         stdio: 'ignore',
+        windowsVerbatimArguments: true,
       });
       child.unref();
-      setTimeout(() => {
-        db.close();
-        app.quit();
-      }, 800);
+      setTimeout(() => app.exit(0), 250);
       return { started: true, mode: 'full_installer' as const, installerPath };
     });
 
     ipcMain.handle('updater:publish-rules', async (_, opts: PublishRulesOptions | string) => {
+      assertMaintainerEnabled();
       const normalized: PublishRulesOptions =
         typeof opts === 'string' ? { changelog: opts, rolloutAll: true, forceUpdate: false } : opts;
       return updater.publishCurrentRules(normalized);
     });
 
     ipcMain.handle('updater:publish-app', async (_, opts: PublishAppOptions) => {
+      assertMaintainerEnabled();
       return updater.publishAppUpdate(opts);
     });
 
     ipcMain.handle('shell:open-external', async (_, url: string) => {
-      if (/^https?:\/\//i.test(url)) {
-        await shell.openExternal(url);
+      const safeUrl = parseSafeExternalUrl(url);
+      if (!safeUrl) {
+        logger.warn('shell.openExternal.blocked', url);
+        return false;
       }
+      await shell.openExternal(safeUrl.toString());
       return true;
     });
   }
 
+  async function triggerTrialRollbackAndRelaunch(reason: string): Promise<void> {
+    logger.error('boot.watchdog', reason);
+    const shouldRelaunch = ctx.reportAsyncBootFailureAndRollback(reason);
+    if (shouldRelaunch && !IS_SMOKE_TEST) {
+      await gracefulShutdown();
+      const cleanArgs = process.argv.slice(1).filter((a) => !a.startsWith('--smoke') && a !== '--relaunch-wait');
+      app.relaunch({ args: [...cleanArgs, '--relaunch-wait'] });
+      app.exit(0);
+    }
+  }
+
   async function createMainWindow(): Promise<void> {
+    const savedBounds = db.getSettings().uiPreferences?.windowBounds;
+    const width = Math.max(1080, Math.min(2560, savedBounds?.width || 1360));
+    const height = Math.max(700, Math.min(1600, savedBounds?.height || 860));
+
     mainWindow = new BrowserWindow({
-      width: 1360,
-      height: 860,
+      x: savedBounds?.x,
+      y: savedBounds?.y,
+      width,
+      height,
       minWidth: 1080,
       minHeight: 700,
-      title: '齐鲁编制雷达 — 全山东在报编制与国企招聘总汇',
-      show: !IS_SMOKE_TEST,
+      title: '齐鲁编制雷达 — 山东考编与国企招聘助手',
+      show: !IS_SMOKE_TEST && !STARTED_HIDDEN_TO_TRAY,
       autoHideMenuBar: true,
       webPreferences: {
         preload: ctx.preloadPath,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
       },
     });
 
-    mainWindow.webContents.once('did-finish-load', () => {
-      // 主界面成功加载即确认当前版本健康，自动转正热更版本并清理过期历史目录
-      ctx.confirmBootHealthy();
+    // B03 导航隔离：禁止主窗口跳出本地界面或被拖拽链接劫持
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+      const safe = parseSafeExternalUrl(url);
+      if (safe) void shell.openExternal(safe.toString());
+      return { action: 'deny' };
+    });
+    mainWindow.webContents.on('will-navigate', (ev, url) => {
+      const devUrl = process.env.VITE_DEV_SERVER_URL;
+      const isLocal = url.startsWith('file://') || (devUrl && url.startsWith(devUrl));
+      if (!isLocal) {
+        ev.preventDefault();
+        const safe = parseSafeExternalUrl(url);
+        if (safe) void shell.openExternal(safe.toString());
+      }
+    });
+
+    // Stage 2 渲染看门狗：热更试用版若 15s 内未收到主框架渲染确认或渲染器崩溃，自动回滚重启（B04）
+    if (ctx.isTrial && !IS_SMOKE_TEST) {
+      renderWatchdogTimer = setTimeout(() => {
+        if (!bootConfirmed && !isQuitting) {
+          void triggerTrialRollbackAndRelaunch('首屏渲染 15 秒超时未确认，疑似白屏');
+        }
+      }, 15_000);
+    }
+
+    mainWindow.webContents.on('render-process-gone', (_ev, details) => {
+      logger.error('renderer.gone', details);
+      if (ctx.isTrial && !bootConfirmed && !IS_SMOKE_TEST) {
+        void triggerTrialRollbackAndRelaunch(`渲染进程异常退出: ${details.reason}`);
+      }
+    });
+
+    // 记忆窗口尺寸与位置
+    const saveBoundsDebounced = () => {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return;
+      if (windowBoundsTimer) clearTimeout(windowBoundsTimer);
+      windowBoundsTimer = setTimeout(() => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const b = mainWindow.getBounds();
+        db.saveUiPreferences({ windowBounds: { x: b.x, y: b.y, width: b.width, height: b.height } });
+      }, 600);
+    };
+    mainWindow.on('resize', saveBoundsDebounced);
+    mainWindow.on('move', saveBoundsDebounced);
+
+    // D5：默认点右上角 × 缩至系统托盘继续监控提醒（用户可在设置里改成直接退出）
+    mainWindow.on('close', (ev) => {
+      if (isQuitting || IS_SMOKE_TEST) return;
+      const settings = db.getSettings();
+      if (settings.minimizeToTrayOnClose !== false && tray && !tray.isDestroyed()) {
+        ev.preventDefault();
+        mainWindow?.hide();
+        if (!settings.trayFirstHintShown) {
+          db.saveSettings({ trayFirstHintShown: true });
+          showClickableNotification(
+            '齐鲁编制雷达已缩小到右下角托盘',
+            '软件将在后台安静守护你的报考截止时间；双击右下角图标随时打开，右键图标可彻底退出。'
+          );
+        }
+      }
+    });
+
+    mainWindow.on('closed', () => {
+      mainWindow = null;
     });
 
     const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -646,22 +1372,24 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       await mainWindow.loadFile(ctx.rendererIndexHtml);
     }
 
-    mainWindow.on('closed', () => {
-      mainWindow = null;
-    });
-
     if (IS_SMOKE_TEST) {
       try {
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 1500));
         const rootText = (await mainWindow.webContents.executeJavaScript(
-          'document.body ? document.body.innerText.slice(0, 160) : ""'
+          'document.body ? document.body.innerText.slice(0, 180) : ""'
         )) as string;
+        const ocrCap = await probeLocalOcrCapability(false);
         const smokeLog = [
           `SMOKE_TEST_RENDER_OK: ${rootText.replace(/\s+/g, ' ')}`,
           `SMOKE_TEST_APP_VERSION: ${ctx.effectiveAppVersion}`,
+          `SMOKE_TEST_BOOT_PHASE: ${ctx.bootPhase}`,
+          `SMOKE_TEST_BOOT_CONFIRMED: ${bootConfirmed}`,
+          `SMOKE_TEST_DB_RECOVERY: ${db.recoveryMode}`,
+          `SMOKE_TEST_OCR_AVAILABLE: ${ocrCap.available}`,
           `SMOKE_TEST_HOT_LOADED: ${ctx.isHotLoaded}`,
           `SMOKE_TEST_SOURCES: ${rulesManager.getSources().length}`,
           `SMOKE_TEST_RULES_VERSION: ${rulesManager.getVersion()}`,
+          `SMOKE_TEST_UNCAUGHT: ${logger.getUncaughtCount()}`,
         ].join('\n');
         console.log(smokeLog);
         const smokeOutArg = process.argv.find((a) => a.startsWith('--smoke-out='));
@@ -669,16 +1397,26 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           fs.writeFileSync(smokeOutArg.slice('--smoke-out='.length), smokeLog, 'utf-8');
         }
       } finally {
-        db.close();
+        await gracefulShutdown();
         app.exit(0);
       }
     }
   }
 
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    restoreAndFocusMainWindow();
+  });
+
+  app.on('before-quit', (ev) => {
+    if (!isQuitting) {
+      ev.preventDefault();
+      void gracefulShutdown().then(() => app.exit(0));
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    if (isQuitting || IS_SMOKE_TEST) {
+      void gracefulShutdown().then(() => app.exit(0));
     }
   });
 
@@ -686,11 +1424,20 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     .whenReady()
     .then(async () => {
       if (isQuitting) return;
+
       const dbPath = path.join(ctx.userDataDir, 'radar.db');
-      db = new RadarDatabase(dbPath, ctx.sqlWasmPath);
+      db = new RadarDatabase(dbPath, ctx.sqlWasmPath, {
+        secretCrypto: createElectronSecretCrypto(),
+        onSaveError: (err) => logger.error('db.save', err),
+      });
       await db.init();
 
-      rulesManager = new RulesManager(ctx.userDataDir, ctx.builtinRulesPath);
+      const initSettings = db.getSettings();
+      rulesManager = new RulesManager(
+        ctx.userDataDir,
+        ctx.builtinRulesPath,
+        Boolean(initSettings.maintainerMode)
+      );
       setupElectronCrawlerHooks();
 
       crawler = new CrawlEngine(
@@ -711,6 +1458,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         ctx.runtimeCompat || RUNTIME_COMPAT_VERSION
       );
 
+      reminderService = new ReminderService(db, (payload) => {
+        showClickableNotification(payload.title, payload.body, payload.announcementId);
+      });
+
       if (IS_STRESS_TEST) {
         const allSrc = rulesManager.getSources().filter((s) => s.enabled && s.adapter !== 'spa_browser');
         const picked = [
@@ -729,17 +1480,17 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           () => {},
           () => {}
         );
-        const prog = await stressCrawler.run({ mode: 'full' });
-        const all = db.queryAnnouncements({ tab: 'all' });
-        const active = db.queryAnnouncements({ tab: 'active' });
-        const outPath = path.join(app.getAppPath(), 'stress-report.txt');
+        const prog = await stressCrawler.run({ mode: 'full', skipBackgroundEnrich: true, ignoreBackoff: true });
+        const all = db.queryAnnouncements({ tab: 'all', lightweight: true });
+        const active = db.queryAnnouncements({ tab: 'active', lightweight: true });
+        const outPath = path.join(ctx.shellAppPath, 'stress-report.txt');
         fs.writeFileSync(
           outPath,
-          `STRESS_OK: sources=${prog.completedSources}/${prog.totalSources} ok=${prog.successSources} fail=${prog.failedSources} saved=${all.length} active=${active.length} uncaught=${uncaughtCount}\n`,
+          `STRESS_OK: sources=${prog.completedSources}/${prog.totalSources} ok=${prog.successSources} fail=${prog.failedSources} saved=${all.length} active=${active.length} uncaught=${logger.getUncaughtCount()}\n`,
           'utf-8'
         );
-        db.close();
-        app.exit(uncaughtCount === 0 ? 0 : 2);
+        await gracefulShutdown();
+        app.exit(logger.getUncaughtCount() === 0 ? 0 : 2);
         return;
       }
 
@@ -763,17 +1514,17 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           () => {},
           () => {}
         );
-        const prog = await liveCrawler.run({ mode: 'full', skipBackgroundEnrich: true });
+        const prog = await liveCrawler.run({ mode: 'full', skipBackgroundEnrich: true, ignoreBackoff: true });
         const enrichProg = await liveCrawler.enrichPendingAnnouncements({ limit: 15 });
-        const all = db.queryAnnouncements({ tab: 'all' });
-        const active = db.queryAnnouncements({ tab: 'active' });
+        const all = db.queryAnnouncements({ tab: 'all', lightweight: false });
+        const active = db.queryAnnouncements({ tab: 'active', lightweight: true });
         const health = db.getAllSourceHealth();
         const withReq = all.filter((a) => (a.requirements?.cardBadges?.length || 0) > 0).length;
         const withAtt = all.filter((a) => (a.attachments?.length || 0) > 0).length;
         const totalPositions = all.reduce((s, a) => s + (a.positions?.length || 0), 0);
-        const outPath = path.join(app.getAppPath(), 'live-crawl-report.txt');
+        const outPath = path.join(ctx.shellAppPath, 'live-crawl-report.txt');
         const lines = [
-          `LIVE_CRAWL_OK: success=${prog.successSources}/${prog.totalSources} totalSaved=${all.length} active=${active.length} withReq=${withReq} withAtt=${withAtt} parsedPositions=${totalPositions} enrichDone=${enrichProg.completed}/${enrichProg.total}`,
+          `LIVE_CRAWL_OK: success=${prog.successSources}/${prog.totalSources} totalSaved=${all.length} active=${active.length} withReq=${withReq} withAtt=${withAtt} parsedPositions=${totalPositions} enrichDone=${enrichProg.completed}/${enrichProg.total} uncaught=${logger.getUncaughtCount()}`,
           ...all
             .slice(0, 15)
             .map(
@@ -787,68 +1538,52 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           ),
         ];
         fs.writeFileSync(outPath, lines.join('\n'), 'utf-8');
-        db.close();
+        await gracefulShutdown();
         app.exit(0);
         return;
       }
 
+      ensureSystemTray();
       registerIpcHandlers();
       await createMainWindow();
 
       if (!IS_SMOKE_TEST) {
-        scheduleBackgroundTasks();
-        // 启动 3 秒后静默检测规则库与软件更新（轻量包后台静默备好并提示 1 秒重启）
-        if (db.getSettings().autoCheckUpdateOnStart) {
-          setTimeout(() => {
-            void silentCheckUpdatesAndPrompt();
-          }, 3000);
-        }
-        // 启动 5 秒后自动静默给本机已有在报公告补全门槛与附件岗位表（无缝升级旧版存量库）
-        setTimeout(() => {
-          if (!crawler.getProgress().running && !crawler.getEnrichProgress().running) {
-            const pending = db.getAnnouncementsNeedingEnrichment(1);
-            if (pending.length > 0) {
-              void crawler.enrichPendingAnnouncements({ limit: 80 });
-            }
+        // 系统睡眠唤醒后立即补查一次报考日程提醒与状态重算
+        powerMonitor.on('resume', () => {
+          if (!isQuitting) {
+            db.recalculateAllStatuses();
+            reminderService.checkAndNotify();
+            sendToRenderer('data:updated', {});
           }
-        }, 5000);
+        });
+
+        scheduleBackgroundTasks();
+        // 后台非阻塞大库瘦身检查（仅 >30MB 时生效）
+        db.pruneExpiredLargePayloads(false);
+
+        // 启动 3 秒后静默查版与首次提醒检查
+        setTimeout(() => {
+          if (isQuitting) return;
+          reminderService.checkAndNotify();
+          if (db.getSettings().autoCheckUpdateOnStart) {
+            void silentCheckUpdatesAndPrompt();
+          }
+        }, 3000);
+
+        // 启动 8 秒后静默补全升级到 v2 的旧在报公告（地市纠偏 + 新版拆表 + 考务日程）
+        setTimeout(() => {
+          if (isQuitting || crawler.getProgress().running) return;
+          const stale = db.getAnnouncementsNeedingEnrichment(20);
+          if (stale.length > 0) {
+            void crawler.enrichPendingAnnouncements({ limit: 40 });
+          }
+        }, 8000);
       }
     })
-    .catch((err) => {
-      const msg = err instanceof Error ? err.stack || err.message : String(err);
-      try {
-        const logPath = path.join(ctx.userDataDir, 'startup-error.log');
-        fs.mkdirSync(path.dirname(logPath), { recursive: true });
-        fs.writeFileSync(logPath, `[${new Date().toISOString()}]\n${msg}\n`, 'utf-8');
-      } catch {
-        // ignore
+    .catch(async (err) => {
+      logger.error('app.whenReady', err);
+      if (ctx.isTrial) {
+        await triggerTrialRollbackAndRelaunch(`主进程初始化失败: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (!IS_SMOKE_TEST && !IS_LIVE_CRAWL_TEST) {
-        dialog.showErrorBox('齐鲁编制雷达启动失败', `启动初始化遇到异常，请联系维护者排查：\n\n${msg.slice(0, 400)}`);
-      }
-      app.exit(1);
     });
-
-  app.on('before-quit', () => {
-    isQuitting = true;
-    if (autoCrawlTimer) clearInterval(autoCrawlTimer);
-    if (autoUpdateTimer) clearInterval(autoUpdateTimer);
-    try {
-      if (crawler) crawler.cancel();
-    } catch {
-      // ignore
-    }
-    try {
-      if (db) db.close();
-    } catch {
-      // ignore
-    }
-  });
-
-  app.on('window-all-closed', () => {
-    if (IS_STRESS_TEST || IS_LIVE_CRAWL_TEST) return;
-    if (mainWindow && !mainWindow.isDestroyed()) return;
-    isQuitting = true;
-    app.quit();
-  });
 }

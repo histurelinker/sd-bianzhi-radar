@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Download,
@@ -25,7 +25,7 @@ interface Props {
   appVersion: string;
   bundle: RulesBundle | null;
   healthList: SourceHealth[];
-  onTestSingle: (sourceId: string) => void;
+  onTestSingle: (sourceId: string) => void | Promise<void>;
   onUpsertSource: (src: SourceConfig) => Promise<void>;
   onDeleteSource: (sourceId: string) => Promise<void>;
   onExportLocal: () => Promise<void>;
@@ -77,14 +77,18 @@ export const MaintainerPanel: React.FC<Props> = ({
 
   // 软件新版一键发布选项（默认极速只发约 0.3 MB 轻量热更包，10 秒上线；需要时可勾选重打完整安装包）
   const [nextAppVersion, setNextAppVersion] = useState(() => suggestNextPatch(appVersion));
+  const versionDirtyRef = useRef(false);
   const [appChangelog, setAppChangelog] = useState('');
   const [appRolloutAll, setAppRolloutAll] = useState(true);
   const [appForce, setAppForce] = useState(false);
   const [includeFullInstaller, setIncludeFullInstaller] = useState(false);
   const [publishingApp, setPublishingApp] = useState(false);
+  const [retestingFailed, setRetestingFailed] = useState(false);
 
   useEffect(() => {
-    setNextAppVersion(suggestNextPatch(appVersion));
+    if (!versionDirtyRef.current) {
+      setNextAppVersion(suggestNextPatch(appVersion));
+    }
   }, [appVersion]);
 
   const [notice, setNotice] = useState('');
@@ -181,6 +185,7 @@ export const MaintainerPanel: React.FC<Props> = ({
         includeFullInstaller,
       });
       setAppChangelog('');
+      versionDirtyRef.current = false;
       setNextAppVersion(suggestNextPatch(nextAppVersion));
       setNotice(
         appRolloutAll
@@ -286,8 +291,11 @@ export const MaintainerPanel: React.FC<Props> = ({
             <div className="flex gap-2">
               <input
                 value={nextAppVersion}
-                onChange={(e) => setNextAppVersion(e.target.value)}
-                placeholder="新版本号 如 1.2.1"
+                onChange={(e) => {
+                  versionDirtyRef.current = true;
+                  setNextAppVersion(e.target.value);
+                }}
+                placeholder="新版本号 如 2.0.1"
                 className="w-28 rounded-lg bg-white/10 border border-white/20 px-2.5 py-1.5 text-xs font-mono text-white placeholder:text-slate-300 focus:outline-none"
               />
               <input
@@ -382,6 +390,34 @@ export const MaintainerPanel: React.FC<Props> = ({
           <option value="error">访问异常需检查 ({summary.err})</option>
           <option value="idle">尚未刷新测试 ({summary.idle})</option>
         </select>
+        {summary.err > 0 && (
+          <button
+            type="button"
+            disabled={retestingFailed}
+            onClick={async () => {
+              const failedSources = sources.filter(
+                (s) => s.enabled && (healthMap.get(s.id)?.status || 'idle') === 'error'
+              );
+              if (!failedSources.length) return;
+              setRetestingFailed(true);
+              setNotice(`开始逐个重测 ${failedSources.length} 个异常源（忽略退避冷却）...`);
+              try {
+                for (let i = 0; i < failedSources.length; i++) {
+                  const s = failedSources[i];
+                  setNotice(`正在重测异常源 (${i + 1}/${failedSources.length})：${s.name}`);
+                  await onTestSingle(s.id);
+                }
+                setNotice(`已完成 ${failedSources.length} 个异常源的批量重测。`);
+              } finally {
+                setRetestingFailed(false);
+              }
+            }}
+            className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 disabled:opacity-50 border border-amber-200 text-amber-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${retestingFailed ? 'animate-spin' : ''}`} />
+            {retestingFailed ? '正在批量重测...' : `一键重测失败源 (${summary.err})`}
+          </button>
+        )}
       </div>
 
       {/* 源表 */}
@@ -430,16 +466,31 @@ export const MaintainerPanel: React.FC<Props> = ({
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">{s.adapter}</td>
                     <td className="px-4 py-2.5">
-                      <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] ${badgeClass}`}>
-                        {st === 'ok' && `正常 · 抓到 ${h?.foundCount} 条 (${h?.latencyMs}ms)`}
-                        {st === 'warn' && `连通 · 0条在招 (${h?.latencyMs}ms)`}
-                        {st === 'error' && `异常 · ${h?.errorMessage || '超时'}`}
-                        {st === 'idle' && '未检测'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] ${badgeClass}`}>
+                          {st === 'ok' && `正常 · 抓到 ${h?.foundCount} 条 (${h?.latencyMs}ms)`}
+                          {st === 'warn' && `连通 · 0条在招 (${h?.latencyMs}ms)`}
+                          {st === 'error' && `异常 · ${h?.errorMessage || '超时'}`}
+                          {st === 'idle' && '未检测'}
+                        </span>
+                        {(h?.consecutiveFailures || 0) >= 3 && (
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              (h?.consecutiveFailures || 0) >= 5
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                            title="连续失败达到 5 次的网站会在自动巡检时暂缓 24 小时，手动点击右侧刷新可立即强测"
+                          >
+                            连败 {h?.consecutiveFailures} 次
+                            {(h?.consecutiveFailures || 0) >= 5 ? ' · 24h退避' : ''}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
                       <button
-                        onClick={() => onTestSingle(s.id)}
+                        onClick={() => void onTestSingle(s.id)}
                         className="p-1.5 rounded-lg hover:bg-blue-50 text-blue-600 cursor-pointer"
                         title="单独立即测活并刷新此网站"
                       >
@@ -453,7 +504,11 @@ export const MaintainerPanel: React.FC<Props> = ({
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
                       <button
-                        onClick={() => onDeleteSource(s.id)}
+                        onClick={() => {
+                          if (window.confirm(`确定删除招聘网站「${s.name}」吗？删除后本地列表将不再抓取该站点。`)) {
+                            void onDeleteSource(s.id);
+                          }
+                        }}
                         className="p-1.5 rounded-lg hover:bg-red-50 text-red-500 cursor-pointer"
                         title="删除站点"
                       >

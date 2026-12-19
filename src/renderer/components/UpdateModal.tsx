@@ -33,7 +33,6 @@ export const UpdateModal: React.FC<Props> = ({
 }) => {
   if (!open || (!rulesUpdate?.hasUpdate && !appUpdate?.hasUpdate)) return null;
 
-  // 软件新版已自带最新招聘网址库：有软件更新时自动合二为一，不再让用户点两次按钮
   const showAppCard = Boolean(appUpdate?.hasUpdate);
   const showRulesCard = Boolean(rulesUpdate?.hasUpdate && !showAppCard);
   const isHotPatch = Boolean(showAppCard && appUpdate?.updateMode === 'hot_patch');
@@ -41,7 +40,6 @@ export const UpdateModal: React.FC<Props> = ({
   const includesRulesUpgrade = Boolean(
     showAppCard && (rulesUpdate?.hasUpdate || appUpdate?.includedRulesVersion)
   );
-
   const isAnyForce = Boolean(
     (rulesUpdate?.hasUpdate && rulesUpdate.forceUpdate) ||
       (appUpdate?.hasUpdate && appUpdate.forceUpdate)
@@ -60,7 +58,7 @@ export const UpdateModal: React.FC<Props> = ({
             <div className="min-w-0">
               <h2 className="text-sm font-bold leading-tight flex items-center gap-1.5 truncate">
                 {isAnyForce
-                  ? '收到重要全量升级'
+                  ? '收到重要版本升级'
                   : isStagedReady
                   ? '新版本已准备好'
                   : '发现新版本可更新'}
@@ -71,11 +69,9 @@ export const UpdateModal: React.FC<Props> = ({
                 )}
               </h2>
               <p className="text-[11px] text-blue-100 mt-0.5 truncate">
-                {isAnyCanary
-                  ? '仅维护者模式可见，亲属设备暂不会收到弹窗'
-                  : isStagedReady
-                  ? '点一下 1 秒切换新版，不点的话下次开软件也自动升级'
-                  : '不影响继续看岗位，一步直达最新版本'}
+                {isStagedReady
+                  ? '点一下 1 秒切换新版，不点的话下次开软件也会自动生效'
+                  : '收藏、报考进度与笔记全部原样保留，升级过程安全省心'}
               </p>
             </div>
           </div>
@@ -83,7 +79,7 @@ export const UpdateModal: React.FC<Props> = ({
             <button
               onClick={onClose}
               className="p-1 rounded-lg hover:bg-white/15 transition cursor-pointer shrink-0"
-              title="暂时收起（稍后可从顶部重新打开）"
+              title="暂时收起"
             >
               <X className="w-4 h-4" />
             </button>
@@ -96,7 +92,7 @@ export const UpdateModal: React.FC<Props> = ({
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-900">
                   <RefreshCw className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  招聘网址规则库新版（免重启）
+                  山东招聘网站清单新版（免重启）
                 </span>
                 <span className="text-[11px] font-mono bg-white px-1.5 py-0.5 rounded border border-emerald-200 text-emerald-700 shrink-0">
                   v{rulesUpdate.currentVersion} → v{rulesUpdate.latestVersion}
@@ -113,7 +109,7 @@ export const UpdateModal: React.FC<Props> = ({
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${busy && progress?.kind === 'rules' ? 'animate-spin' : ''}`}
                 />
-                1 秒热更新网址库
+                1 秒更新网站清单
               </button>
             </div>
           )}
@@ -131,7 +127,7 @@ export const UpdateModal: React.FC<Props> = ({
                     ? '轻量新版已备好（免安装向导）'
                     : isHotPatch
                     ? '轻量新版可秒级升级'
-                    : '软件底座大版本升级'}
+                    : '软件全量大版本升级'}
                 </span>
                 <span className="text-[11px] font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200 text-blue-700 shrink-0">
                   v{appUpdate.currentVersion} → v{appUpdate.latestVersion}
@@ -142,8 +138,8 @@ export const UpdateModal: React.FC<Props> = ({
               </p>
               <div className="space-y-1">
                 <p className="text-[11px] text-slate-600 flex items-center gap-1">
-                  <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                  收藏、条件与笔记全部自动保留
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  已通过官方数字签名安全校验 · 收藏、进度与笔记全部保留
                   {isHotPatch
                     ? ` · 仅 ${formatPatchSize(appUpdate.patchSizeBytes)}`
                     : appUpdate.sizeBytes
@@ -152,7 +148,7 @@ export const UpdateModal: React.FC<Props> = ({
                 </p>
                 {includesRulesUpgrade && (
                   <p className="text-[11px] text-emerald-700">
-                    ✓ 本次升级已同步包含最新山东招聘网址库，一次到位无需重复更新
+                    ✓ 本次升级已同步包含最新山东招聘网站清单，一步到位
                   </p>
                 )}
               </div>
@@ -178,7 +174,7 @@ export const UpdateModal: React.FC<Props> = ({
                 ) : (
                   <>
                     <Download className="w-3.5 h-3.5" />
-                    立即下载并一键安装升级
+                    立即下载并一键升级
                   </>
                 )}
               </button>
@@ -209,7 +205,7 @@ export const UpdateModal: React.FC<Props> = ({
 
         <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-[11px]">
           <span className="text-slate-400">
-            {isStagedReady ? '异常自动回退保护 · 安全无忧' : '实时无缓存通道 · 自动完整性校验'}
+            {isStagedReady ? '异常自动回退保护 · 安全无忧' : '官方离线数字签名校验 · 安全无忧'}
           </span>
           <button
             disabled={busy}

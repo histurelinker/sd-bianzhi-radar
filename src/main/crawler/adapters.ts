@@ -1,16 +1,19 @@
 import * as cheerio from 'cheerio';
 import { SourceConfig } from '../../shared/types';
-import { classifyNoticeStage } from '../parser/classifier';
+import { classifyFollowupNotice, classifyNoticeStage } from '../parser/classifier';
 import { renderSpaPage, smartFetch } from './http-client';
 
 export interface DiscoveredLink {
   title: string;
   url: string;
   dateHint?: string;
+  isPostExamFollowup?: boolean;
 }
 
 const SUBCOLUMN_KEYWORDS =
-  /(招考录用|公开招聘|事业单位招聘|人事考试|人才招聘|人才引进|招贤纳士|诚聘英才|招聘信息|招聘公告|招聘专栏|公告公示|通知公告|人事信息|招考信息|国企招聘)/;
+  /(招考录用|公开招聘|事业单位招聘|人事考试|人才招聘|人才引进|招贤纳士|诚聘英才|招聘信息|招聘公告|招聘专栏|公告公示|通知公告|人事信息|招考信息|国企招聘|人事招聘|医院招聘|校园招聘|社会招聘|加入我们|招聘启事|人力资源|人事人才|政务公开)/;
+
+const SECOND_HOP_KEYWORDS = /(招考录用|公开招聘|事业单位|人事考试|人才引进|招聘公告|通知公告)/;
 
 function resolveAbsUrl(href: string, baseUrl: string): string | null {
   const h = (href || '').trim();
@@ -24,29 +27,39 @@ function resolveAbsUrl(href: string, baseUrl: string): string | null {
     return null;
   }
   try {
-    return new URL(h, baseUrl).toString();
+    const u = new URL(h, baseUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.toString();
   } catch {
     return null;
   }
 }
 
-function cleanTitle(raw: string): string {
-  return raw
+export function cleanDiscoveredTitle(raw: string): string {
+  return (raw || '')
+    // 清除残缺 HTML 标签片段（修复如 `...面试递补的通知<b`）
+    .replace(/<[^>]*$/g, '')
+    .replace(/<[^>]+>/g, ' ')
     .replace(/&middot;|&nbsp;/gi, ' ')
-    .replace(/^[·•▪●\-–—\s]+/, '')
+    // 清除列表项常见的“主题：... 日期：2026-12-14”或前导日期“12-14 ”
+    .replace(/^主题[：:]\s*/g, '')
+    .replace(/\s*日期[：:]\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*$/g, '')
+    .replace(/^(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}\s+/g, '')
+    .replace(/\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/g, '')
+    .replace(/^[·•▪●\-–—\s|｜]+/, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 export function isValidCalendarYmd(year: number, month: number, day: number): boolean {
   if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
-  if (year < 2020 || year > 2035 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (year < 2015 || year > 2035 || month < 1 || month > 12 || day < 1 || day > 31) return false;
   const d = new Date(year, month - 1, day);
   return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day;
 }
 
 function extractDateNearText(str: string): string | undefined {
-  const matches = str.matchAll(/(?<!\d)(202[4-9])[-/.年](\d{1,2})[-/.月](\d{1,2})(?!\d)/g);
+  const matches = str.matchAll(/(?<!\d)(20(?:1[5-9]|2\d|3[0-5]))[-/.年](\d{1,2})[-/.月](\d{1,2})(?!\d)/g);
   for (const m of matches) {
     const y = Number(m[1]);
     const mo = Number(m[2]);
@@ -59,15 +72,44 @@ function extractDateNearText(str: string): string | undefined {
 }
 
 /**
- * 通用 HTML 链接提取（适配 TRS / 浪潮 / 博达 VSB / 地市集约化 / 大汉静态列表）
+ * 正确提取中国常见 eTLD+1 根域名：区分 .gov.cn / .edu.cn / .com.cn / .org.cn（3 段）与 .com / .cn / .net（2 段）
+ * 修复 `www.qiluhospital.cn` 把 `www.` 算进根域从而误拒 `hr.qiluhospital.cn`（P0-2）
  */
-export function extractLinksFromHtml(html: string, baseUrl: string, source: SourceConfig): DiscoveredLink[] {
+export function getRegistrableDomain(hostname: string): string {
+  const parts = (hostname || '').toLowerCase().replace(/\.$/, '').split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  const thirdLevelTlds = new Set(['gov.cn', 'edu.cn', 'com.cn', 'org.cn', 'net.cn', 'ac.cn']);
+  if (thirdLevelTlds.has(lastTwo)) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function compileSafeRegex(pattern?: string): RegExp | null {
+  if (!pattern) return null;
+  try {
+    return new RegExp(pattern, 'i');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 通用 HTML 链接提取（修复 dateHint 跨条污染、安全正则、O02 已报名后续考务通知识别）
+ */
+export function extractLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  source: SourceConfig,
+  opts?: { captureFollowups?: boolean }
+): DiscoveredLink[] {
   const $ = cheerio.load(html);
   const seen = new Set<string>();
   const out: DiscoveredLink[] = [];
 
-  const linkPattern = source.linkPattern ? new RegExp(source.linkPattern, 'i') : null;
-  const excludePattern = source.excludePattern ? new RegExp(source.excludePattern, 'i') : null;
+  const linkPattern = compileSafeRegex(source.linkPattern);
+  const excludePattern = compileSafeRegex(source.excludePattern);
 
   $('a[href]').each((_, el) => {
     const $a = $(el);
@@ -76,45 +118,62 @@ export function extractLinksFromHtml(html: string, baseUrl: string, source: Sour
     if (!abs || seen.has(abs)) return;
 
     const rawTitle = $a.attr('title') || $a.text() || '';
-    const title = cleanTitle(rawTitle);
+    const title = cleanDiscoveredTitle(rawTitle);
     if (title.length < 6 || title.length > 160) return;
 
-    if (linkPattern && !linkPattern.test(abs)) return;
-    if (excludePattern && excludePattern.test(abs)) return;
+    if (linkPattern && !linkPattern.test(abs) && !linkPattern.test(title)) return;
+    if (excludePattern && (excludePattern.test(abs) || excludePattern.test(title))) return;
 
-    // 过滤纯导航链接、栏目首页与附件下载直链
-    if (/\.(pdf|docx?|xlsx?|zip|rar|jpg|png|jpeg|gif)(\?.*)?$/i.test(abs)) return;
+    if (/\.(pdf|docx?|xlsx?|zip|rar|7z|jpg|png|jpeg|gif|mp4|wps|et)(\?.*)?$/i.test(abs)) return;
     if (/\/col\/col\d+\/index\.html?$/i.test(abs) || /\/channels\/ch\d+\/?$/i.test(abs)) return;
     if (/\/(index|default)\.(html?|shtml|aspx|jsp)$/i.test(abs) && title.length < 14) return;
 
     const stage = classifyNoticeStage(title);
-    if (stage !== 'recruitment' && stage !== 'supplement_extend' && stage !== 'cancel_adjust') {
+    const isFollowup = Boolean(opts?.captureFollowups && stage === 'post_exam_noise' && classifyFollowupNotice(title));
+    if (
+      stage !== 'recruitment' &&
+      stage !== 'supplement_extend' &&
+      stage !== 'cancel_adjust' &&
+      !isFollowup
+    ) {
       return;
     }
 
-    // 尝试从相邻兄弟/父容器抓取发文日期提示
-    const parentText = $a.closest('li, tr, div, dd').text() || '';
-    const dateHint = extractDateNearText(parentText) || extractDateNearText(abs);
+    // 修复 P0-4 跨条日期污染：仅当紧邻容器 li/tr/dd 内只包含 1 个主链接时才信任容器文本日期
+    let dateHint = extractDateNearText(abs);
+    if (!dateHint) {
+      const $item = $a.closest('li, tr, dd');
+      if ($item.length > 0 && $item.find('a[href]').length <= 2) {
+        dateHint = extractDateNearText($item.text() || '');
+      }
+    }
 
     seen.add(abs);
-    out.push({ title, url: abs, dateHint });
+    out.push({ title, url: abs, dateHint, isPostExamFollowup: isFollowup || undefined });
   });
 
   return out;
 }
 
 /**
- * 专门解析大汉新版集约化站群（如济南市人社局 col18625）：
- * 栏目页通过 `<script id="xxx" src="/cms_files/...">` 或 `<script type="text/xml">` 注入文章列表
+ * 解析大汉 JCMS 站群（覆盖静态 XML、unit JS 片段以及山东地市/济南各区县高频使用的 dataproxy.jsp 接口）
  */
-async function extractDahanJsFragmentLinks(
+async function extractDahanLinks(
   html: string,
   baseUrl: string,
   source: SourceConfig,
-  bypassProxy: boolean
+  bypassProxy: boolean,
+  captureFollowups: boolean
 ): Promise<DiscoveredLink[]> {
   const results: DiscoveredLink[] = [];
   const seen = new Set<string>();
+  const fetchOpts = {
+    timeoutMs: 9000,
+    bypassProxy,
+    encoding: source.encoding || 'auto',
+    allowLegacyTls: source.allowLegacyTls,
+    allowHttpFallback: source.allowHttpFallback,
+  };
 
   const pushUnique = (items: DiscoveredLink[]) => {
     for (const it of items) {
@@ -125,188 +184,292 @@ async function extractDahanJsFragmentLinks(
     }
   };
 
-  // 1. 先查内嵌 `<script type="text/xml">` 或 `CDATA`（经典大汉 JCMS 写法）
+  // 1) 内联 <script type="text/xml"> CDATA 片段
   const cdataMatches = html.matchAll(/<record><!\[CDATA\[([\s\S]*?)\]\]><\/record>/gi);
   for (const m of cdataMatches) {
-    pushUnique(extractLinksFromHtml(m[1], baseUrl, source));
+    pushUnique(extractLinksFromHtml(m[1], baseUrl, source, { captureFollowups }));
   }
 
-  // 2. 查新版大汉 `authorizedReadUnitId` 对应的 `/cms_files/...js` 动态数据脚本
-  const unitScripts = [
-    ...html.matchAll(/authorizedReadUnitId\s*=\s*["']([a-f0-9]+)["'][\s\S]{0,200}?src=["']([^"']+)["']/gi),
-    ...html.matchAll(/<script[^>]+src=["']([^"']*\/cms_files\/[^"']*unit[^"']*\.js[^"']*)["']/gi),
-  ];
-
-  const scriptUrls = new Set<string>();
-  for (const m of unitScripts) {
-    const src = m[2] || m[1];
-    const abs = resolveAbsUrl(src, baseUrl);
-    if (abs) scriptUrls.add(abs);
+  // 2) 外链 /cms_files/... 或 /jcms_files/... JS 片段（不限于含 unit）
+  const scriptSrcMatches = html.matchAll(
+    /<script[^>]+src=["']([^"']*(?:cms_files|jcms_files)[^"']*\.js[^"']*)["']/gi
+  );
+  const scriptUrls: string[] = [];
+  for (const m of scriptSrcMatches) {
+    const abs = resolveAbsUrl(m[1], baseUrl);
+    if (abs) scriptUrls.push(abs);
   }
-
-  for (const sUrl of [...scriptUrls].slice(0, 3)) {
+  for (const sUrl of scriptUrls.slice(0, 4)) {
     try {
-      const resp = await smartFetch(sUrl, { timeoutMs: 8000, bypassProxy, encoding: source.encoding || 'auto' });
-      if (resp.status === 200 && resp.body) {
-        // 解析 document.write(...) 或转义 HTML 片段
-        const unescaped = resp.body
-          .replace(/\\"/g, '"')
-          .replace(/\\'/g, "'")
-          .replace(/\\\//g, '/')
-          .replace(/\\n|\\r|\\t/g, ' ');
-        pushUnique(extractLinksFromHtml(unescaped, baseUrl, source));
+      const resp = await smartFetch(sUrl, fetchOpts);
+      if (resp.status >= 200 && resp.status < 300) {
+        const unescaped = resp.body.replace(/\\"/g, '"').replace(/\\\//g, '/').replace(/\\'/g, "'");
+        pushUnique(extractLinksFromHtml(unescaped, baseUrl, source, { captureFollowups }));
       }
     } catch {
-      // ignore single fragment failure
+      // ignore
     }
   }
 
-  // 3. 兜底提取当前页普通链接
-  pushUnique(extractLinksFromHtml(html, baseUrl, source));
+  // 3) 大汉动态 dataproxy.jsp 接口（山东地市与济南区县站群核心列表接口，P0-2）
+  const colIdMatch =
+    html.match(/columnid["']?\s*[:=]\s*["']?(\d{3,8})/i) ||
+    baseUrl.match(/\/col\/col(\d{3,8})\//i);
+  const unitIdMatch = html.match(/unitid["']?\s*[:=]\s*["']?(\d{3,8})/i);
+  const webIdMatch = html.match(/(?:webid|appid)["']?\s*[:=]\s*["']?(\d{1,6})/i);
+  if (colIdMatch && unitIdMatch) {
+    try {
+      const origin = new URL(baseUrl).origin;
+      const colId = colIdMatch[1];
+      const unitId = unitIdMatch[1];
+      const webId = webIdMatch ? webIdMatch[1] : '1';
+      // 抓取前 2 页（每页 25 条）
+      for (let page = 0; page < 2; page += 1) {
+        const startRecord = page * 25 + 1;
+        const endRecord = startRecord + 24;
+        const proxyUrl = `${origin}/module/web/jpage/dataproxy.jsp?startrecord=${startRecord}&endrecord=${endRecord}&perpage=25&col=1&appid=${webId}&webid=${webId}&path=%2F&columnid=${colId}&sourceContentType=1&unitid=${unitId}&webname=&permissiontype=0`;
+        const resp = await smartFetch(proxyUrl, { ...fetchOpts, timeoutMs: 8000 });
+        if (resp.status >= 200 && resp.status < 300 && resp.body.length > 80) {
+          const recs = [...resp.body.matchAll(/<record><!\[CDATA\[([\s\S]*?)\]\]><\/record>/gi)];
+          if (recs.length === 0) break;
+          for (const rm of recs) {
+            pushUnique(extractLinksFromHtml(rm[1], baseUrl, source, { captureFollowups }));
+          }
+          if (recs.length < 20) break;
+        } else {
+          break;
+        }
+      }
+    } catch {
+      // ignore dataproxy fallback failure
+    }
+  }
+
   return results;
 }
 
 /**
- * 1 跳自动发现区县/高校/医院首页里的“招聘/招考/人才引进”子栏目并深入抓取
+ * 发现第 2 页翻页链接（覆盖 TRS index_1.html / 博达 list/2.htm / 通用下一页）
  */
-function discoverRecruitmentSubcolumns(html: string, baseUrl: string): string[] {
+function findNextPageUrl(html: string, baseUrl: string): string | null {
   const $ = cheerio.load(html);
-  const origin = new URL(baseUrl).origin;
-  const candidates: { url: string; score: number }[] = [];
+  const baseDomain = getRegistrableDomain(new URL(baseUrl).hostname);
+  let candidate: string | null = null;
+  $('a[href]').each((_, el) => {
+    if (candidate) return;
+    const text = ($(el).text() || '').replace(/\s+/g, '').trim();
+    const href = $(el).attr('href') || '';
+    if (text === '下一页' || text === '下页' || text === '2' || text === '>') {
+      const abs = resolveAbsUrl(href, baseUrl);
+      if (abs && abs !== baseUrl) {
+        try {
+          if (getRegistrableDomain(new URL(abs).hostname) === baseDomain) {
+            candidate = abs;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+  return candidate;
+}
+
+/**
+ * 从首页发现“招考录用 / 公开招聘 / 通知公告 / 政务公开”等高价值子栏目
+ */
+function discoverSubcolumns(html: string, baseUrl: string, secondHop = false): string[] {
+  const $ = cheerio.load(html);
+  const scored: { url: string; score: number }[] = [];
   const seen = new Set<string>([baseUrl]);
+  const baseDomain = getRegistrableDomain(new URL(baseUrl).hostname);
+  const kwRe = secondHop ? SECOND_HOP_KEYWORDS : SUBCOLUMN_KEYWORDS;
 
   $('a[href]').each((_, el) => {
     const $a = $(el);
-    const text = cleanTitle($a.attr('title') || $a.text() || '');
-    if (!text || text.length > 26) return;
-    if (!SUBCOLUMN_KEYWORDS.test(text)) return;
+    const text = cleanDiscoveredTitle($a.attr('title') || $a.text() || '');
+    if (!text || text.length > 28) return;
+    if (!kwRe.test(text)) return;
 
     const abs = resolveAbsUrl($a.attr('href') || '', baseUrl);
     if (!abs || seen.has(abs)) return;
-    // 只深入同域名或同父域的政务栏目，避免跳去无关外站
     try {
-      const targetHost = new URL(abs).hostname;
-      const baseHost = new URL(origin).hostname;
-      const baseRoot = baseHost.split('.').slice(-3).join('.');
-      if (!targetHost.endsWith(baseRoot)) return;
+      const u = new URL(abs);
+      if (getRegistrableDomain(u.hostname) !== baseDomain) return;
     } catch {
       return;
     }
 
-    seen.add(abs);
     let score = 1;
-    if (/(事业单位招聘|公开招聘|招考录用|人才招聘|招聘专栏)/.test(text)) score = 10;
-    else if (/(人才引进|招聘信息|招考信息|诚聘英才)/.test(text)) score = 8;
-    else if (/(通知公告|公告公示)/.test(text)) score = 4;
-    candidates.push({ url: abs, score });
+    if (/公开招聘|招考录用|事业单位招聘|人才招聘|人事招聘|医院招聘|招聘公告|招聘专栏|校园招聘|社会招聘/.test(text)) {
+      score = 10;
+    } else if (/人才引进|招贤纳士|诚聘英才|招聘信息|人事考试|招考信息|国企招聘|招聘启事/.test(text)) {
+      score = 8;
+    } else if (/人事人才|人力资源|加入我们/.test(text)) {
+      score = 6;
+    } else if (/通知公告|公告公示/.test(text)) {
+      score = 4;
+    } else if (/政务公开/.test(text)) {
+      score = 2;
+    }
+
+    seen.add(abs);
+    scored.push({ url: abs, score });
   });
 
-  return candidates
+  return scored
     .sort((a, b) => b.score - a.score)
-    .slice(0, 2)
-    .map((c) => c.url);
+    .slice(0, secondHop ? 2 : 4)
+    .map((s) => s.url);
 }
 
 /**
- * 6 合 1 通用采集入口：根据站点配置与实测特征自动调度最合适的解析适配器
+ * 判断页面是否为需要浏览器渲染的 SPA 空壳或 WAF 挑战页（放宽旧版 `< 6000` 硬限制 P0-2）
  */
-export async function crawlSourceListings(
+export function looksLikeSpaOrWafChallenge(status: number, body: string, extractedCount: number): boolean {
+  if (status === 412 || status === 521 || status === 202) return true;
+  if (extractedCount > 0) return false;
+  const hasSpaMarkers =
+    /id=["'](?:app|root|__next|__nuxt)["']|window\.__INITIAL_STATE__|__NEXT_DATA__|webpackJsonp|vite\/client/i.test(
+      body
+    );
+  const chineseChars = (body.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/gi, '').match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (hasSpaMarkers && chineseChars < 180) return true;
+  if (body.length < 3000 && chineseChars < 60) return true;
+  return false;
+}
+
+/**
+ * 执行单站点列表发现（支持大汉 dataproxy、2 页翻页、2 跳子栏目、WAF 412 / SPA 渲染与 O02 考后跟踪）
+ */
+export async function discoverSourceLinks(
   source: SourceConfig,
-  bypassProxy: boolean
-): Promise<{ links: DiscoveredLink[]; httpStatus: number; latencyMs: number; finalUrl: string }> {
+  bypassProxy: boolean,
+  opts?: { captureFollowups?: boolean }
+): Promise<{
+  links: DiscoveredLink[];
+  httpStatus: number;
+  latencyMs: number;
+  usedSpa?: boolean;
+}> {
+  const captureFollowups = Boolean(opts?.captureFollowups);
   const entryUrls = [source.url, ...(source.extraUrls || [])];
   const allLinks: DiscoveredLink[] = [];
-  const seenUrls = new Set<string>();
-  let mainStatus = 0;
-  let mainLatency = 0;
-  let mainFinalUrl = source.url;
+  const seenUrl = new Set<string>();
+  let firstStatus = 0;
+  let totalLatency = 0;
+  let usedSpa = false;
 
-  const mergeLinks = (items: DiscoveredLink[]) => {
+  const fetchOpts = {
+    timeoutMs: 11000,
+    bypassProxy,
+    encoding: source.encoding || 'auto',
+    allowLegacyTls: source.allowLegacyTls,
+    allowHttpFallback: source.allowHttpFallback,
+  };
+
+  const pushUnique = (items: DiscoveredLink[]) => {
     for (const it of items) {
-      if (!seenUrls.has(it.url)) {
-        seenUrls.add(it.url);
+      if (!seenUrl.has(it.url)) {
+        seenUrl.add(it.url);
         allLinks.push(it);
       }
     }
   };
 
-  for (let i = 0; i < entryUrls.length; i++) {
-    const u = entryUrls[i];
-    const resp =
-      source.adapter === 'spa_browser' || source.requiresBrowser
-        ? await renderSpaPage(u, 15000)
-        : await smartFetch(u, { timeoutMs: 10000, bypassProxy, encoding: source.encoding || 'auto' });
+  const inspectListHtml = async (html: string, finalUrl: string, allowPagination: boolean) => {
+    const htmlLinks = extractLinksFromHtml(html, finalUrl, source, { captureFollowups });
+    pushUnique(htmlLinks);
 
-    if (i === 0) {
-      mainStatus = resp.status;
-      mainLatency = resp.latencyMs;
-      mainFinalUrl = resp.finalUrl;
-    }
-
-    if (resp.status < 200 || resp.status >= 400 || !resp.body) continue;
-
-    // 针对大汉新版/旧版站群做专用片段抓取
-    const isDahan =
+    if (
       source.adapter === 'dahan_js_fragment' ||
       source.adapter === 'dahan_jcms' ||
-      resp.body.includes('authorizedReadUnitId') ||
-      resp.body.includes('jcms_files') ||
-      resp.body.includes('<record><![CDATA[');
-
-    let found: DiscoveredLink[] = [];
-    if (isDahan) {
-      found = await extractDahanJsFragmentLinks(resp.body, resp.finalUrl, source, bypassProxy);
-    } else {
-      found = extractLinksFromHtml(resp.body, resp.finalUrl, source);
+      html.includes('cms_files') ||
+      html.includes('jcms_files') ||
+      html.includes('dataproxy.jsp') ||
+      html.includes('text/xml')
+    ) {
+      const dahanLinks = await extractDahanLinks(html, finalUrl, source, bypassProxy, captureFollowups);
+      pushUnique(dahanLinks);
     }
 
-    // 如果检测到页面是极短 SPA 空壳（例如山东高速/国聘网），自动升档用隐身渲染器重试
+    // 对精准栏目页追加抓取第 2 页，避免大统考高峰漏抓第 2 页
+    if (allowPagination && allLinks.length > 0 && allLinks.length < 35) {
+      const page2 = findNextPageUrl(html, finalUrl);
+      if (page2) {
+        try {
+          const p2Resp = await smartFetch(page2, { ...fetchOpts, timeoutMs: 8500 });
+          if (p2Resp.status >= 200 && p2Resp.status < 300) {
+            pushUnique(extractLinksFromHtml(p2Resp.body, p2Resp.finalUrl, source, { captureFollowups }));
+          }
+        } catch {
+          // ignore pagination error
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < entryUrls.length; i += 1) {
+    const u = entryUrls[i];
+    const resp =
+      source.requiresBrowser || source.adapter === 'spa_browser'
+        ? ((usedSpa = true), await renderSpaPage(u, 15000, Boolean(source.allowLegacyTls)))
+        : await smartFetch(u, fetchOpts);
+
+    if (i === 0) firstStatus = resp.status;
+    totalLatency += resp.latencyMs;
+
+    if (resp.status >= 200 && resp.status < 400) {
+      await inspectListHtml(resp.body, resp.finalUrl, i === 0);
+    }
+
+    // SPA 空壳或 412/521 WAF 自动升档隐身浏览器渲染
     if (
-      found.length === 0 &&
       !source.requiresBrowser &&
-      resp.body.length < 6000 &&
-      /(<div id="app"|<div id="root"|window\.__INITIAL_STATE__)/i.test(resp.body)
+      source.adapter !== 'spa_browser' &&
+      looksLikeSpaOrWafChallenge(resp.status, resp.body, allLinks.length)
     ) {
       try {
-        const rendered = await renderSpaPage(u, 14000);
-        if (rendered.status >= 200 && rendered.status < 400 && rendered.body) {
-          found = extractLinksFromHtml(rendered.body, rendered.finalUrl, source);
-        }
+        const spaResp = await renderSpaPage(u, 14000, Boolean(source.allowLegacyTls));
+        usedSpa = true;
+        firstStatus = spaResp.status || firstStatus;
+        await inspectListHtml(spaResp.body, spaResp.finalUrl, false);
       } catch {
-        // ignore spa fallback error
+        // ignore spa fallback failure
       }
     }
 
-    mergeLinks(found);
-
-    // 若首页直接命中的招聘条数较少（如区县政府网/高校/医院首页），自动 1 跳钻入“公开招聘/人才引进/通知公告”子栏
-    if (i === 0 && found.length < 5) {
-      const subCols = discoverRecruitmentSubcolumns(resp.body, resp.finalUrl);
-      for (const subUrl of subCols) {
+    // 2 跳子栏目发现（针对仍落在首页的源，最多进入 2 跳找到招考录用栏目）
+    if (i === 0 && allLinks.length < 4 && resp.status >= 200 && resp.status < 400) {
+      const subCols = discoverSubcolumns(resp.body, resp.finalUrl, false);
+      for (const subUrl of subCols.slice(0, 3)) {
         try {
-          const subResp = await smartFetch(subUrl, {
-            timeoutMs: 9000,
-            bypassProxy,
-            encoding: source.encoding || 'auto',
-          });
-          if (subResp.status >= 200 && subResp.status < 400 && subResp.body) {
-            const subLinks =
-              subResp.body.includes('authorizedReadUnitId') || subResp.body.includes('<record><![CDATA[')
-                ? await extractDahanJsFragmentLinks(subResp.body, subResp.finalUrl, source, bypassProxy)
-                : extractLinksFromHtml(subResp.body, subResp.finalUrl, source);
-            mergeLinks(subLinks);
+          const subResp = await smartFetch(subUrl, { ...fetchOpts, timeoutMs: 8500 });
+          if (subResp.status >= 200 && subResp.status < 300) {
+            const beforeCount = allLinks.length;
+            await inspectListHtml(subResp.body, subResp.finalUrl, true);
+            // 若 1 跳进的是“政务公开”中转页仍无链接，再跳 1 层找“招考录用/公开招聘”
+            if (allLinks.length === beforeCount && allLinks.length < 3) {
+              const hop2Cols = discoverSubcolumns(subResp.body, subResp.finalUrl, true);
+              for (const h2 of hop2Cols.slice(0, 1)) {
+                try {
+                  const h2Resp = await smartFetch(h2, { ...fetchOpts, timeoutMs: 8000 });
+                  if (h2Resp.status >= 200 && h2Resp.status < 300) {
+                    await inspectListHtml(h2Resp.body, h2Resp.finalUrl, false);
+                  }
+                } catch {
+                  // ignore hop2 error
+                }
+              }
+            }
           }
         } catch {
           // ignore subcolumn error
         }
+        if (allLinks.length >= 12) break;
       }
     }
   }
 
-  return {
-    links: allLinks.slice(0, 35), // 单站只取最新前 35 条，保证单机刷新极速
-    httpStatus: mainStatus,
-    latencyMs: mainLatency,
-    finalUrl: mainFinalUrl,
-  };
+  return { links: allLinks, httpStatus: firstStatus || 200, latencyMs: totalLatency, usedSpa };
 }

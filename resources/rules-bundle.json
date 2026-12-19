@@ -1,8 +1,8 @@
 {
-  "version": "2026.12.14.1",
-  "updatedAt": "2026-12-14T02:31:12.620Z",
-  "changelog": "初始全量五层规则库：覆盖省级超级母源、全16地市、全136区县、47所省内公办高校、32家重点公立医院、28家央国企及银行、3个免登录补漏源与16市公众号核查目录",
-  "minAppVersion": "1.0.0",
+  "version": "2026.12.20.1",
+  "updatedAt": "2026-12-19T16:19:32.510Z",
+  "changelog": "v2.0.0 规则大升级：修复德州平原/菏泽郓城/临沂人民医院 3 处外省错误源与山建大 404；为 32 个老旧高校/医院/银行站配置白名单 TLS 兼容；收紧国企全国站山东过滤；内置 2027 年法定节假日调休日历。",
+  "minAppVersion": "2.0.0",
   "sources": [
     {
       "id": "prov-hrss-notice",
@@ -432,7 +432,8 @@
       "priority": 2,
       "defaultCategory": "soe_direct",
       "layer": "city",
-      "enabled": true
+      "enabled": true,
+      "allowLegacyTls": true
     },
     {
       "id": "city-dz-hrss",
@@ -1060,7 +1061,8 @@
       "adapter": "dahan_jcms",
       "enabled": true,
       "priority": 3,
-      "defaultCategory": "public_official"
+      "defaultCategory": "public_official",
+      "allowLegacyTls": true
     },
     {
       "id": "county-046",
@@ -1812,11 +1814,12 @@
       "layer": "county",
       "city": "德州",
       "county": "平原县",
-      "url": "http://www.pingyuan.gov.cn/",
+      "url": "http://www.zgpingyuan.gov.cn/",
       "adapter": "auto",
       "enabled": true,
       "priority": 3,
-      "defaultCategory": "public_official"
+      "defaultCategory": "public_official",
+      "notes": "v2.0.0 修正原广东平远错误网址为山东德州平原县官网"
     },
     {
       "id": "county-109",
@@ -2124,11 +2127,12 @@
       "layer": "county",
       "city": "菏泽",
       "county": "郓城县",
-      "url": "http://www.yuncheng.gov.cn/",
+      "url": "http://www.cnyc.gov.cn/",
       "adapter": "auto",
       "enabled": true,
       "priority": 3,
-      "defaultCategory": "public_official"
+      "defaultCategory": "public_official",
+      "notes": "v2.0.0 修正原山西运城错误网址为山东菏泽郓城县官网"
     },
     {
       "id": "county-135",
@@ -2196,7 +2200,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-005",
@@ -2218,7 +2223,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-007",
@@ -2262,7 +2268,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-011",
@@ -2284,7 +2291,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-013",
@@ -2295,7 +2303,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-014",
@@ -2328,7 +2337,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-017",
@@ -2372,18 +2382,20 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-021",
       "name": "山东建筑大学人事处",
       "layer": "university",
       "city": "济南",
-      "url": "https://www.sdjzu.edu.cn/rsc/",
+      "url": "https://www.sdjzu.edu.cn/rsce/",
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "notes": "v2.0.0 修正原 /rsc/ 404 为当前人事处正式地址 /rsce/"
     },
     {
       "id": "univ-022",
@@ -2394,7 +2406,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-023",
@@ -2427,7 +2440,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-026",
@@ -2438,7 +2452,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-027",
@@ -2537,7 +2552,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-036",
@@ -2548,7 +2564,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-037",
@@ -2603,7 +2620,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-042",
@@ -2625,7 +2643,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "univ-044",
@@ -2669,7 +2688,8 @@
       "adapter": "boda_vsb",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-001",
@@ -2724,7 +2744,10 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "extraUrls": [
+        "https://www.sdszyy.net/"
+      ]
     },
     {
       "id": "hosp-006",
@@ -2735,7 +2758,9 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true,
+      "allowHttpFallback": true
     },
     {
       "id": "hosp-007",
@@ -2746,7 +2771,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowHttpFallback": true
     },
     {
       "id": "hosp-008",
@@ -2757,7 +2783,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-009",
@@ -2790,7 +2817,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-012",
@@ -2801,7 +2829,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-013",
@@ -2867,7 +2896,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-019",
@@ -2878,7 +2908,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-020",
@@ -2889,7 +2920,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-021",
@@ -2900,7 +2932,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-022",
@@ -2944,7 +2977,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-026",
@@ -2955,7 +2989,8 @@
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "allowLegacyTls": true
     },
     {
       "id": "hosp-027",
@@ -2973,11 +3008,12 @@
       "name": "临沂市人民医院",
       "layer": "hospital",
       "city": "临沂",
-      "url": "https://www.lyhospital.com/",
+      "url": "http://www.ly120.cn/",
       "adapter": "auto",
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "control_quota"
+      "defaultCategory": "control_quota",
+      "notes": "v2.0.0 修正原洛阳三院错误网址为临沂市人民医院官网"
     },
     {
       "id": "hosp-029",
@@ -3033,7 +3069,8 @@
       "requiresBrowser": true,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "linkPattern": "(山东|济南|青岛|淄博|枣庄|东营|烟台|潍坊|济宁|泰安|威海|日照|临沂|德州|聊城|滨州|菏泽|齐鲁)"
     },
     {
       "id": "soe-002",
@@ -3045,7 +3082,8 @@
       "requiresBrowser": true,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "linkPattern": "(山东|国网山东|鲁能|齐鲁|济南|青岛)"
     },
     {
       "id": "soe-003",
@@ -3057,7 +3095,8 @@
       "requiresBrowser": false,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "linkPattern": "(山东|中烟|青岛|济南|青州|滕州|颐中|齐鲁)"
     },
     {
       "id": "soe-004",
@@ -3105,7 +3144,8 @@
       "requiresBrowser": true,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "allowLegacyTls": true
     },
     {
       "id": "soe-008",
@@ -3141,7 +3181,8 @@
       "requiresBrowser": false,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "allowLegacyTls": true
     },
     {
       "id": "soe-011",
@@ -3297,7 +3338,8 @@
       "requiresBrowser": false,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "allowLegacyTls": true
     },
     {
       "id": "soe-024",
@@ -3309,7 +3351,8 @@
       "requiresBrowser": false,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "allowLegacyTls": true
     },
     {
       "id": "soe-025",
@@ -3333,7 +3376,8 @@
       "requiresBrowser": false,
       "enabled": true,
       "priority": 2,
-      "defaultCategory": "soe_direct"
+      "defaultCategory": "soe_direct",
+      "allowLegacyTls": true
     },
     {
       "id": "soe-027",
@@ -3396,7 +3440,8 @@
       "adapter": "generic_html",
       "enabled": true,
       "priority": 3,
-      "notes": "辅助交叉补漏源"
+      "notes": "辅助交叉补漏源",
+      "allowHttpFallback": true
     }
   ],
   "wechatDirectory": [
@@ -3694,5 +3739,52 @@
       "focus": "菏泽城投、财金、投资发展集团等市县国企",
       "category": "市属国企"
     }
-  ]
+  ],
+  "majorsVersion": "moe-2026-ug-2022-pg-v1",
+  "holidays": {
+    "version": "2027.1",
+    "holidays": [
+      "2027-01-01",
+      "2027-01-02",
+      "2027-01-03",
+      "2027-02-05",
+      "2027-02-06",
+      "2027-02-07",
+      "2027-02-08",
+      "2027-02-09",
+      "2027-02-10",
+      "2027-02-11",
+      "2027-02-12",
+      "2027-04-03",
+      "2027-04-04",
+      "2027-04-05",
+      "2027-05-01",
+      "2027-05-02",
+      "2027-05-03",
+      "2027-05-04",
+      "2027-05-05",
+      "2027-06-09",
+      "2027-06-10",
+      "2027-06-11",
+      "2027-09-15",
+      "2027-09-16",
+      "2027-09-17",
+      "2027-10-01",
+      "2027-10-02",
+      "2027-10-03",
+      "2027-10-04",
+      "2027-10-05",
+      "2027-10-06",
+      "2027-10-07"
+    ],
+    "workdays": [
+      "2027-02-14",
+      "2027-04-24",
+      "2027-05-08",
+      "2027-06-12",
+      "2027-09-18",
+      "2027-09-26",
+      "2027-10-09"
+    ]
+  }
 }

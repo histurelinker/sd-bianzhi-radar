@@ -1,92 +1,406 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import initSqlJs, { Database, SqlJsStatic } from 'sql.js';
 import * as XLSX from 'xlsx';
 import {
-  AiEligibilityReview,
+  APPLICATION_STAGE_META,
+  buildPositionKey,
+  CURRENT_CLEANUP_VERSION,
+  CURRENT_GEO_VERSION,
+  CURRENT_PARSER_VERSION,
+  CURRENT_SEARCH_INDEX_VERSION,
+  DB_USER_VERSION,
+  ELIGIBILITY_META,
+  parseLocalDateTimeMs,
+} from '../../shared/constants';
+import {
   Announcement,
   AnnouncementFilter,
   AnnouncementRequirements,
-  AppSettings,
+  ApplicationStage,
+  ApplicationTrackerRecord,
   AttachmentInfo,
+  CalendarEventItem,
   CandidateProfile,
   DashboardStats,
-  ParseState,
+  ExamSchedule,
+  GlobalFitStats,
   PositionRow,
+  SavedPositionRecord,
   SourceConfig,
   SourceHealth,
+  TrialProfilePreset,
+  UiPreferences,
 } from '../../shared/types';
+import { evaluateAnnouncementFit, hasConfiguredProfile } from '../../shared/matcher';
 import { CATEGORY_META, STATUS_META } from '../../shared/shandong-regions';
-import {
-  DEFAULT_CANDIDATE_PROFILE,
-  evaluateAnnouncementFit,
-  hasConfiguredProfile,
-  isGarbagePositionRow,
-} from '../../shared/matcher';
-import { classifyNoticeStage, isDirectoryIndexUrl } from '../parser/classifier';
-import { classifyAttachmentDocumentKind, computeTableCoverage } from '../parser/attachments';
+import { classifyNoticeStage } from '../parser/classifier';
 import { computeRegistrationStatus } from '../parser/deadline';
 import { formatDateYmd } from '../parser/holidays';
+import { sanitizeStoredPositions } from '../parser/attachments';
 
-export const CURRENT_PARSER_VERSION = 4;
+export { CURRENT_PARSER_VERSION };
 
-function isValidIsoYmd(ymd: string): boolean {
-  const m = (ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return false;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  if (y < 2020 || y > 2035 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
-  const dt = new Date(y, mo - 1, d);
-  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d;
+export interface SecretCryptoAdapter {
+  isAvailable: () => boolean;
+  encrypt: (plain: string) => string; // base64
+  decrypt: (encoded: string) => string;
 }
 
-export const DEFAULT_SETTINGS: AppSettings = {
+const FALLBACK_NOOP_CRYPTO: SecretCryptoAdapter = {
+  isAvailable: () => false,
+  encrypt: (p) => `plain:${Buffer.from(p, 'utf-8').toString('base64')}`,
+  decrypt: (e) => {
+    if (e.startsWith('plain:')) return Buffer.from(e.slice(6), 'base64').toString('utf-8');
+    return '';
+  },
+};
+
+export const DEFAULT_SETTINGS = {
   favoriteCities: ['济南', '青岛'],
   bypassProxyForDomestic: true,
   concurrency: 12,
   autoCheckUpdateOnStart: true,
   autoCrawlIntervalHours: 4,
   notifyOnUrgentOrNew: true,
+  minimizeToTrayOnClose: true,
+  launchAtStartup: false,
+  trayFirstHintShown: false,
+  enableLocalOcr: true,
   maintainerMode: false,
   updateRepo: 'histurelinker/sd-bianzhi-radar',
   customMirrorBase: '',
   githubPublishToken: '',
-  projectRoot: 'E:\\开发项目\\sd-bianzhi-radar',
+  projectRoot: '',
   aiEnabled: false,
   aiBaseUrl: 'https://api.deepseek.com/v1',
   aiApiKey: '',
   aiModel: 'deepseek-chat',
   profileOnboardingDone: false,
+  uiPreferences: {} as UiPreferences,
 };
 
-export class RadarDatabase {
-  private db!: SqlJsDatabase;
-  private dbPath: string;
-  private wasmPath: string;
-  private dirty = false;
-  private closed = false;
-  private cachedSettings: AppSettings = { ...DEFAULT_SETTINGS };
-  private cachedProfile: CandidateProfile = { ...DEFAULT_CANDIDATE_PROFILE };
+export const DEFAULT_CANDIDATE_PROFILE: CandidateProfile = {
+  enabled: false,
+  education: '',
+  professionalTitle: '',
+  fullTime: true,
+  hasDegree: true,
+  majors: [],
+  birthYearMonth: '',
+  gradStatus: '',
+  gradYear: null,
+  politicalStatus: '',
+  workYears: null,
+  certificates: [],
+  explicitMissingCerts: [],
+  hukouCity: '',
+  hukouCounty: '',
+  originCity: '',
+  gender: '',
+  excludeKeywords: [],
+  universityTier: '',
+  firstDegreeFullTime: true,
+  specialIdentities: [],
+  priorEducations: [],
+};
 
-  constructor(dbPath: string, wasmPath: string) {
-    this.dbPath = dbPath;
-    this.wasmPath = wasmPath;
+function maskSecret(val: string): string {
+  const s = (val || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '****';
+  return `${s.slice(0, 4)}****${s.slice(-4)}`;
+}
+
+function sha256Buf(buf: Uint8Array | Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function buildAnnouncementSearchText(a: {
+  title?: string;
+  organization?: string;
+  summary?: string;
+  city?: string;
+  county?: string;
+  sourceName?: string;
+  ocrText?: string;
+  positions?: PositionRow[];
+  requirements?: AnnouncementRequirements;
+}): string {
+  const parts: string[] = [
+    a.title || '',
+    a.organization || '',
+    a.summary || '',
+    a.city || '',
+    a.county || '',
+    a.sourceName || '',
+    a.ocrText || '',
+  ];
+  if (a.requirements) {
+    if (a.requirements.educationText) parts.push(a.requirements.educationText);
+    if (a.requirements.titleText) parts.push(a.requirements.titleText);
+    if (a.requirements.ageText) parts.push(a.requirements.ageText);
+    if (a.requirements.gradText) parts.push(a.requirements.gradText);
+    if (a.requirements.majorsMentioned?.length) parts.push(a.requirements.majorsMentioned.join(' '));
+    if (a.requirements.certsRequired?.length) parts.push(a.requirements.certsRequired.join(' '));
+    if (a.requirements.hukouRequired?.length) parts.push(a.requirements.hukouRequired.join(' '));
+    if (a.requirements.cardBadges?.length) parts.push(a.requirements.cardBadges.join(' '));
+  }
+  if (Array.isArray(a.positions) && a.positions.length > 0) {
+    for (const p of a.positions.slice(0, 1200)) {
+      parts.push(
+        [
+          p.positionCode,
+          p.unit,
+          p.postName,
+          p.education,
+          p.degree,
+          p.professionalTitle,
+          p.major,
+          p.age,
+          p.gradStatus,
+          p.political,
+          p.workExp,
+          p.gender,
+          p.other,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
+    }
+  }
+  return parts.join('\n').replace(/\s+/g, ' ').trim().slice(0, 180000);
+}
+
+function normalizeCandidateProfile(raw: Partial<CandidateProfile> | null | undefined): CandidateProfile {
+  const merged: CandidateProfile = { ...DEFAULT_CANDIDATE_PROFILE, ...(raw || {}) };
+  // 关键修正（Codex M06）：旧版 cpc 明确标注“中共党员（含预备）”，严禁盲迁为正式党员 cpc_full
+  if (merged.politicalStatus === 'cpc') {
+    merged.politicalStatus = 'cpc_unconfirmed';
+  }
+  if (!Array.isArray(merged.majors)) merged.majors = [];
+  if (!Array.isArray(merged.certificates)) merged.certificates = [];
+  if (!Array.isArray(merged.explicitMissingCerts)) merged.explicitMissingCerts = [];
+  if (!Array.isArray(merged.excludeKeywords)) merged.excludeKeywords = [];
+  if (!Array.isArray(merged.specialIdentities)) merged.specialIdentities = [];
+  if (!Array.isArray(merged.priorEducations)) merged.priorEducations = [];
+  return merged;
+}
+
+export class RadarDatabase {
+  private SQL!: SqlJsStatic;
+  private db!: Database;
+  private closed = false;
+  private acceptingWrites = true;
+  private inTransactionDepth = 0;
+
+  // B05 单写入串行队列状态
+  private mutationRevision = 0;
+  private persistedRevision = 0;
+  private inFlightSave: Promise<void> | null = null;
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private firstDirtyAt: number | null = null;
+  private persistWaiters: Array<{ rev: number; resolve: () => void; reject: (err: Error) => void }> = [];
+  private readonly debounceMs = 1200;
+  private readonly maxWaitMs = 5000;
+
+  // B06 自愈与恢复状态
+  public recoveryMode = false;
+  public recoveryMessage = '';
+  public recoveredFromBackup: string | null = null;
+
+  private cachedSettings = { ...DEFAULT_SETTINGS };
+  private cachedProfile: CandidateProfile = { ...DEFAULT_CANDIDATE_PROFILE };
+  private onSaveError?: (err: Error) => void;
+  private secretCrypto: SecretCryptoAdapter = FALLBACK_NOOP_CRYPTO;
+
+  // M02 轻量主列表匹配缓存（绑定 profileHash + dataRev + dayKey）
+  private listEvalCacheKey = '';
+  private listEvalCache = new Map<string, ReturnType<typeof evaluateAnnouncementFit>>();
+
+  constructor(
+    private readonly dbPath: string,
+    private readonly wasmPath?: string,
+    opts?: {
+      secretCrypto?: SecretCryptoAdapter;
+      onSaveError?: (err: Error) => void;
+    }
+  ) {
+    if (opts?.secretCrypto) this.secretCrypto = opts.secretCrypto;
+    if (opts?.onSaveError) this.onSaveError = opts.onSaveError;
+  }
+
+  getMutationRevision(): number {
+    return this.mutationRevision;
+  }
+
+  getPersistedRevision(): number {
+    return this.persistedRevision;
+  }
+
+  getDbPath(): string {
+    return this.dbPath;
+  }
+
+  private getBackupPath(slot: 1 | 2): string {
+    return `${this.dbPath}.bak.${slot}`;
+  }
+
+  private checkDbIntegrity(dbInstance: Database): boolean {
+    try {
+      const stmt = dbInstance.prepare('PRAGMA integrity_check');
+      const rows: string[] = [];
+      while (stmt.step()) {
+        const obj = stmt.getAsObject();
+        const firstVal = Object.values(obj)[0];
+        if (firstVal !== undefined) rows.push(String(firstVal));
+      }
+      stmt.free();
+      return rows.length === 1 && rows[0].toLowerCase() === 'ok';
+    } catch {
+      return false;
+    }
+  }
+
+  private readUserVersion(dbInstance: Database): number {
+    try {
+      const stmt = dbInstance.prepare('PRAGMA user_version');
+      let v = 0;
+      if (stmt.step()) {
+        const obj = stmt.getAsObject();
+        v = Number(Object.values(obj)[0] || 0);
+      }
+      stmt.free();
+      return v;
+    } catch {
+      return 0;
+    }
+  }
+
+  private isTransientFsError(err: unknown): boolean {
+    const code = (err as { code?: string })?.code;
+    return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'EMFILE';
+  }
+
+  /**
+   * 尝试安全打开指定路径的 SQLite 文件并验证 integrity_check
+   */
+  private tryOpenVerifiedDb(filePath: string): { db: Database; buf: Buffer } | null {
+    if (!fs.existsSync(filePath)) return null;
+    const buf = fs.readFileSync(filePath);
+    if (buf.length === 0) return null;
+    const candidate = new this.SQL.Database(buf);
+    if (!this.checkDbIntegrity(candidate)) {
+      candidate.close();
+      return null;
+    }
+    return { db: candidate, buf };
   }
 
   async init(): Promise<void> {
-    const SQL = await initSqlJs({
-      locateFile: () => this.wasmPath,
+    this.SQL = await initSqlJs({
+      locateFile: (file: string) => {
+        if (this.wasmPath && fs.existsSync(this.wasmPath)) return this.wasmPath;
+        const candidate1 = path.join(process.cwd(), 'node_modules', 'sql.js', 'dist', file);
+        if (fs.existsSync(candidate1)) return candidate1;
+        return path.join(__dirname, '..', '..', '..', 'node_modules', 'sql.js', 'dist', file);
+      },
     });
 
-    if (fs.existsSync(this.dbPath)) {
-      const fileBuf = fs.readFileSync(this.dbPath);
-      this.db = new SQL.Database(fileBuf);
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+
+    let loadedBuf: Buffer | null = null;
+    const primaryExists = fs.existsSync(this.dbPath);
+
+    if (primaryExists) {
+      try {
+        const res = this.tryOpenVerifiedDb(this.dbPath);
+        if (res) {
+          this.db = res.db;
+          loadedBuf = res.buf;
+        }
+      } catch (err) {
+        if (this.isTransientFsError(err)) {
+          // B06：文件被杀软/他进程占用或权限不足，绝不误判为物理损坏
+          throw new Error(`数据库文件暂时无法访问（可能正被杀毒软件占用）：${(err as Error).message}`);
+        }
+      }
+
+      if (!this.db) {
+        // 主库确实物理损坏，先保留损坏现场再尝试从 .bak.1 / .bak.2 恢复
+        try {
+          const corruptCopy = `${this.dbPath}.corrupt.${Date.now()}`;
+          fs.copyFileSync(this.dbPath, corruptCopy);
+        } catch {
+          // ignore
+        }
+        for (const slot of [1, 2] as const) {
+          const bakPath = this.getBackupPath(slot);
+          try {
+            const res = this.tryOpenVerifiedDb(bakPath);
+            if (res) {
+              this.db = res.db;
+              loadedBuf = res.buf;
+              this.recoveredFromBackup = bakPath;
+              break;
+            }
+          } catch {
+            // try next backup
+          }
+        }
+        if (!this.db) {
+          // B06 铁律：主库与全部备份均损坏时，绝不静默建空库覆盖用户文件！
+          this.recoveryMode = true;
+          this.recoveryMessage =
+            '检测到本地数据文件及自动备份均已损坏，为防止覆盖原始记录已进入只读恢复模式。请导出诊断报告或从个人备份 JSON 恢复。';
+          this.db = new this.SQL.Database();
+          this.acceptingWrites = false;
+          this.ensureBaseTablesOnly();
+          return;
+        }
+      }
     } else {
-      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-      this.db = new SQL.Database();
+      this.db = new this.SQL.Database();
     }
 
+    const oldUserVer = this.readUserVersion(this.db);
+    const needsMigration = oldUserVer < DB_USER_VERSION;
+
+    // B06：首次从 v1 升入 v2 前，建立不可覆盖的迁移前只读快照 pre-v2.bak
+    if (needsMigration && primaryExists && loadedBuf && loadedBuf.length > 0) {
+      const preV2Bak = `${this.dbPath}.pre-v2.bak`;
+      if (!fs.existsSync(preV2Bak)) {
+        try {
+          fs.writeFileSync(preV2Bak, loadedBuf, { mode: 0o600 });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    this.runSchemaAndMigrations(oldUserVer);
+
+    // 验证迁移后的候选库完整无损，再原子替换正式库
+    if (needsMigration || this.recoveredFromBackup || !primaryExists) {
+      const candidateBuf = Buffer.from(this.db.export());
+      const verifyDb = new this.SQL.Database(candidateBuf);
+      const ok = this.checkDbIntegrity(verifyDb);
+      verifyDb.close();
+      if (!ok) {
+        throw new Error('数据库结构迁移自检失败，已中止写入以保护原数据');
+      }
+      this.writeBufferAtomicallySync(candidateBuf);
+      this.persistedRevision = this.mutationRevision;
+    }
+
+    // B06：仅在健康且内容哈希相对上次备份有实质变化时滚动双备份，防止重复重启洗掉健康副本
+    this.rotateRollingBackupIfChanged();
+    this.getSettings();
+    this.getCandidateProfile();
+  }
+
+  private ensureBaseTablesOnly(): void {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS announcements (
         id TEXT PRIMARY KEY,
@@ -103,6 +417,7 @@ export class RadarDatabase {
         reg_start_at TEXT,
         reg_end_at TEXT,
         reg_raw_text TEXT NOT NULL DEFAULT '',
+        is_rolling INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         categories_json TEXT NOT NULL,
         primary_category TEXT NOT NULL,
@@ -122,12 +437,19 @@ export class RadarDatabase {
         attachments_json TEXT NOT NULL DEFAULT '[]',
         positions_json TEXT NOT NULL DEFAULT '[]',
         enrichment_version INTEGER NOT NULL DEFAULT 0,
-        ai_review_json TEXT NOT NULL DEFAULT ''
+        ai_review_json TEXT NOT NULL DEFAULT '',
+        parse_state TEXT NOT NULL DEFAULT 'pending',
+        content_hash TEXT NOT NULL DEFAULT '',
+        is_hidden INTEGER NOT NULL DEFAULT 0,
+        hide_reason TEXT NOT NULL DEFAULT '',
+        exam_schedule_json TEXT NOT NULL DEFAULT '{}',
+        search_text TEXT NOT NULL DEFAULT '',
+        ocr_text TEXT NOT NULL DEFAULT '',
+        ocr_hash TEXT NOT NULL DEFAULT '',
+        ocr_status TEXT NOT NULL DEFAULT 'none',
+        geo_version INTEGER NOT NULL DEFAULT 0,
+        search_index_version INTEGER NOT NULL DEFAULT 0
       );
-      CREATE INDEX IF NOT EXISTS idx_ann_fp ON announcements(fingerprint);
-      CREATE INDEX IF NOT EXISTS idx_ann_city ON announcements(city);
-      CREATE INDEX IF NOT EXISTS idx_ann_status ON announcements(status);
-
       CREATE TABLE IF NOT EXISTS source_health (
         source_id TEXT PRIMARY KEY,
         last_run_at TEXT,
@@ -140,355 +462,589 @@ export class RadarDatabase {
         error_message TEXT,
         consecutive_failures INTEGER NOT NULL DEFAULT 0
       );
-
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS application_tracker (
+        announcement_id TEXT PRIMARY KEY,
+        stage TEXT NOT NULL DEFAULT 'watching',
+        manual_schedule_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS saved_positions (
+        id TEXT PRIMARY KEY,
+        announcement_id TEXT NOT NULL,
+        position_key TEXT NOT NULL,
+        position_code TEXT NOT NULL DEFAULT '',
+        unit TEXT NOT NULL DEFAULT '',
+        post_name TEXT NOT NULL DEFAULT '',
+        headcount INTEGER,
+        major TEXT NOT NULL DEFAULT '',
+        education TEXT NOT NULL DEFAULT '',
+        source_name TEXT NOT NULL DEFAULT '',
+        snapshot_json TEXT NOT NULL DEFAULT '{}',
+        note TEXT NOT NULL DEFAULT '',
+        stale_warning INTEGER NOT NULL DEFAULT 0,
+        saved_at TEXT NOT NULL,
+        UNIQUE(announcement_id, position_key)
+      );
+      CREATE TABLE IF NOT EXISTS reminder_log (
+        reminder_key TEXT PRIMARY KEY,
+        announcement_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        fired_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT ''
+      );
     `);
-
-    // 兼容旧版 v1.0.x ~ v1.2.0 radar.db：安全补齐门槛、解析状态、内容指纹与可逆软隐藏字段
-    this.ensureColumn('announcements', 'requirements_json', "TEXT NOT NULL DEFAULT '{}'");
-    this.ensureColumn('announcements', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn('announcements', 'positions_json', "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn('announcements', 'enrichment_version', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('announcements', 'ai_review_json', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('announcements', 'parse_state', "TEXT NOT NULL DEFAULT 'pending'");
-    this.ensureColumn('announcements', 'content_hash', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('announcements', 'is_hidden', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('announcements', 'hide_reason', "TEXT NOT NULL DEFAULT ''");
-
-    // 启动自动可逆软隐藏历史噪音、修复非法日期并清理历史误拆申请表/成绩表行
-    this.cleanupLegacyNoise();
-    this.recalculateAllStatuses();
-
-    this.dirty = true;
-    this.saveToDisk();
   }
 
-  private ensureColumn(table: string, col: string, ddl: string): void {
-    const info = this.execAll(`PRAGMA table_info(${table})`);
-    const exists = info.some((r) => String(r.name) === col);
-    if (!exists) {
-      this.db.run(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
-      this.dirty = true;
+  private runSchemaAndMigrations(oldUserVer: number): void {
+    this.runInTransaction(() => {
+      this.ensureBaseTablesOnly();
+
+      // 增量补全老库 announcements 缺列
+      const existingCols = new Set(
+        this.execAll('PRAGMA table_info(announcements)').map((r) => String(r.name))
+      );
+      const addCols: Array<[string, string]> = [
+        ['requirements_json', "TEXT NOT NULL DEFAULT '{}'"],
+        ['attachments_json', "TEXT NOT NULL DEFAULT '[]'"],
+        ['positions_json', "TEXT NOT NULL DEFAULT '[]'"],
+        ['enrichment_version', 'INTEGER NOT NULL DEFAULT 0'],
+        ['ai_review_json', "TEXT NOT NULL DEFAULT ''"],
+        ['parse_state', "TEXT NOT NULL DEFAULT 'pending'"],
+        ['content_hash', "TEXT NOT NULL DEFAULT ''"],
+        ['is_hidden', 'INTEGER NOT NULL DEFAULT 0'],
+        ['hide_reason', "TEXT NOT NULL DEFAULT ''"],
+        ['is_rolling', 'INTEGER NOT NULL DEFAULT 0'],
+        ['exam_schedule_json', "TEXT NOT NULL DEFAULT '{}'"],
+        ['search_text', "TEXT NOT NULL DEFAULT ''"],
+        ['ocr_text', "TEXT NOT NULL DEFAULT ''"],
+        ['ocr_hash', "TEXT NOT NULL DEFAULT ''"],
+        ['ocr_status', "TEXT NOT NULL DEFAULT 'none'"],
+        ['geo_version', 'INTEGER NOT NULL DEFAULT 0'],
+        ['search_index_version', 'INTEGER NOT NULL DEFAULT 0'],
+      ];
+      for (const [col, def] of addCols) {
+        if (!existingCols.has(col)) {
+          this.db.run(`ALTER TABLE announcements ADD COLUMN ${col} ${def}`);
+        }
+      }
+
+      // 补齐复合索引（复用已有 idx_ann_fp，绝不建重复指纹索引 M02）
+      this.db.run(`
+        CREATE INDEX IF NOT EXISTS idx_ann_fp ON announcements(fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_ann_city ON announcements(city);
+        CREATE INDEX IF NOT EXISTS idx_ann_status ON announcements(status);
+        CREATE INDEX IF NOT EXISTS idx_ann_vis_status_city_pub ON announcements(is_hidden, status, city, publish_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_ann_enrich_state ON announcements(is_hidden, enrichment_version, parse_state);
+        CREATE INDEX IF NOT EXISTS idx_ann_saved ON announcements(is_bookmarked, is_applied);
+        CREATE INDEX IF NOT EXISTS idx_saved_pos_ann ON saved_positions(announcement_id);
+      `);
+
+      // v1 -> v2 无损数据迁移：
+      if (oldUserVer < 2) {
+        const nowIso = new Date().toISOString();
+        // 1) 回填 is_rolling
+        this.db.run("UPDATE announcements SET is_rolling = 1 WHERE status = 'rolling' AND is_rolling = 0");
+
+        // 2) 无损迁入旧收藏/已报名至 application_tracker（不丢失任何历史个人标记）
+        const legacySaved = this.execAll(
+          'SELECT id, is_bookmarked, is_applied, last_checked_at FROM announcements WHERE is_bookmarked = 1 OR is_applied = 1'
+        );
+        for (const r of legacySaved) {
+          const id = String(r.id);
+          const stage: ApplicationStage = r.is_applied ? 'applied_review' : 'watching';
+          this.db.run(
+            `INSERT OR IGNORE INTO application_tracker (announcement_id, stage, manual_schedule_json, updated_at)
+             VALUES (?, ?, '{}', ?)`,
+            [id, stage, String(r.last_checked_at || nowIso)]
+          );
+        }
+
+        // 3) 迁移旧明文密钥到加密存储键并清理 settings 中明文（M01）
+        this.migratePlaintextSecretsInTx();
+
+        // 4) 迁移旧 cpc（含预备）为 cpc_unconfirmed（不盲判为正式党员）
+        const profRows = this.execAll("SELECT value FROM kv_store WHERE key = 'candidate_profile' LIMIT 1");
+        if (profRows.length) {
+          try {
+            const parsed = JSON.parse(String(profRows[0].value)) as Partial<CandidateProfile>;
+            if (parsed.politicalStatus === 'cpc') {
+              parsed.politicalStatus = 'cpc_unconfirmed';
+              this.db.run(
+                "INSERT INTO kv_store (key, value) VALUES ('candidate_profile', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [JSON.stringify(parsed)]
+              );
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        this.db.run(
+          `INSERT OR REPLACE INTO schema_migrations (version, applied_at, note)
+           VALUES (2, ?, 'v2.0.0: tracker, saved_positions, reminders, search_text, encrypted secrets, cpc_unconfirmed')`,
+          [nowIso]
+        );
+        this.db.run(`PRAGMA user_version = ${DB_USER_VERSION}`);
+      }
+
+      // 版本化一次性噪音清洗与 search_text 回填（不再每次启动全表反序列化！）
+      const cleanupVer = Number(this.getKvRaw('cleanup_schema_version') || 0);
+      if (cleanupVer < CURRENT_CLEANUP_VERSION) {
+        this.cleanupLegacyNoiseAndRebuildSearchIndexInTx();
+        this.setKvRaw('cleanup_schema_version', String(CURRENT_CLEANUP_VERSION));
+      }
+
+      this.recalculateAllStatusesInTx();
+    });
+  }
+
+  private migratePlaintextSecretsInTx(): void {
+    const rows = this.execAll("SELECT value FROM kv_store WHERE key = 'settings' LIMIT 1");
+    if (!rows.length) return;
+    try {
+      const parsed = JSON.parse(String(rows[0].value)) as Record<string, unknown>;
+      let changed = false;
+      if (typeof parsed.aiApiKey === 'string' && parsed.aiApiKey.trim()) {
+        this.setKvRaw('secret_ai_api_key_enc', this.secretCrypto.encrypt(parsed.aiApiKey.trim()));
+        parsed.aiApiKey = '';
+        changed = true;
+      }
+      if (typeof parsed.githubPublishToken === 'string' && parsed.githubPublishToken.trim()) {
+        this.setKvRaw('secret_github_token_enc', this.secretCrypto.encrypt(parsed.githubPublishToken.trim()));
+        parsed.githubPublishToken = '';
+        changed = true;
+      }
+      // 清除历史上硬编码的个人路径（仅对非维护者清空）
+      if (!parsed.maintainerMode && parsed.projectRoot === 'E:\\开发项目\\sd-bianzhi-radar') {
+        parsed.projectRoot = '';
+        changed = true;
+      }
+      if (changed) {
+        this.setKvRaw('settings', JSON.stringify(parsed));
+      }
+    } catch {
+      // ignore
     }
   }
 
-  /**
-   * 可逆软隐藏历史误抓的非招聘噪音、考后成绩与纯取消核减公告（绝不做不可逆物理 DELETE！收藏/已报名受保护），
-   * 同时修复历史非法发文日期（如 2026-12-60）并剔除明显来自申请表/成绩单的脏岗位行。
-   */
   cleanupLegacyNoise(): number {
-    if (this.closed || !this.db) return 0;
+    if (this.closed || !this.db || !this.acceptingWrites) return 0;
+    const count = this.runInTransaction(() => this.cleanupLegacyNoiseAndRebuildSearchIndexInTx());
+    if (count > 0) this.markMutated('normal');
+    return count;
+  }
+
+  private cleanupLegacyNoiseAndRebuildSearchIndexInTx(): number {
     const rows = this.execAll(
-      'SELECT id, title, url, publish_date, first_seen_at, reg_end_at, is_bookmarked, is_applied, is_hidden, positions_json, requirements_json, attachments_json FROM announcements'
+      `SELECT id, title, organization, summary, city, county, source_name, url,
+              publish_date, first_seen_at, is_bookmarked, is_applied,
+              is_hidden, hide_reason, positions_json, attachments_json, requirements_json, ocr_text,
+              search_index_version
+       FROM announcements`
     );
-    let newlyHidden = 0;
+
+    const outOfProvinceHosts = ['www.pingyuan.gov.cn', 'www.yuncheng.gov.cn', 'www.lyhospital.com'];
+    let newlyHiddenCount = 0;
+
     for (const r of rows) {
       const id = String(r.id);
       const title = String(r.title || '');
       const url = String(r.url || '');
-      const pubDate = String(r.publish_date || '');
-      const firstSeen = String(r.first_seen_at || '');
-      const regEndAt = r.reg_end_at ? String(r.reg_end_at) : null;
-      const isProtected = Boolean(r.is_bookmarked) || Boolean(r.is_applied);
-      const wasHidden = Boolean(r.is_hidden);
+      const alreadyHidden = Boolean(r.is_hidden);
+      const userProtected = Boolean(r.is_bookmarked) || Boolean(r.is_applied);
 
-      // 1. 修复非法公历发文日期（如 2026-12-60）
-      if (pubDate && !isValidIsoYmd(pubDate)) {
-        const fallback = isValidIsoYmd(firstSeen.slice(0, 10)) ? firstSeen.slice(0, 10) : '';
-        this.db.run('UPDATE announcements SET publish_date = ? WHERE id = ?', [fallback, id]);
-        this.dirty = true;
-      }
-
-      // 2. 清理历史版本误把申请表/成绩表/核减表/重复表头/公司简介横幅拆进来的脏岗位行，并折叠历史同源整表重复追加（如 141×3=423）
-      const rawPos = String(r.positions_json || '[]');
-      if (rawPos && rawPos !== '[]') {
-        try {
-          const parsedPos = JSON.parse(rawPos) as PositionRow[];
-          if (Array.isArray(parsedPos) && parsedPos.length > 0) {
-            const filteredPos = parsedPos.filter((p) => {
-              const src = String(p.sourceName || '');
-              if (/(申请表|登记表|介绍信|简历|成绩|核减|取消)/.test(src) && !/(岗位汇总表|岗位表|职位表)/.test(src)) {
-                return false;
-              }
-              return !isGarbagePositionRow(p);
-            });
-
-            // 折叠同源整表 2x/3x/4x 重复追加块
-            const bySource = new Map<string, PositionRow[]>();
-            for (const p of filteredPos) {
-              const k = String(p.sourceName || '');
-              const arr = bySource.get(k) || [];
-              arr.push(p);
-              bySource.set(k, arr);
-            }
-            const cleanedPos: PositionRow[] = [];
-            for (const [, arr] of bySource) {
-              let keepLen = arr.length;
-              for (const mult of [4, 3, 2]) {
-                if (arr.length >= mult * 2 && arr.length % mult === 0) {
-                  const block = arr.length / mult;
-                  let cyclic = true;
-                  for (let i = block; i < arr.length; i++) {
-                    const a = arr[i];
-                    const b = arr[i % block];
-                    if (
-                      a.unit !== b.unit ||
-                      a.postName !== b.postName ||
-                      a.education !== b.education ||
-                      a.major !== b.major
-                    ) {
-                      cyclic = false;
-                      break;
-                    }
-                  }
-                  if (cyclic) {
-                    keepLen = block;
-                    break;
-                  }
-                }
-              }
-              cleanedPos.push(...arr.slice(0, keepLen));
-            }
-
-            if (cleanedPos.length !== parsedPos.length) {
-              const reindexed = cleanedPos.map((p, idx) => ({ ...p, rowIndex: idx + 1 }));
-              this.db.run(
-                "UPDATE announcements SET positions_json = ?, parse_state = 'pending' WHERE id = ?",
-                [JSON.stringify(reindexed), id]
-              );
-              this.dirty = true;
-            }
-          }
-        } catch {
-          // ignore corrupted json
+      // 修复非法 publish_date（如 2026-12-60）
+      const rawPub = String(r.publish_date || '');
+      const pubMatch = rawPub.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (pubMatch) {
+        const y = Number(pubMatch[1]);
+        const mo = Number(pubMatch[2]);
+        const d = Number(pubMatch[3]);
+        const check = new Date(y, mo - 1, d);
+        if (check.getFullYear() !== y || check.getMonth() + 1 !== mo || check.getDate() !== d) {
+          const fallbackDate = String(r.first_seen_at || '').slice(0, 10) || formatDateYmd(new Date());
+          this.db.run('UPDATE announcements SET publish_date = ? WHERE id = ?', [fallbackDate, id]);
         }
       }
 
-      // 2.5 修复历史 v2 正文解析误把“高等教育学位/教育部学历”提取为“教育学”专业，以及写着“详见招聘计划表/附件”却标 unlimitedMajor=true 的脏缓存
-      const rawReq = String(r.requirements_json || '');
-      if (rawReq && rawReq !== '{}') {
-        try {
-          const parsedReq = JSON.parse(rawReq) as AnnouncementRequirements;
-          const excerptsStr = (parsedReq.rawExcerpts || []).join(' ');
-          let reqChanged = false;
-          if (
-            Array.isArray(parsedReq.majorsMentioned) &&
-            parsedReq.majorsMentioned.includes('教育学') &&
-            /(高等教育(?:阶段|学历|学位)|教育部(?:学历|学位|留学)|国民教育学历)/.test(excerptsStr)
-          ) {
-            parsedReq.majorsMentioned = parsedReq.majorsMentioned.filter((m) => m !== '教育学');
-            parsedReq.cardBadges = (parsedReq.cardBadges || []).filter((b) => b !== '专业:教育学');
-            reqChanged = true;
-          }
-          if (
-            parsedReq.unlimitedMajor &&
-            /(详见招聘计划表|详见岗位表|详见.{0,8}汇总表|详见附件|见附件)/.test(excerptsStr)
-          ) {
-            parsedReq.unlimitedMajor = false;
-            parsedReq.cardBadges = (parsedReq.cardBadges || []).filter((b) => b !== '不限专业');
-            reqChanged = true;
-          }
-          if (reqChanged) {
-            this.db.run('UPDATE announcements SET requirements_json = ? WHERE id = ?', [
-              JSON.stringify(parsedReq),
-              id,
-            ]);
-            this.dirty = true;
-          }
-        } catch {
-          // ignore
-        }
+      // 1) 自动软隐藏历史上从 3 处外省错误源抓入的污染公告（O01）或非招聘/考后噪声（保留用户已收藏/已报记录）
+      let isOutOfProvinceLegacy = false;
+      try {
+        const host = new URL(url).hostname.toLowerCase();
+        if (outOfProvinceHosts.includes(host)) isOutOfProvinceLegacy = true;
+      } catch {
+        // ignore
       }
 
-      // 2.6 清理历史把“同意应聘介绍信 / 联系方式 / 应聘人员简历 / 报名信息汇总表”误标为待拆岗位表的脏附件缓存
-      const rawAtts = String(r.attachments_json || '[]');
-      if (rawAtts && rawAtts !== '[]') {
-        try {
-          const parsedAtts = JSON.parse(rawAtts) as AttachmentInfo[];
-          if (Array.isArray(parsedAtts) && parsedAtts.length > 0) {
-            let attChanged = false;
-            const nextAtts = parsedAtts.map((a) => {
-              const nextKind = classifyAttachmentDocumentKind(a.title || '', a.ext || 'other');
-              if (
-                a.isPositionTable &&
-                (nextKind === 'application_form' || nextKind === 'exam_result' || nextKind === 'adjustment')
-              ) {
-                attChanged = true;
-                return {
-                  ...a,
-                  documentKind: nextKind,
-                  isPositionTable: false,
-                  parseStatus: 'skipped' as const,
-                  parsedRowCount: 0,
-                  errorHint: undefined,
-                };
-              }
-              return a;
-            });
-            if (attChanged) {
-              const curPos = JSON.parse(String(r.positions_json || '[]')) as PositionRow[];
-              let nextReqJson: string | null = null;
-              if (rawReq && rawReq !== '{}') {
-                try {
-                  const pr = JSON.parse(rawReq) as AnnouncementRequirements;
-                  pr.tableCoverage = computeTableCoverage(nextAtts, curPos, Boolean(pr.hasTableInBody));
-                  nextReqJson = JSON.stringify(pr);
-                } catch {
-                  // ignore
-                }
-              }
-              if (nextReqJson) {
-                this.db.run(
-                  'UPDATE announcements SET attachments_json = ?, requirements_json = ? WHERE id = ?',
-                  [JSON.stringify(nextAtts), nextReqJson, id]
-                );
-              } else {
-                this.db.run('UPDATE announcements SET attachments_json = ? WHERE id = ?', [
-                  JSON.stringify(nextAtts),
-                  id,
-                ]);
-              }
-              this.dirty = true;
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      if (isProtected) continue;
-
-      const stage = classifyNoticeStage(title);
-      let hideReason = '';
-      if (isDirectoryIndexUrl(url)) {
-        hideReason = '栏目目录索引页';
-      } else if (stage === 'irrelevant') {
-        hideReason = '非招聘公告（新闻/采购/活动/导航）';
-      } else if (stage === 'post_exam_noise') {
-        hideReason = '考后流程公告（成绩/面试/拟聘公示）';
-      } else if (stage === 'cancel_adjust' && !regEndAt) {
-        hideReason = '岗位核减/取消变更通知';
-      }
-
-      if (hideReason) {
-        if (!wasHidden) {
+      if (!alreadyHidden && !userProtected) {
+        if (isOutOfProvinceLegacy) {
           this.db.run('UPDATE announcements SET is_hidden = 1, hide_reason = ? WHERE id = ?', [
-            hideReason,
+            '历史错配外省官网公告（已自动清理）',
             id,
           ]);
-          newlyHidden += 1;
-          this.dirty = true;
+          newlyHiddenCount += 1;
+        } else {
+          const stage = classifyNoticeStage(title);
+          if (stage === 'post_exam_noise' || stage === 'irrelevant' || stage === 'cancel_adjust') {
+            const reason =
+              stage === 'post_exam_noise'
+                ? '考后流程公告（成绩/面试/拟聘公示）'
+                : stage === 'cancel_adjust'
+                ? '岗位核减/取消变更通知'
+                : '非招聘公告（新闻/采购/活动/导航）';
+            this.db.run('UPDATE announcements SET is_hidden = 1, hide_reason = ? WHERE id = ?', [reason, id]);
+            newlyHiddenCount += 1;
+          }
         }
-      } else if (wasHidden) {
-        // 规则修正后原本被误隐藏的有效公告自动恢复可见
-        this.db.run("UPDATE announcements SET is_hidden = 0, hide_reason = '' WHERE id = ?", [id]);
-        this.dirty = true;
       }
+
+      // 2) 清洗存量脏岗位行并重建纯净 search_text
+      let positions: PositionRow[] = [];
+      try {
+        const parsedPos = JSON.parse(String(r.positions_json || '[]'));
+        if (Array.isArray(parsedPos)) {
+          const cleaned = sanitizeStoredPositions(parsedPos);
+          positions = cleaned.map((p) => ({
+            ...p,
+            positionKey: p.positionKey || buildPositionKey(p),
+          }));
+          if (cleaned.length !== parsedPos.length || parsedPos.some((p: PositionRow) => !p.positionKey)) {
+            this.db.run('UPDATE announcements SET positions_json = ? WHERE id = ?', [
+              JSON.stringify(positions),
+              id,
+            ]);
+          }
+        }
+      } catch {
+        positions = [];
+      }
+
+      let requirements: AnnouncementRequirements | undefined;
+      try {
+        const rawReq = JSON.parse(String(r.requirements_json || '{}'));
+        if (rawReq && Object.keys(rawReq).length > 0) requirements = rawReq;
+      } catch {
+        // ignore
+      }
+
+      const searchText = buildAnnouncementSearchText({
+        title,
+        organization: String(r.organization || ''),
+        summary: String(r.summary || ''),
+        city: String(r.city || ''),
+        county: String(r.county || ''),
+        sourceName: String(r.source_name || ''),
+        ocrText: String(r.ocr_text || ''),
+        positions,
+        requirements,
+      });
+
+      this.db.run(
+        'UPDATE announcements SET search_text = ?, search_index_version = ? WHERE id = ?',
+        [searchText, CURRENT_SEARCH_INDEX_VERSION, id]
+      );
     }
-    return newlyHidden;
+    return newlyHiddenCount;
   }
 
-  saveToDisk(): void {
-    if (this.closed || !this.dirty || !this.db) return;
+  private rotateRollingBackupIfChanged(): void {
+    if (!fs.existsSync(this.dbPath) || this.recoveryMode) return;
     try {
-      const data = this.db.export();
-      const tmp = `${this.dbPath}.tmp`;
-      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-      fs.writeFileSync(tmp, Buffer.from(data));
-      fs.renameSync(tmp, this.dbPath);
-      this.dirty = false;
+      const curBuf = fs.readFileSync(this.dbPath);
+      if (curBuf.length === 0) return;
+      const curHash = sha256Buf(curBuf);
+      const bak1 = this.getBackupPath(1);
+      const bak2 = this.getBackupPath(2);
+
+      if (fs.existsSync(bak1)) {
+        const bak1Hash = sha256Buf(fs.readFileSync(bak1));
+        if (bak1Hash === curHash) return; // 内容无变化，严禁重复轮换洗掉旧健康备份
+        fs.copyFileSync(bak1, bak2);
+      }
+      fs.copyFileSync(this.dbPath, bak1);
     } catch {
-      // ignore write error during abrupt shutdown
+      // ignore backup rotation error
+    }
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    if (this.inTransactionDepth > 0) {
+      return fn();
+    }
+    this.inTransactionDepth += 1;
+    this.db.run('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.run('COMMIT');
+      return res;
+    } catch (err) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    } finally {
+      this.inTransactionDepth -= 1;
+    }
+  }
+
+  private writeBufferAtomicallySync(buf: Buffer): void {
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const tmp = `${this.dbPath}.tmp.${process.pid}.${Date.now()}`;
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeSync(fd, buf, 0, buf.length, 0);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.renameSync(tmp, this.dbPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  private async writeBufferAtomicallyAsync(buf: Buffer, rev: number): Promise<void> {
+    await fs.promises.mkdir(path.dirname(this.dbPath), { recursive: true });
+    const tmp = `${this.dbPath}.tmp.${process.pid}.${rev}.${Date.now()}`;
+    const fh = await fs.promises.open(tmp, 'w');
+    try {
+      await fh.writeFile(buf);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+
+    const delays = [150, 400, 900];
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        await fs.promises.rename(tmp, this.dbPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < delays.length && this.isTransientFsError(err)) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+        break;
+      }
+    }
+    try {
+      if (fs.existsSync(tmp)) await fs.promises.unlink(tmp);
+    } catch {
+      // ignore
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  /**
+   * 标记内存修改并进入 B05 单写入串行队列（绝不并发写盘覆盖新快照）
+   */
+  private markMutated(priority: 'normal' | 'high' = 'normal'): number {
+    if (!this.acceptingWrites || this.closed || this.recoveryMode) {
+      return this.mutationRevision;
+    }
+    this.mutationRevision += 1;
+    this.listEvalCache.clear();
+    const rev = this.mutationRevision;
+
+    if (priority === 'high') {
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      this.firstDirtyAt = null;
+      void this.pumpSerialSaveQueue();
+      return rev;
+    }
+
+    const now = Date.now();
+    if (this.firstDirtyAt === null) {
+      this.firstDirtyAt = now;
+    }
+    const elapsed = now - this.firstDirtyAt;
+    if (elapsed >= this.maxWaitMs) {
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      this.firstDirtyAt = null;
+      void this.pumpSerialSaveQueue();
+    } else {
+      if (this.debounceTimer) clearTimeout(this.debounceTimer);
+      const delay = Math.min(this.debounceMs, Math.max(50, this.maxWaitMs - elapsed));
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        this.firstDirtyAt = null;
+        void this.pumpSerialSaveQueue();
+      }, delay);
+    }
+    return rev;
+  }
+
+  private pumpSerialSaveQueue(): Promise<void> {
+    if (this.inFlightSave) return this.inFlightSave;
+    if (this.closed || !this.db || this.recoveryMode) return Promise.resolve();
+    if (this.mutationRevision <= this.persistedRevision) return Promise.resolve();
+    if (this.inTransactionDepth > 0) return Promise.resolve();
+
+    const run = (async () => {
+      while (!this.closed && this.db && !this.recoveryMode && this.mutationRevision > this.persistedRevision) {
+        if (this.inTransactionDepth > 0) break;
+        const snapshotRev = this.mutationRevision;
+        const snapshotBuf = Buffer.from(this.db.export());
+        try {
+          await this.writeBufferAtomicallyAsync(snapshotBuf, snapshotRev);
+          if (snapshotRev > this.persistedRevision) {
+            this.persistedRevision = snapshotRev;
+          }
+          // 通知所有等待 <= persistedRevision 的调用方
+          const remaining: typeof this.persistWaiters = [];
+          for (const w of this.persistWaiters) {
+            if (this.persistedRevision >= w.rev) w.resolve();
+            else remaining.push(w);
+          }
+          this.persistWaiters = remaining;
+        } catch (err) {
+          const e = err instanceof Error ? err : new Error(String(err));
+          this.onSaveError?.(e);
+          const remaining: typeof this.persistWaiters = [];
+          for (const w of this.persistWaiters) {
+            if (w.rev <= snapshotRev) w.reject(e);
+            else remaining.push(w);
+          }
+          this.persistWaiters = remaining;
+          break;
+        }
+      }
+    })();
+
+    this.inFlightSave = run;
+    void run.finally(() => {
+      if (this.inFlightSave === run) {
+        this.inFlightSave = null;
+      }
+      if (!this.closed && this.mutationRevision > this.persistedRevision && !this.debounceTimer) {
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = null;
+          void this.pumpSerialSaveQueue();
+        }, 500);
+      }
+    });
+    return run;
+  }
+
+  /**
+   * 个人数据保存后等待真实落盘确认（B05：确认落盘前 UI 不得显示“已自动保存”）
+   */
+  async waitForPersisted(targetRev = this.mutationRevision): Promise<number> {
+    if (this.recoveryMode || this.closed) return this.persistedRevision;
+    if (this.persistedRevision >= targetRev) return this.persistedRevision;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.firstDirtyAt = null;
+    const p = new Promise<void>((resolve, reject) => {
+      this.persistWaiters.push({ rev: targetRev, resolve, reject });
+    });
+    void this.pumpSerialSaveQueue();
+    await p;
+    return this.persistedRevision;
+  }
+
+  /**
+   * 兼容旧调用方（改为非阻塞入队，高优请用 waitForPersisted）
+   */
+  saveToDisk(forceSync = false): void {
+    if (this.closed || !this.db || this.recoveryMode) return;
+    if (forceSync) {
+      this.flushSyncNow();
+      return;
+    }
+    if (this.mutationRevision > this.persistedRevision) {
+      void this.pumpSerialSaveQueue();
+    }
+  }
+
+  private flushSyncNow(): void {
+    if (this.closed || !this.db || this.recoveryMode || this.inTransactionDepth > 0) return;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.firstDirtyAt = null;
+    if (this.mutationRevision > this.persistedRevision) {
+      const targetRev = this.mutationRevision;
+      const buf = Buffer.from(this.db.export());
+      this.writeBufferAtomicallySync(buf);
+      this.persistedRevision = targetRev;
+      for (const w of this.persistWaiters) {
+        if (this.persistedRevision >= w.rev) w.resolve();
+      }
+      this.persistWaiters = this.persistWaiters.filter((w) => this.persistedRevision < w.rev);
+    }
+  }
+
+  /**
+   * B05 优雅关机专用：停收新写 → 等当前异步写盘结束 → 同步兜底终版落盘 → 关闭数据库
+   */
+  async flushAndCloseAsync(): Promise<void> {
+    this.acceptingWrites = false;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.inFlightSave) {
+      try {
+        await this.inFlightSave;
+      } catch {
+        // ignore; final sync flush below will retry
+      }
+    }
+    try {
+      this.flushSyncNow();
+    } catch (err) {
+      this.onSaveError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+    this.closed = true;
+    try {
+      this.db?.close();
+    } catch {
+      // ignore
     }
   }
 
   close(): void {
     if (this.closed) return;
-    this.saveToDisk();
+    this.acceptingWrites = false;
+    try {
+      this.flushSyncNow();
+    } catch (err) {
+      this.onSaveError?.(err instanceof Error ? err : new Error(String(err)));
+    }
     this.closed = true;
     try {
-      if (this.db) this.db.close();
+      this.db?.close();
     } catch {
-      // ignore double close
+      // ignore
     }
-  }
-
-  private rowToAnnouncement(row: Record<string, unknown>): Announcement {
-    let requirements: AnnouncementRequirements | undefined;
-    try {
-      const rawReq = String(row.requirements_json || '').trim();
-      if (rawReq && rawReq !== '{}') {
-        requirements = JSON.parse(rawReq) as AnnouncementRequirements;
-      }
-    } catch {
-      requirements = undefined;
-    }
-
-    let attachments: AttachmentInfo[] = [];
-    try {
-      attachments = JSON.parse(String(row.attachments_json || '[]')) as AttachmentInfo[];
-    } catch {
-      attachments = [];
-    }
-
-    let positions: PositionRow[] = [];
-    try {
-      positions = JSON.parse(String(row.positions_json || '[]')) as PositionRow[];
-    } catch {
-      positions = [];
-    }
-
-    let aiReview: AiEligibilityReview | null = null;
-    try {
-      const rawRev = String(row.ai_review_json || '').trim();
-      if (rawRev) aiReview = JSON.parse(rawRev) as AiEligibilityReview;
-    } catch {
-      aiReview = null;
-    }
-
-    return {
-      id: String(row.id),
-      fingerprint: String(row.fingerprint),
-      title: String(row.title),
-      url: String(row.url),
-      sourceId: String(row.source_id),
-      sourceName: String(row.source_name),
-      sourceLayer: String(row.source_layer) as Announcement['sourceLayer'],
-      city: String(row.city),
-      county: String(row.county || ''),
-      organization: String(row.organization || ''),
-      publishDate: String(row.publish_date || ''),
-      regStartAt: row.reg_start_at ? String(row.reg_start_at) : null,
-      regEndAt: row.reg_end_at ? String(row.reg_end_at) : null,
-      regRawText: String(row.reg_raw_text || ''),
-      status: String(row.status) as Announcement['status'],
-      categories: JSON.parse(String(row.categories_json || '[]')),
-      primaryCategory: String(row.primary_category) as Announcement['primaryCategory'],
-      headcount: row.headcount !== null && row.headcount !== undefined ? Number(row.headcount) : null,
-      summary: String(row.summary || ''),
-      isExtended: Boolean(row.is_extended),
-      supplements: JSON.parse(String(row.supplements_json || '[]')),
-      altSources: JSON.parse(String(row.alt_sources_json || '[]')),
-      requirements,
-      attachments,
-      positions,
-      enrichmentVersion: Number(row.enrichment_version || 0),
-      parseState: (String(row.parse_state || 'pending') as ParseState),
-      contentHash: String(row.content_hash || ''),
-      isHidden: Boolean(row.is_hidden),
-      hideReason: String(row.hide_reason || ''),
-      aiReview,
-      isBookmarked: Boolean(row.is_bookmarked),
-      isRead: Boolean(row.is_read),
-      isApplied: Boolean(row.is_applied),
-      userNote: String(row.user_note || ''),
-      firstSeenAt: String(row.first_seen_at),
-      lastCheckedAt: String(row.last_checked_at),
-      aiEnhanced: Boolean(row.ai_enhanced),
-    };
   }
 
   private execAll(sql: string, params: (string | number | null)[] = []): Record<string, unknown>[] {
@@ -503,29 +1059,129 @@ export class RadarDatabase {
     return rows;
   }
 
+  private getKvRaw(key: string): string | null {
+    const rows = this.execAll('SELECT value FROM kv_store WHERE key = ? LIMIT 1', [key]);
+    return rows.length ? String(rows[0].value) : null;
+  }
+
+  private setKvRaw(key: string, value: string): void {
+    this.db.run(
+      'INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      [key, value]
+    );
+  }
+
+  private rowToAnnouncement(
+    r: Record<string, unknown>,
+    opts?: { lightweight?: boolean; trackerMap?: Map<string, ApplicationTrackerRecord>; savedPosCounts?: Map<string, number> }
+  ): Announcement {
+    const id = String(r.id);
+    const parseJson = <T>(val: unknown, fallback: T): T => {
+      try {
+        if (!val || typeof val !== 'string') return fallback;
+        return JSON.parse(val) as T;
+      } catch {
+        return fallback;
+      }
+    };
+    const rawReq = parseJson<Record<string, unknown>>(r.requirements_json, {});
+    const requirements =
+      rawReq && Object.keys(rawReq).length > 0 ? (rawReq as unknown as AnnouncementRequirements) : undefined;
+    const rawSched = parseJson<Record<string, unknown>>(r.exam_schedule_json, {});
+    const examSchedule =
+      rawSched && Object.keys(rawSched).length > 0 ? (rawSched as unknown as ExamSchedule) : undefined;
+    const rawAi = parseJson<Record<string, unknown>>(r.ai_review_json, {});
+    const aiReview = rawAi && Object.keys(rawAi).length > 0 ? (rawAi as unknown as Announcement['aiReview']) : null;
+
+    const fullPositions = parseJson<PositionRow[]>(r.positions_json, []);
+    const tracker = opts?.trackerMap?.get(id);
+    const savedPosCount = opts?.savedPosCounts?.get(id) ?? 0;
+
+    return {
+      id,
+      fingerprint: String(r.fingerprint),
+      title: String(r.title),
+      url: String(r.url),
+      sourceId: String(r.source_id),
+      sourceName: String(r.source_name),
+      sourceLayer: String(r.source_layer) as Announcement['sourceLayer'],
+      city: String(r.city),
+      county: String(r.county || ''),
+      organization: String(r.organization || ''),
+      publishDate: String(r.publish_date || ''),
+      regStartAt: r.reg_start_at ? String(r.reg_start_at) : null,
+      regEndAt: r.reg_end_at ? String(r.reg_end_at) : null,
+      regRawText: String(r.reg_raw_text || ''),
+      isRolling: Boolean(r.is_rolling) || String(r.status) === 'rolling',
+      status: String(r.status) as Announcement['status'],
+      categories: parseJson(r.categories_json, ['public_official']),
+      primaryCategory: String(r.primary_category) as Announcement['primaryCategory'],
+      headcount: r.headcount !== null && r.headcount !== undefined ? Number(r.headcount) : null,
+      summary: String(r.summary || ''),
+      isExtended: Boolean(r.is_extended),
+      supplements: parseJson(r.supplements_json, []),
+      altSources: parseJson(r.alt_sources_json, []),
+      requirements,
+      attachments: parseJson<AttachmentInfo[]>(r.attachments_json, []),
+      positions: opts?.lightweight ? undefined : fullPositions,
+      positionCount: fullPositions.length,
+      enrichmentVersion: Number(r.enrichment_version || 0),
+      parseState: (r.parse_state ? String(r.parse_state) : 'pending') as Announcement['parseState'],
+      contentHash: String(r.content_hash || ''),
+      isHidden: Boolean(r.is_hidden),
+      hideReason: String(r.hide_reason || ''),
+      aiReview,
+      examSchedule,
+      ocrText: opts?.lightweight ? undefined : String(r.ocr_text || ''),
+      ocrStatus: (r.ocr_status ? String(r.ocr_status) : 'none') as Announcement['ocrStatus'],
+      isBookmarked: Boolean(r.is_bookmarked),
+      isRead: Boolean(r.is_read),
+      isApplied: Boolean(r.is_applied),
+      trackerStage: tracker?.stage ?? null,
+      manualSchedule: tracker?.manualSchedule ?? null,
+      savedPositionCount: savedPosCount,
+      userNote: String(r.user_note || ''),
+      firstSeenAt: String(r.first_seen_at),
+      lastCheckedAt: String(r.last_checked_at),
+      aiEnhanced: Boolean(r.ai_enhanced),
+    };
+  }
+
   upsertAnnouncement(a: Announcement): void {
-    if (this.closed || !this.db) return;
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    const positionsWithKeys = (a.positions || []).map((p) => ({
+      ...p,
+      positionKey: p.positionKey || buildPositionKey(p),
+    }));
+    const searchText = buildAnnouncementSearchText({
+      ...a,
+      positions: positionsWithKeys,
+    });
+
     this.db.run(
       `INSERT INTO announcements (
         id, fingerprint, title, url, source_id, source_name, source_layer,
         city, county, organization, publish_date, reg_start_at, reg_end_at,
-        reg_raw_text, status, categories_json, primary_category, headcount,
+        reg_raw_text, is_rolling, status, categories_json, primary_category, headcount,
         summary, is_extended, supplements_json, alt_sources_json,
         is_bookmarked, is_read, is_applied, user_note,
         first_seen_at, last_checked_at, ai_enhanced,
         requirements_json, attachments_json, positions_json, enrichment_version, ai_review_json,
-        parse_state, content_hash, is_hidden, hide_reason
+        parse_state, content_hash, is_hidden, hide_reason,
+        exam_schedule_json, search_text, ocr_text, ocr_status, geo_version, search_index_version
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(id) DO UPDATE SET
+        fingerprint=excluded.fingerprint,
         title=excluded.title,
         url=excluded.url,
         source_id=excluded.source_id,
@@ -538,6 +1194,7 @@ export class RadarDatabase {
         reg_start_at=excluded.reg_start_at,
         reg_end_at=excluded.reg_end_at,
         reg_raw_text=excluded.reg_raw_text,
+        is_rolling=excluded.is_rolling,
         status=excluded.status,
         categories_json=excluded.categories_json,
         primary_category=excluded.primary_category,
@@ -582,6 +1239,10 @@ export class RadarDatabase {
         content_hash=CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE announcements.content_hash END,
         is_hidden=excluded.is_hidden,
         hide_reason=excluded.hide_reason,
+        exam_schedule_json=CASE WHEN excluded.exam_schedule_json != '{}' THEN excluded.exam_schedule_json ELSE announcements.exam_schedule_json END,
+        search_text=CASE WHEN excluded.search_text != '' THEN excluded.search_text ELSE announcements.search_text END,
+        geo_version=MAX(announcements.geo_version, excluded.geo_version),
+        search_index_version=MAX(announcements.search_index_version, excluded.search_index_version),
         ai_review_json=CASE
           WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
           WHEN excluded.ai_review_json != '' THEN excluded.ai_review_json
@@ -590,37 +1251,168 @@ export class RadarDatabase {
       [
         a.id, a.fingerprint, a.title, a.url, a.sourceId, a.sourceName, a.sourceLayer,
         a.city, a.county, a.organization, a.publishDate, a.regStartAt, a.regEndAt,
-        a.regRawText, a.status, JSON.stringify(a.categories), a.primaryCategory, a.headcount,
+        a.regRawText, a.isRolling ? 1 : 0, a.status, JSON.stringify(a.categories), a.primaryCategory, a.headcount,
         a.summary, a.isExtended ? 1 : 0, JSON.stringify(a.supplements || []), JSON.stringify(a.altSources || []),
         a.isBookmarked ? 1 : 0, a.isRead ? 1 : 0, a.isApplied ? 1 : 0, a.userNote || '',
         a.firstSeenAt, a.lastCheckedAt, a.aiEnhanced ? 1 : 0,
         a.requirements ? JSON.stringify(a.requirements) : '{}',
         JSON.stringify(a.attachments || []),
-        JSON.stringify(a.positions || []),
+        JSON.stringify(positionsWithKeys),
         a.enrichmentVersion ?? 0,
         a.aiReview ? JSON.stringify(a.aiReview) : '',
         a.parseState || 'pending',
         a.contentHash || '',
         a.isHidden ? 1 : 0,
         a.hideReason || '',
+        a.examSchedule ? JSON.stringify(a.examSchedule) : '{}',
+        searchText,
+        a.ocrText || '',
+        a.ocrStatus || 'none',
+        CURRENT_GEO_VERSION,
+        CURRENT_SEARCH_INDEX_VERSION,
       ]
     );
-    this.dirty = true;
+    this.markMutated('normal');
   }
 
   getAnnouncementById(id: string): Announcement | null {
     const rows = this.execAll('SELECT * FROM announcements WHERE id = ? LIMIT 1', [id]);
-    return rows.length ? this.rowToAnnouncement(rows[0]) : null;
+    if (!rows.length) return null;
+    const trackerMap = this.getTrackerMap();
+    const savedCounts = this.getSavedPositionCountMap();
+    return this.rowToAnnouncement(rows[0], { trackerMap, savedPosCounts: savedCounts });
   }
 
   getAnnouncementByUrl(url: string): Announcement | null {
     const rows = this.execAll('SELECT * FROM announcements WHERE url = ? LIMIT 1', [url]);
-    return rows.length ? this.rowToAnnouncement(rows[0]) : null;
+    if (!rows.length) return null;
+    return this.rowToAnnouncement(rows[0]);
   }
 
   getAnnouncementByFingerprint(fp: string): Announcement | null {
     const rows = this.execAll('SELECT * FROM announcements WHERE fingerprint = ? LIMIT 1', [fp]);
-    return rows.length ? this.rowToAnnouncement(rows[0]) : null;
+    if (!rows.length) return null;
+    return this.rowToAnnouncement(rows[0]);
+  }
+
+  /**
+   * 跨地市核心标题指纹匹配（合并“省直转发源”与“济南医院官网”等同一公告）
+   */
+  getAnnouncementByCoreTitleFingerprint(coreFp: string): Announcement | null {
+    if (!coreFp || coreFp.length < 10) return null;
+    const rows = this.execAll('SELECT * FROM announcements WHERE fingerprint LIKE ? LIMIT 1', [
+      `%::${coreFp}`,
+    ]);
+    if (!rows.length) return null;
+    return this.rowToAnnouncement(rows[0]);
+  }
+
+  /**
+   * 构造已知 URL 增量索引（包含主 URL 与所有 alt_sources 备用转发链接，防止每轮重复抓取同一转发帖）
+   */
+  getKnownUrlIndex(): Map<string, { id: string; status: Announcement['status']; lastCheckedAt: string }> {
+    const map = new Map<string, { id: string; status: Announcement['status']; lastCheckedAt: string }>();
+    const rows = this.execAll('SELECT id, url, alt_sources_json, status, last_checked_at FROM announcements');
+    for (const r of rows) {
+      const entry = {
+        id: String(r.id),
+        status: String(r.status) as Announcement['status'],
+        lastCheckedAt: String(r.last_checked_at || ''),
+      };
+      const primaryUrl = String(r.url || '');
+      if (primaryUrl) map.set(primaryUrl, entry);
+      try {
+        const alts = JSON.parse(String(r.alt_sources_json || '[]'));
+        if (Array.isArray(alts)) {
+          for (const alt of alts) {
+            if (alt && typeof alt.url === 'string' && alt.url) {
+              if (!map.has(alt.url)) map.set(alt.url, entry);
+            }
+          }
+        }
+      } catch {
+        // ignore malformed alt_sources
+      }
+    }
+    return map;
+  }
+
+  /**
+   * 轻量查询（不含大字段 positions_json），供补充/核减公告关联使用（含 is_hidden=1 核减公告！修复 P0-8）
+   */
+  getLightweightAnnouncementsForLinking(): Array<{
+    id: string;
+    title: string;
+    url: string;
+    city: string;
+    organization: string;
+    publishDate: string;
+    regStartAt: string | null;
+    regEndAt: string | null;
+    isRolling: boolean;
+    status: Announcement['status'];
+    isExtended: boolean;
+    supplements: Announcement['supplements'];
+    isHidden: boolean;
+    hideReason: string;
+    sourceId: string;
+  }> {
+    return this.execAll(
+      `SELECT id, title, url, city, organization, publish_date, reg_start_at, reg_end_at,
+              is_rolling, status, is_extended, supplements_json, is_hidden, hide_reason, source_id
+       FROM announcements`
+    ).map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      url: String(r.url),
+      city: String(r.city),
+      organization: String(r.organization || ''),
+      publishDate: String(r.publish_date || ''),
+      regStartAt: r.reg_start_at ? String(r.reg_start_at) : null,
+      regEndAt: r.reg_end_at ? String(r.reg_end_at) : null,
+      isRolling: Boolean(r.is_rolling),
+      status: String(r.status) as Announcement['status'],
+      isExtended: Boolean(r.is_extended),
+      supplements: (() => {
+        try {
+          return JSON.parse(String(r.supplements_json || '[]'));
+        } catch {
+          return [];
+        }
+      })(),
+      isHidden: Boolean(r.is_hidden),
+      hideReason: String(r.hide_reason || ''),
+      sourceId: String(r.source_id),
+    }));
+  }
+
+  updateSupplementsAndDeadline(
+    id: string,
+    patch: {
+      supplements: Announcement['supplements'];
+      isExtended?: boolean;
+      regEndAt?: string | null;
+      status?: Announcement['status'];
+    }
+  ): void {
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    const fields = ['supplements_json = ?'];
+    const params: (string | number | null)[] = [JSON.stringify(patch.supplements || [])];
+    if (patch.isExtended !== undefined) {
+      fields.push('is_extended = ?');
+      params.push(patch.isExtended ? 1 : 0);
+    }
+    if (patch.regEndAt !== undefined) {
+      fields.push('reg_end_at = ?');
+      params.push(patch.regEndAt);
+    }
+    if (patch.status !== undefined) {
+      fields.push('status = ?');
+      params.push(patch.status);
+    }
+    params.push(id);
+    this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
+    this.markMutated('normal');
   }
 
   updateEnrichment(
@@ -629,15 +1421,31 @@ export class RadarDatabase {
       requirements?: AnnouncementRequirements;
       attachments?: AttachmentInfo[];
       positions?: PositionRow[];
+      examSchedule?: ExamSchedule;
+      ocrText?: string;
+      ocrHash?: string;
+      ocrStatus?: Announcement['ocrStatus'];
+      regStartAt?: string | null;
+      regEndAt?: string | null;
+      regRawText?: string;
+      isRolling?: boolean;
+      status?: Announcement['status'];
+      city?: string;
+      county?: string;
       enrichmentVersion?: number;
-      parseState?: ParseState;
+      parseState?: Announcement['parseState'];
       contentHash?: string;
       clearAiReview?: boolean;
     }
   ): void {
-    if (this.closed || !this.db) return;
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    const existing = this.getAnnouncementById(id);
+    if (!existing) return;
+
     const fields: string[] = [];
     const params: (string | number | null)[] = [];
+    let positionsWithKeys = existing.positions || [];
+
     if (patch.enrichmentVersion !== undefined) {
       fields.push('enrichment_version = ?');
       params.push(patch.enrichmentVersion);
@@ -659,37 +1467,100 @@ export class RadarDatabase {
       params.push(JSON.stringify(patch.attachments));
     }
     if (patch.positions !== undefined) {
+      positionsWithKeys = patch.positions.map((p) => ({
+        ...p,
+        positionKey: p.positionKey || buildPositionKey(p),
+      }));
       fields.push('positions_json = ?');
-      params.push(JSON.stringify(patch.positions));
+      params.push(JSON.stringify(positionsWithKeys));
+      // 同步检查已收藏单岗是否因官方换表漂移（H10）
+      this.reconcileSavedPositionsForAnnouncement(id, positionsWithKeys);
+    }
+    if (patch.examSchedule !== undefined) {
+      fields.push('exam_schedule_json = ?');
+      params.push(JSON.stringify(patch.examSchedule));
+    }
+    if (patch.ocrText !== undefined) {
+      fields.push('ocr_text = ?');
+      params.push(patch.ocrText);
+    }
+    if (patch.ocrHash !== undefined) {
+      fields.push('ocr_hash = ?');
+      params.push(patch.ocrHash);
+    }
+    if (patch.ocrStatus !== undefined) {
+      fields.push('ocr_status = ?');
+      params.push(patch.ocrStatus);
+    }
+    if (patch.regStartAt !== undefined) {
+      fields.push('reg_start_at = ?');
+      params.push(patch.regStartAt);
+    }
+    if (patch.regEndAt !== undefined) {
+      fields.push('reg_end_at = ?');
+      params.push(patch.regEndAt);
+    }
+    if (patch.regRawText !== undefined) {
+      fields.push('reg_raw_text = ?');
+      params.push(patch.regRawText);
+    }
+    if (patch.isRolling !== undefined) {
+      fields.push('is_rolling = ?');
+      params.push(patch.isRolling ? 1 : 0);
+    }
+    if (patch.status !== undefined) {
+      fields.push('status = ?');
+      params.push(patch.status);
+    }
+    if (patch.city !== undefined) {
+      fields.push('city = ?');
+      params.push(patch.city);
+      fields.push('geo_version = ?');
+      params.push(CURRENT_GEO_VERSION);
+    }
+    if (patch.county !== undefined) {
+      fields.push('county = ?');
+      params.push(patch.county);
     }
     if (patch.clearAiReview) {
       fields.push("ai_review_json = ''");
     }
-    if (fields.length === 0) return;
+
+    // 同步更新 search_text（M03）
+    const nextSearchText = buildAnnouncementSearchText({
+      title: existing.title,
+      organization: existing.organization,
+      summary: existing.summary,
+      city: patch.city ?? existing.city,
+      county: patch.county ?? existing.county,
+      sourceName: existing.sourceName,
+      ocrText: patch.ocrText ?? existing.ocrText,
+      positions: positionsWithKeys,
+      requirements: patch.requirements ?? existing.requirements,
+    });
+    fields.push('search_text = ?', 'search_index_version = ?');
+    params.push(nextSearchText, CURRENT_SEARCH_INDEX_VERSION);
+
     params.push(id);
     this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
-    this.dirty = true;
+    this.markMutated('normal');
   }
 
-  saveAiReview(id: string, review: AiEligibilityReview): void {
-    if (this.closed || !this.db) return;
+  updateAiReview(id: string, review: Announcement['aiReview']): void {
+    if (this.closed || !this.db || !this.acceptingWrites) return;
     this.db.run('UPDATE announcements SET ai_review_json = ? WHERE id = ?', [
-      JSON.stringify(review),
+      review ? JSON.stringify(review) : '',
       id,
     ]);
-    this.dirty = true;
-    this.saveToDisk();
+    this.markMutated('high');
   }
 
-  /**
-   * 找出仍处于报名期、未软隐藏、但尚未升级到最新解析版本或处于待补全/部分完成状态的公告
-   */
   getAnnouncementsNeedingEnrichment(limit = 120): Announcement[] {
     const rows = this.execAll(
       `SELECT * FROM announcements
        WHERE is_hidden = 0
          AND status IN ('urgent','open','upcoming','rolling','needs_verify')
-         AND (enrichment_version < ? OR parse_state IN ('pending', 'partial'))
+         AND (enrichment_version < ? OR geo_version < ? OR parse_state IN ('pending', 'partial'))
        ORDER BY CASE status
          WHEN 'urgent' THEN 0
          WHEN 'open' THEN 1
@@ -698,16 +1569,19 @@ export class RadarDatabase {
          ELSE 4
        END, publish_date DESC
        LIMIT ?`,
-      [CURRENT_PARSER_VERSION, limit]
+      [CURRENT_PARSER_VERSION, CURRENT_GEO_VERSION, limit]
     );
     return rows.map((r) => this.rowToAnnouncement(r));
   }
 
+  /**
+   * 更新本人（主档案）单条公告状态（高优入串行写队列，返回 mutationRevision 供调用方等待落盘）
+   */
   updateUserState(
     id: string,
     patch: { isBookmarked?: boolean; isRead?: boolean; isApplied?: boolean; userNote?: string }
-  ): void {
-    if (this.closed || !this.db) return;
+  ): number {
+    if (this.closed || !this.db || !this.acceptingWrites) return this.mutationRevision;
     const fields: string[] = [];
     const params: (string | number | null)[] = [];
     if (patch.isBookmarked !== undefined) {
@@ -726,48 +1600,546 @@ export class RadarDatabase {
       fields.push('user_note = ?');
       params.push(patch.userNote);
     }
-    if (!fields.length) return;
+    if (!fields.length) return this.mutationRevision;
     params.push(id);
     this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
-    this.dirty = true;
-    this.saveToDisk();
+
+    // 与 application_tracker 保持双向一致（仅当开启收藏或标记已报名时自动建立跟踪记录）
+    if (patch.isApplied === true) {
+      this.upsertApplicationTrackerInternal(id, { stage: 'applied_review' });
+    } else if (patch.isBookmarked === true) {
+      const cur = this.getApplicationTracker(id);
+      if (!cur) this.upsertApplicationTrackerInternal(id, { stage: 'watching' });
+    }
+
+    return this.markMutated(patch.isRead !== undefined && fields.length === 1 ? 'normal' : 'high');
   }
 
-  recalculateAllStatuses(now: Date = new Date()): void {
-    if (this.closed || !this.db) return;
+  markAllVisibleRead(): number {
+    if (this.closed || !this.db || !this.acceptingWrites) return this.mutationRevision;
+    this.db.run(
+      "UPDATE announcements SET is_read = 1 WHERE is_hidden = 0 AND is_read = 0 AND status IN ('urgent','open','upcoming','rolling','needs_verify')"
+    );
+    return this.markMutated('normal');
+  }
+
+  // ===================== 报考进度状态机与单行岗位收藏（H10） =====================
+
+  private getTrackerMap(): Map<string, ApplicationTrackerRecord> {
+    const map = new Map<string, ApplicationTrackerRecord>();
+    for (const r of this.execAll('SELECT * FROM application_tracker')) {
+      let sched: ExamSchedule = {};
+      try {
+        sched = JSON.parse(String(r.manual_schedule_json || '{}'));
+      } catch {
+        sched = {};
+      }
+      map.set(String(r.announcement_id), {
+        announcementId: String(r.announcement_id),
+        stage: String(r.stage) as ApplicationStage,
+        manualSchedule: sched,
+        updatedAt: String(r.updated_at || ''),
+      });
+    }
+    return map;
+  }
+
+  private getSavedPositionCountMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    for (const r of this.execAll('SELECT announcement_id, COUNT(*) AS cnt FROM saved_positions GROUP BY announcement_id')) {
+      map.set(String(r.announcement_id), Number(r.cnt || 0));
+    }
+    return map;
+  }
+
+  getApplicationTracker(announcementId: string): ApplicationTrackerRecord | null {
+    const rows = this.execAll('SELECT * FROM application_tracker WHERE announcement_id = ? LIMIT 1', [
+      announcementId,
+    ]);
+    if (!rows.length) return null;
+    const r = rows[0];
+    let sched: ExamSchedule = {};
+    try {
+      sched = JSON.parse(String(r.manual_schedule_json || '{}'));
+    } catch {
+      sched = {};
+    }
+    return {
+      announcementId: String(r.announcement_id),
+      stage: String(r.stage) as ApplicationStage,
+      manualSchedule: sched,
+      updatedAt: String(r.updated_at || ''),
+    };
+  }
+
+  listApplicationTrackers(): ApplicationTrackerRecord[] {
+    return Array.from(this.getTrackerMap().values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+  }
+
+  private upsertApplicationTrackerInternal(
+    announcementId: string,
+    patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule }
+  ): ApplicationTrackerRecord | null {
+    const cur = this.getApplicationTracker(announcementId);
+    if (patch.stage === null && !patch.manualSchedule) {
+      this.db.run('DELETE FROM application_tracker WHERE announcement_id = ?', [announcementId]);
+      this.db.run('UPDATE announcements SET is_applied = 0 WHERE id = ?', [announcementId]);
+      return null;
+    }
+
+    const nextStage: ApplicationStage = patch.stage ?? cur?.stage ?? 'watching';
+    const prevSched = cur?.manualSchedule || {};
+    const nextSched: ExamSchedule = patch.manualSchedule
+      ? {
+          ...prevSched,
+          ...patch.manualSchedule,
+          scheduleRevision: (prevSched.scheduleRevision || 0) + 1,
+        }
+      : prevSched;
+    const nowIso = new Date().toISOString();
+
+    this.db.run(
+      `INSERT INTO application_tracker (announcement_id, stage, manual_schedule_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(announcement_id) DO UPDATE SET
+         stage=excluded.stage,
+         manual_schedule_json=excluded.manual_schedule_json,
+         updated_at=excluded.updated_at`,
+      [announcementId, nextStage, JSON.stringify(nextSched), nowIso]
+    );
+
+    const isAppliedStage = ['applied_review', 'wait_payment', 'paid_exam', 'written_done', 'interview'].includes(
+      nextStage
+    );
+    this.db.run('UPDATE announcements SET is_applied = ? WHERE id = ?', [isAppliedStage ? 1 : 0, announcementId]);
+
+    return { announcementId, stage: nextStage, manualSchedule: nextSched, updatedAt: nowIso };
+  }
+
+  upsertApplicationTracker(
+    announcementId: string,
+    patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule }
+  ): { record: ApplicationTrackerRecord | null; rev: number } {
+    if (this.closed || !this.db || !this.acceptingWrites) {
+      return { record: null, rev: this.mutationRevision };
+    }
+    const record = this.upsertApplicationTrackerInternal(announcementId, patch);
+    const rev = this.markMutated('high');
+    return { record, rev };
+  }
+
+  toggleSavedPosition(
+    announcementId: string,
+    position: PositionRow,
+    note = ''
+  ): { saved: boolean; record?: SavedPositionRecord; rev: number } {
+    if (this.closed || !this.db || !this.acceptingWrites) {
+      return { saved: false, rev: this.mutationRevision };
+    }
+    const posKey = position.positionKey || buildPositionKey(position);
+    const existing = this.execAll(
+      'SELECT id FROM saved_positions WHERE announcement_id = ? AND position_key = ? LIMIT 1',
+      [announcementId, posKey]
+    );
+    if (existing.length > 0) {
+      this.db.run('DELETE FROM saved_positions WHERE id = ?', [String(existing[0].id)]);
+      const rev = this.markMutated('high');
+      return { saved: false, rev };
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = `sp_${crypto.randomBytes(6).toString('hex')}`;
+    const snap: PositionRow = { ...position, positionKey: posKey };
+    this.db.run(
+      `INSERT INTO saved_positions (
+        id, announcement_id, position_key, position_code, unit, post_name, headcount,
+        major, education, source_name, snapshot_json, note, stale_warning, saved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      [
+        id,
+        announcementId,
+        posKey,
+        snap.positionCode || '',
+        snap.unit || '',
+        snap.postName || '',
+        snap.headcount ?? null,
+        snap.major || '',
+        snap.education || '',
+        snap.sourceName || '',
+        JSON.stringify(snap),
+        note || '',
+        nowIso,
+      ]
+    );
+    // 自动把所属公告纳入关注，避免用户找不到已收藏的具体岗位
+    this.db.run('UPDATE announcements SET is_bookmarked = 1 WHERE id = ?', [announcementId]);
+    if (!this.getApplicationTracker(announcementId)) {
+      this.upsertApplicationTrackerInternal(announcementId, { stage: 'watching' });
+    }
+    const rev = this.markMutated('high');
+    return {
+      saved: true,
+      rev,
+      record: {
+        id,
+        announcementId,
+        positionKey: posKey,
+        positionCode: snap.positionCode || '',
+        unit: snap.unit || '',
+        postName: snap.postName || '',
+        headcount: snap.headcount ?? null,
+        major: snap.major || '',
+        education: snap.education || '',
+        sourceName: snap.sourceName || '',
+        snapshot: snap,
+        note,
+        staleWarning: false,
+        savedAt: nowIso,
+      },
+    };
+  }
+
+  updateSavedPositionNote(savedPosId: string, note: string): number {
+    if (this.closed || !this.db || !this.acceptingWrites) return this.mutationRevision;
+    this.db.run('UPDATE saved_positions SET note = ? WHERE id = ?', [note, savedPosId]);
+    return this.markMutated('high');
+  }
+
+  listSavedPositions(announcementId?: string): SavedPositionRecord[] {
+    const sql = announcementId
+      ? `SELECT sp.*, a.title AS ann_title, a.city AS ann_city, a.reg_end_at AS ann_reg_end_at
+         FROM saved_positions sp
+         LEFT JOIN announcements a ON a.id = sp.announcement_id
+         WHERE sp.announcement_id = ?
+         ORDER BY sp.saved_at DESC`
+      : `SELECT sp.*, a.title AS ann_title, a.city AS ann_city, a.reg_end_at AS ann_reg_end_at
+         FROM saved_positions sp
+         LEFT JOIN announcements a ON a.id = sp.announcement_id
+         ORDER BY sp.saved_at DESC`;
+    const rows = this.execAll(sql, announcementId ? [announcementId] : []);
+    return rows.map((r) => {
+      let snapshot: PositionRow;
+      try {
+        snapshot = JSON.parse(String(r.snapshot_json || '{}'));
+      } catch {
+        snapshot = {
+          rowIndex: 0,
+          positionKey: String(r.position_key),
+          sourceName: String(r.source_name || ''),
+          unit: String(r.unit || ''),
+          postName: String(r.post_name || ''),
+          headcount: r.headcount !== null && r.headcount !== undefined ? Number(r.headcount) : null,
+          education: String(r.education || ''),
+          major: String(r.major || ''),
+          age: '',
+          gradStatus: '',
+          political: '',
+          workExp: '',
+          other: '',
+          rawText: '',
+        };
+      }
+      return {
+        id: String(r.id),
+        announcementId: String(r.announcement_id),
+        announcementTitle: r.ann_title ? String(r.ann_title) : '',
+        announcementCity: r.ann_city ? String(r.ann_city) : '',
+        announcementRegEndAt: r.ann_reg_end_at ? String(r.ann_reg_end_at) : null,
+        positionKey: String(r.position_key),
+        positionCode: String(r.position_code || ''),
+        unit: String(r.unit || ''),
+        postName: String(r.post_name || ''),
+        headcount: r.headcount !== null && r.headcount !== undefined ? Number(r.headcount) : null,
+        major: String(r.major || ''),
+        education: String(r.education || ''),
+        sourceName: String(r.source_name || ''),
+        snapshot,
+        note: String(r.note || ''),
+        staleWarning: Boolean(r.stale_warning),
+        savedAt: String(r.saved_at || ''),
+      };
+    });
+  }
+
+  /**
+   * 官方换附件重新拆表后，核对已收藏的单行岗位：匹配则刷新快照、消失则保留快照并标 stale_warning（H10）
+   */
+  private reconcileSavedPositionsForAnnouncement(announcementId: string, latestPositions: PositionRow[]): void {
+    const saved = this.execAll('SELECT id, position_key FROM saved_positions WHERE announcement_id = ?', [
+      announcementId,
+    ]);
+    if (!saved.length) return;
+    const byKey = new Map<string, PositionRow>();
+    for (const p of latestPositions) {
+      byKey.set(p.positionKey || buildPositionKey(p), p);
+    }
+    for (const row of saved) {
+      const key = String(row.position_key);
+      const found = byKey.get(key);
+      if (found) {
+        this.db.run(
+          'UPDATE saved_positions SET snapshot_json = ?, headcount = ?, major = ?, education = ?, stale_warning = 0 WHERE id = ?',
+          [JSON.stringify(found), found.headcount ?? null, found.major || '', found.education || '', String(row.id)]
+        );
+      } else {
+        this.db.run('UPDATE saved_positions SET stale_warning = 1 WHERE id = ?', [String(row.id)]);
+      }
+    }
+  }
+
+  /**
+   * 汇总所有关注/拟报/已报名公告的报考日程，自动检测同日笔试/面试撞期（H10）
+   */
+  getCalendarEvents(): CalendarEventItem[] {
+    const trackerMap = this.getTrackerMap();
     const rows = this.execAll(
-      'SELECT id, reg_start_at, reg_end_at, status, publish_date, reg_raw_text FROM announcements'
+      `SELECT id, title, city, reg_end_at, exam_schedule_json, is_bookmarked, is_applied
+       FROM announcements
+       WHERE is_bookmarked = 1 OR is_applied = 1 OR id IN (SELECT announcement_id FROM application_tracker)`
+    );
+
+    const events: CalendarEventItem[] = [];
+    for (const r of rows) {
+      const id = String(r.id);
+      const title = String(r.title || '');
+      const city = String(r.city || '');
+      const tracker = trackerMap.get(id);
+      const stage = tracker?.stage ?? null;
+      if (stage === 'dropped' || stage === 'rejected') continue;
+
+      let autoSched: ExamSchedule = {};
+      try {
+        autoSched = JSON.parse(String(r.exam_schedule_json || '{}'));
+      } catch {
+        autoSched = {};
+      }
+      const manual = tracker?.manualSchedule || {};
+      const pick = (k: keyof ExamSchedule): { val: string | null; isManual: boolean } => {
+        const mv = manual[k];
+        if (typeof mv === 'string' && mv.trim()) return { val: mv.trim(), isManual: true };
+        const av = autoSched[k];
+        if (typeof av === 'string' && av.trim()) return { val: av.trim(), isManual: false };
+        return { val: null, isManual: false };
+      };
+
+      const pushEvt = (
+        eventType: CalendarEventItem['eventType'],
+        label: string,
+        dt: string | null,
+        isManual: boolean
+      ) => {
+        if (!dt) return;
+        const m = dt.match(/^(\d{4}-\d{2}-\d{2})/);
+        if (!m) return;
+        events.push({
+          id: `${id}:${eventType}:${m[1]}`,
+          announcementId: id,
+          title,
+          city,
+          eventType,
+          label,
+          dateTime: dt,
+          dateYmd: m[1],
+          stage,
+          isBookmarked: Boolean(r.is_bookmarked),
+          isManual,
+        });
+      };
+
+      const regEnd = r.reg_end_at ? String(r.reg_end_at) : null;
+      pushEvt('reg_end', '报名截止', regEnd, false);
+      const pay = pick('payEndAt');
+      pushEvt('pay_end', '缴费截止', pay.val, pay.isManual);
+      const admit = pick('admitCardStartAt');
+      pushEvt('admit_card', '打印准考证', admit.val, admit.isManual);
+      const written = pick('writtenExamAt');
+      pushEvt('written_exam', '笔试日期', written.val, written.isManual);
+      const interview = pick('interviewAt');
+      pushEvt('interview', '面试日期', interview.val, interview.isManual);
+    }
+
+    // 标红同日 ≥2 场笔试/面试撞期
+    const examDayCount = new Map<string, number>();
+    for (const e of events) {
+      if (e.eventType === 'written_exam' || e.eventType === 'interview') {
+        examDayCount.set(e.dateYmd, (examDayCount.get(e.dateYmd) || 0) + 1);
+      }
+    }
+    for (const e of events) {
+      if ((e.eventType === 'written_exam' || e.eventType === 'interview') && (examDayCount.get(e.dateYmd) || 0) >= 2) {
+        e.hasConflict = true;
+      }
+    }
+
+    events.sort((a, b) => a.dateTime.localeCompare(b.dateTime));
+    return events;
+  }
+
+  // ===================== 提醒去重表 =====================
+
+  hasReminderFired(reminderKey: string): boolean {
+    return this.execAll('SELECT 1 FROM reminder_log WHERE reminder_key = ? LIMIT 1', [reminderKey]).length > 0;
+  }
+
+  recordReminderFired(reminderKey: string, announcementId: string, eventType: string): void {
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    this.db.run(
+      'INSERT OR IGNORE INTO reminder_log (reminder_key, announcement_id, event_type, fired_at) VALUES (?, ?, ?, ?)',
+      [reminderKey, announcementId, eventType, new Date().toISOString()]
+    );
+    this.markMutated('normal');
+  }
+
+  // ===================== 亲友临时试算画像（D4 / H09） =====================
+
+  listTrialProfiles(): TrialProfilePreset[] {
+    const raw = this.getKvRaw('trial_profiles');
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw) as TrialProfilePreset[];
+      if (!Array.isArray(arr)) return [];
+      return arr.map((t) => ({
+        ...t,
+        profile: normalizeCandidateProfile(t.profile),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getTrialProfileById(id: string): TrialProfilePreset | null {
+    return this.listTrialProfiles().find((t) => t.id === id) || null;
+  }
+
+  saveTrialProfile(preset: { id?: string; label: string; profile: CandidateProfile }): {
+    preset: TrialProfilePreset;
+    list: TrialProfilePreset[];
+    rev: number;
+  } {
+    const list = this.listTrialProfiles();
+    const nowIso = new Date().toISOString();
+    const cleanProfile = normalizeCandidateProfile({ ...preset.profile, enabled: true });
+    let saved: TrialProfilePreset;
+    const existingIdx = preset.id ? list.findIndex((t) => t.id === preset.id) : -1;
+    if (existingIdx >= 0) {
+      saved = {
+        ...list[existingIdx],
+        label: preset.label.trim() || list[existingIdx].label,
+        profile: cleanProfile,
+        updatedAt: nowIso,
+      };
+      list[existingIdx] = saved;
+    } else {
+      saved = {
+        id: `trial_${crypto.randomBytes(5).toString('hex')}`,
+        label: preset.label.trim() || `亲友试算 ${list.length + 1}`,
+        profile: cleanProfile,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      list.unshift(saved);
+    }
+    const capped = list.slice(0, 12);
+    if (!this.closed && this.db && this.acceptingWrites) {
+      this.setKvRaw('trial_profiles', JSON.stringify(capped));
+    }
+    const rev = this.markMutated('high');
+    return { preset: saved, list: capped, rev };
+  }
+
+  deleteTrialProfile(id: string): { list: TrialProfilePreset[]; rev: number } {
+    const next = this.listTrialProfiles().filter((t) => t.id !== id);
+    if (!this.closed && this.db && this.acceptingWrites) {
+      this.setKvRaw('trial_profiles', JSON.stringify(next));
+    }
+    const rev = this.markMutated('high');
+    return { list: next, rev };
+  }
+
+  // ===================== 状态重算、轻量列表投影与全局统计 =====================
+
+  private recalculateAllStatusesInTx(now: Date = new Date()): boolean {
+    const rows = this.execAll(
+      'SELECT id, reg_start_at, reg_end_at, is_rolling, status, publish_date, reg_raw_text FROM announcements'
     );
     const ninetyDaysMs = 90 * 24 * 3600 * 1000;
+    const rollingMaxAgeMs = 365 * 24 * 3600 * 1000;
+    let changed = false;
+
     for (const r of rows) {
       const oldStatus = String(r.status);
       const regStartAt = r.reg_start_at ? String(r.reg_start_at) : null;
       const regEndAt = r.reg_end_at ? String(r.reg_end_at) : null;
       const publishDate = String(r.publish_date || '');
       const rawText = String(r.reg_raw_text || '');
-      const isRolling = oldStatus === 'rolling';
+      const isRolling = Boolean(r.is_rolling) || oldStatus === 'rolling';
 
       let next = computeRegistrationStatus(regStartAt, regEndAt, isRolling, now);
 
-      // 修复旧帖复活漏洞：没有明确截止日期且非长期有效时，若原本已判过期或发文距今已超 90 天，必须保持 expired！
+      // 无硬截止日且非长期有效时，超 90 天保持 expired
       if (!regEndAt && !isRolling && next === 'needs_verify') {
-        const pubMs = publishDate ? new Date(`${publishDate}T00:00:00`).getTime() : NaN;
-        const over90Days = !Number.isNaN(pubMs) && now.getTime() - pubMs > ninetyDaysMs;
+        const pubMs = publishDate ? parseLocalDateTimeMs(publishDate) : null;
+        const over90Days = pubMs !== null && now.getTime() - pubMs > ninetyDaysMs;
         if (oldStatus === 'expired' || over90Days || rawText.includes('已超90天')) {
           next = 'expired';
+        }
+      }
+      // 纯无硬截止日长期帖超 365 天降级为 needs_verify 提醒复核（P0-5）
+      if (!regEndAt && isRolling && next === 'rolling') {
+        const pubMs = publishDate ? parseLocalDateTimeMs(publishDate) : null;
+        if (pubMs !== null && now.getTime() - pubMs > rollingMaxAgeMs) {
+          next = 'needs_verify';
         }
       }
 
       if (next !== oldStatus) {
         this.db.run('UPDATE announcements SET status = ? WHERE id = ?', [next, String(r.id)]);
-        this.dirty = true;
+        changed = true;
       }
     }
+    return changed;
+  }
+
+  recalculateAllStatuses(now: Date = new Date()): void {
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    const changed = this.runInTransaction(() => this.recalculateAllStatusesInTx(now));
+    if (changed) this.markMutated('normal');
+  }
+
+  private getEffectiveProfileForFilter(filter: AnnouncementFilter): CandidateProfile {
+    if (filter.sessionMode === 'trial' && filter.trialProfileId) {
+      const preset = this.getTrialProfileById(filter.trialProfileId);
+      if (preset) return preset.profile;
+    }
+    return this.getCandidateProfile();
+  }
+
+  private evaluateWithCache(ann: Announcement, profile: CandidateProfile, dayKey: string) {
+    const profileHash = crypto
+      .createHash('md5')
+      .update(JSON.stringify(profile))
+      .digest('hex')
+      .slice(0, 12);
+    const cacheGroupKey = `${profileHash}:${this.mutationRevision}:${dayKey}`;
+    if (this.listEvalCacheKey !== cacheGroupKey) {
+      this.listEvalCacheKey = cacheGroupKey;
+      this.listEvalCache.clear();
+    }
+    const hit = this.listEvalCache.get(ann.id);
+    if (hit) return hit;
+    const ev = evaluateAnnouncementFit(ann, profile);
+    // 防止极端大库缓存无限增长
+    if (this.listEvalCache.size > 15000) this.listEvalCache.clear();
+    this.listEvalCache.set(ann.id, ev);
+    return ev;
   }
 
   queryAnnouncements(filter: AnnouncementFilter = {}): Announcement[] {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
+    const isTrial = filter.sessionMode === 'trial';
 
     if (filter.tab !== 'saved') {
       where.push('is_hidden = 0');
@@ -781,8 +2153,12 @@ export class RadarDatabase {
       where.push('county = ?');
       params.push(filter.county);
     }
-    if (filter.onlyUnread) {
+    if (filter.onlyUnread && !isTrial) {
       where.push('is_read = 0');
+    }
+    if (filter.onlyTodayNew) {
+      where.push('first_seen_at LIKE ?');
+      params.push(`${formatDateYmd(new Date())}%`);
     }
 
     switch (filter.tab || 'active') {
@@ -802,7 +2178,7 @@ export class RadarDatabase {
         where.push("status = 'needs_verify'");
         break;
       case 'saved':
-        where.push('(is_bookmarked = 1 OR is_applied = 1)');
+        where.push('(is_bookmarked = 1 OR is_applied = 1 OR id IN (SELECT announcement_id FROM application_tracker))');
         break;
       case 'expired':
         where.push("status = 'expired'");
@@ -811,16 +2187,66 @@ export class RadarDatabase {
         break;
     }
 
-    if (filter.search?.trim()) {
-      const kw = `%${filter.search.trim()}%`;
-      where.push(
-        '(title LIKE ? OR organization LIKE ? OR summary LIKE ? OR city LIKE ? OR county LIKE ? OR positions_json LIKE ? OR requirements_json LIKE ?)'
-      );
-      params.push(kw, kw, kw, kw, kw, kw, kw);
+    // 多关键词空格分词 AND 匹配，查询纯净 search_text 列（彻底消除 JSON 键名误命中 P1-11）
+    const tokens = (filter.search || '')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length > 0)
+      .slice(0, 6);
+    for (const tk of tokens) {
+      const kw = `%${tk}%`;
+      where.push('(search_text LIKE ? OR title LIKE ? OR organization LIKE ?)');
+      params.push(kw, kw, kw);
     }
 
     const sql = `SELECT * FROM announcements ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
-    let list = this.execAll(sql, params).map((r) => this.rowToAnnouncement(r));
+    const trackerMap = isTrial ? new Map<string, ApplicationTrackerRecord>() : this.getTrackerMap();
+    const savedPosCounts = isTrial ? new Map<string, number>() : this.getSavedPositionCountMap();
+
+    const activeProfile = this.getEffectiveProfileForFilter(filter);
+    const profileActive = hasConfiguredProfile(activeProfile);
+    const dayKey = formatDateYmd(new Date());
+
+    let list = this.execAll(sql, params).map((r) => {
+      const full = this.rowToAnnouncement(r, { lightweight: false, trackerMap, savedPosCounts });
+      // H09：试算模式下强制剥离主档案私人数据（笔记、已读、收藏、报名进度、本人 AI 复核）
+      if (isTrial) {
+        full.isBookmarked = false;
+        full.isApplied = false;
+        full.isRead = false;
+        full.userNote = '';
+        full.trackerStage = null;
+        full.manualSchedule = null;
+        full.savedPositionCount = 0;
+        full.aiReview = null;
+      }
+
+      // 计算表内搜索命中行数
+      if (tokens.length > 0 && full.positions && full.positions.length > 0) {
+        const lowerTokens = tokens.map((t) => t.toLowerCase());
+        let hitCount = 0;
+        for (const p of full.positions) {
+          const hay = [p.unit, p.postName, p.major, p.education, p.professionalTitle, p.age, p.other]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (lowerTokens.every((t) => hay.includes(t))) hitCount += 1;
+        }
+        full.searchHitPositions = hitCount;
+      }
+
+      if (profileActive) {
+        const ev = this.evaluateWithCache(full, activeProfile, dayKey);
+        const { positionResults: _omit, ...summary } = ev;
+        full.listMatchSummary = summary;
+      }
+
+      if (filter.lightweight) {
+        full.positions = undefined;
+        full.ocrText = undefined;
+      }
+      return full;
+    });
 
     if (filter.categories && filter.categories.length > 0) {
       const set = new Set(filter.categories);
@@ -835,29 +2261,88 @@ export class RadarDatabase {
       rolling: 4,
       expired: 5,
     };
+    const tierOrder: Record<string, number> = {
+      precise: 0,
+      qualified: 1,
+      pending: 2,
+      low_fit: 3,
+      mismatch: 4,
+      unset: 5,
+    };
 
-    const sortBy = filter.sortBy || 'urgency';
+    const sortBy = filter.sortBy || (profileActive ? 'smart' : 'urgency');
     list.sort((a, b) => {
+      if (sortBy === 'smart' && profileActive) {
+        const ta = tierOrder[a.listMatchSummary?.displayTier || 'unset'] ?? 5;
+        const tb = tierOrder[b.listMatchSummary?.displayTier || 'unset'] ?? 5;
+        if (ta !== tb) return ta - tb;
+        const sa = a.listMatchSummary?.relevanceScore ?? 0;
+        const sb = b.listMatchSummary?.relevanceScore ?? 0;
+        if (sa !== sb) return sb - sa;
+      }
       if (sortBy === 'newest') {
-        return (b.publishDate || b.firstSeenAt).localeCompare(a.publishDate || a.firstSeenAt);
+        const cmp = (b.publishDate || b.firstSeenAt).localeCompare(a.publishDate || a.firstSeenAt);
+        if (cmp !== 0) return cmp;
       }
       if (sortBy === 'headcount') {
-        return (b.headcount || 0) - (a.headcount || 0);
+        const cmp = (b.headcount || 0) - (a.headcount || 0);
+        if (cmp !== 0) return cmp;
       }
-      // urgency: 按紧迫度 -> 截止越早越靠前 -> 最新发文
+      // urgency 严格弱序比较器（修复 P0-1 缺失 regEndAt 破坏传递性问题）
       const oa = statusOrder[a.status] ?? 9;
       const ob = statusOrder[b.status] ?? 9;
       if (oa !== ob) return oa - ob;
-      if (a.regEndAt && b.regEndAt) return a.regEndAt.localeCompare(b.regEndAt);
-      return (b.publishDate || '').localeCompare(a.publishDate || '');
+      const ea = parseLocalDateTimeMs(a.regEndAt);
+      const eb = parseLocalDateTimeMs(b.regEndAt);
+      if (ea !== null && eb !== null && ea !== eb) return ea - eb;
+      if (ea !== null && eb === null) return -1;
+      if (ea === null && eb !== null) return 1;
+      const pubCmp = (b.publishDate || '').localeCompare(a.publishDate || '');
+      if (pubCmp !== 0) return pubCmp;
+      return a.id.localeCompare(b.id);
     });
 
+    if (typeof filter.offset === 'number' && filter.offset > 0) {
+      list = list.slice(filter.offset);
+    }
+    if (typeof filter.limit === 'number' && filter.limit > 0) {
+      list = list.slice(0, filter.limit);
+    }
     return list;
+  }
+
+  /**
+   * 全局在报匹配统计（供「我的」页面独立使用，不受看板地区/归档筛选污染 P0-4）
+   */
+  getGlobalFitStats(profileOverride?: CandidateProfile): GlobalFitStats {
+    const profile = profileOverride || this.getCandidateProfile();
+    const active = this.queryAnnouncements({ tab: 'active', lightweight: true });
+    const stats: GlobalFitStats = {
+      totalActive: active.length,
+      confirmedCount: 0,
+      likelyCheckCount: 0,
+      pendingCount: 0,
+      lowFitCount: 0,
+      ineligibleCount: 0,
+      filteredTotalCount: 0,
+    };
+    if (!hasConfiguredProfile(profile)) return stats;
+    for (const item of active) {
+      const es = item.listMatchSummary?.eligibilityStatus;
+      const dt = item.listMatchSummary?.displayTier;
+      if (es === 'confirmed_eligible') stats.confirmedCount += 1;
+      else if (es === 'likely_eligible_check') stats.likelyCheckCount += 1;
+      else if (es === 'needs_manual_review' || dt === 'pending') stats.pendingCount += 1;
+      else if (es === 'low_fit' || dt === 'low_fit') stats.lowFitCount += 1;
+      else if (es === 'ineligible' || dt === 'mismatch') stats.ineligibleCount += 1;
+    }
+    stats.filteredTotalCount = stats.lowFitCount + stats.ineligibleCount;
+    return stats;
   }
 
   getStats(sources: SourceConfig[]): DashboardStats {
     const rows = this.execAll(
-      'SELECT status, first_seen_at, is_bookmarked, is_applied, is_hidden FROM announcements'
+      'SELECT status, first_seen_at, is_bookmarked, is_applied, is_read, is_hidden FROM announcements'
     );
     const todayPrefix = formatDateYmd(new Date());
     let urgentCount = 0;
@@ -867,6 +2352,7 @@ export class RadarDatabase {
     let needsVerifyCount = 0;
     let expiredCount = 0;
     let todayNewCount = 0;
+    let unreadActiveCount = 0;
     let bookmarkedCount = 0;
     let appliedCount = 0;
 
@@ -884,13 +2370,24 @@ export class RadarDatabase {
       else if (st === 'needs_verify') needsVerifyCount++;
       else if (st === 'expired') expiredCount++;
 
-      if (String(r.first_seen_at || '').startsWith(todayPrefix) && st !== 'expired') {
-        todayNewCount++;
+      if (st !== 'expired') {
+        if (String(r.first_seen_at || '').startsWith(todayPrefix)) todayNewCount++;
+        if (!r.is_read) unreadActiveCount++;
       }
     }
 
+    const trackedCount = Number(
+      this.execAll('SELECT COUNT(*) AS c FROM application_tracker')[0]?.c || 0
+    );
+    const savedPositionCount = Number(
+      this.execAll('SELECT COUNT(*) AS c FROM saved_positions')[0]?.c || 0
+    );
+
     const healthRows = this.getAllSourceHealth();
-    const healthySources = healthRows.filter((h) => h.status === 'ok' || h.status === 'warn').length;
+    // O01 修正：仅真正抓到链接的 ok 计入健康，warn（空抓 0 条）与 error 分开统计
+    const healthySources = healthRows.filter((h) => h.status === 'ok').length;
+    const warnSources = healthRows.filter((h) => h.status === 'warn').length;
+    const errorSources = healthRows.filter((h) => h.status === 'error').length;
 
     return {
       totalActive: urgentCount + openCount + upcomingCount + rollingCount + needsVerifyCount,
@@ -900,17 +2397,24 @@ export class RadarDatabase {
       rollingCount,
       needsVerifyCount,
       todayNewCount,
+      unreadActiveCount,
       bookmarkedCount,
       appliedCount,
+      trackedCount,
+      savedPositionCount,
       expiredCount,
       totalSources: sources.length,
       enabledSources: sources.filter((s) => s.enabled).length,
       healthySources,
+      warnSources,
+      errorSources,
     };
   }
 
+  // ===================== 站点健康 =====================
+
   upsertSourceHealth(h: SourceHealth): void {
-    if (this.closed || !this.db) return;
+    if (this.closed || !this.db || !this.acceptingWrites) return;
     this.db.run(
       `INSERT INTO source_health (
         source_id, last_run_at, last_ok_at, status, http_status, latency_ms,
@@ -931,7 +2435,13 @@ export class RadarDatabase {
         h.foundCount, h.activeCount, h.errorMessage, h.consecutiveFailures,
       ]
     );
-    this.dirty = true;
+    this.markMutated('normal');
+  }
+
+  deleteSourceHealth(sourceId: string): void {
+    if (this.closed || !this.db || !this.acceptingWrites) return;
+    this.db.run('DELETE FROM source_health WHERE source_id = ?', [sourceId]);
+    this.markMutated('normal');
   }
 
   getSourceHealth(sourceId: string): SourceHealth | null {
@@ -967,37 +2477,152 @@ export class RadarDatabase {
     }));
   }
 
-  getSettings(): AppSettings {
-    if (this.closed || !this.db) return { ...this.cachedSettings };
-    const rows = this.execAll("SELECT value FROM kv_store WHERE key = 'settings' LIMIT 1");
-    if (!rows.length) return { ...DEFAULT_SETTINGS };
+  // ===================== 设置与加密密钥管理（M01） =====================
+
+  private readDecryptedSecret(kvKey: string): string {
+    const enc = this.getKvRaw(kvKey);
+    if (!enc) return '';
     try {
-      this.cachedSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(String(rows[0].value)) };
-      return { ...this.cachedSettings };
+      return this.secretCrypto.decrypt(enc);
     } catch {
-      return { ...DEFAULT_SETTINGS };
+      return '';
     }
   }
 
-  saveSettings(patch: Partial<AppSettings>): AppSettings {
-    const merged = { ...this.getSettings(), ...patch };
-    this.cachedSettings = { ...merged };
-    if (this.closed || !this.db) return merged;
-    this.db.run(
-      "INSERT INTO kv_store (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      [JSON.stringify(merged)]
-    );
-    this.dirty = true;
-    this.saveToDisk();
+  /**
+   * 主进程内部专用（含解密后的真实密钥），严禁直接通过 IPC 返回渲染进程
+   */
+  getSettings(): typeof DEFAULT_SETTINGS & {
+    hasAiApiKey?: boolean;
+    aiApiKeyMasked?: string;
+    hasGithubPublishToken?: boolean;
+    githubPublishTokenMasked?: string;
+  } {
+    if (this.closed || !this.db) return { ...this.cachedSettings };
+    const raw = this.getKvRaw('settings');
+    let parsed: Record<string, unknown> = {};
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = {};
+      }
+    }
+    const aiKey = this.readDecryptedSecret('secret_ai_api_key_enc') || String(parsed.aiApiKey || '');
+    const ghToken =
+      this.readDecryptedSecret('secret_github_token_enc') || String(parsed.githubPublishToken || '');
+
+    this.cachedSettings = {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      aiApiKey: aiKey,
+      githubPublishToken: ghToken,
+    };
+    return {
+      ...this.cachedSettings,
+      hasAiApiKey: Boolean(aiKey),
+      aiApiKeyMasked: maskSecret(aiKey),
+      hasGithubPublishToken: Boolean(ghToken),
+      githubPublishTokenMasked: maskSecret(ghToken),
+    };
+  }
+
+  /**
+   * 渲染进程安全脱敏设置视图（M01：永不返回明文 API Key 与 GitHub Token）
+   */
+  getSanitizedSettings() {
+    const full = this.getSettings();
+    return {
+      ...full,
+      aiApiKey: '',
+      githubPublishToken: '',
+      hasAiApiKey: Boolean(full.aiApiKey),
+      aiApiKeyMasked: maskSecret(full.aiApiKey),
+      hasGithubPublishToken: Boolean(full.githubPublishToken),
+      githubPublishTokenMasked: maskSecret(full.githubPublishToken),
+    };
+  }
+
+  saveSettings(patch: Partial<typeof DEFAULT_SETTINGS>): ReturnType<RadarDatabase['getSanitizedSettings']> {
+    const cur = this.getSettings();
+    // M01：若切换了 AI 接口域名，禁止把旧密钥自动发往未知新域名
+    let shouldResetAiKey = false;
+    if (patch.aiBaseUrl && patch.aiBaseUrl !== cur.aiBaseUrl) {
+      try {
+        const oldHost = new URL(cur.aiBaseUrl).hostname;
+        const newHost = new URL(patch.aiBaseUrl).hostname;
+        if (oldHost !== newHost && !patch.aiApiKey) {
+          shouldResetAiKey = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const sanitizedPatch = { ...patch };
+    const nextAiKey =
+      typeof patch.aiApiKey === 'string' && patch.aiApiKey.trim()
+        ? patch.aiApiKey.trim()
+        : shouldResetAiKey
+        ? ''
+        : cur.aiApiKey;
+    const nextGhToken =
+      typeof patch.githubPublishToken === 'string' && patch.githubPublishToken.trim()
+        ? patch.githubPublishToken.trim()
+        : cur.githubPublishToken;
+
+    // 明文 settings 绝不存密钥
+    sanitizedPatch.aiApiKey = '';
+    sanitizedPatch.githubPublishToken = '';
+
+    const toStore = {
+      ...cur,
+      ...sanitizedPatch,
+      aiApiKey: '',
+      githubPublishToken: '',
+    };
+
+    if (!this.closed && this.db && this.acceptingWrites) {
+      this.setKvRaw('settings', JSON.stringify(toStore));
+      if (typeof patch.aiApiKey === 'string' && patch.aiApiKey.trim()) {
+        this.setKvRaw('secret_ai_api_key_enc', this.secretCrypto.encrypt(nextAiKey));
+      } else if (shouldResetAiKey) {
+        this.setKvRaw('secret_ai_api_key_enc', '');
+      }
+      if (typeof patch.githubPublishToken === 'string' && patch.githubPublishToken.trim()) {
+        this.setKvRaw('secret_github_token_enc', this.secretCrypto.encrypt(nextGhToken));
+      }
+      this.markMutated('high');
+    }
+    return this.getSanitizedSettings();
+  }
+
+  updateSecret(kind: 'aiApiKey' | 'githubPublishToken', plainValue: string): {
+    sanitized: ReturnType<RadarDatabase['getSanitizedSettings']>;
+    rev: number;
+  } {
+    const key = kind === 'aiApiKey' ? 'secret_ai_api_key_enc' : 'secret_github_token_enc';
+    const trimmed = (plainValue || '').trim();
+    if (!this.closed && this.db && this.acceptingWrites) {
+      this.setKvRaw(key, trimmed ? this.secretCrypto.encrypt(trimmed) : '');
+    }
+    const rev = this.markMutated('high');
+    return { sanitized: this.getSanitizedSettings(), rev };
+  }
+
+  saveUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
+    const cur = this.getSettings().uiPreferences || {};
+    const merged: UiPreferences = { ...cur, ...patch };
+    this.saveSettings({ uiPreferences: merged });
     return merged;
   }
 
   getCandidateProfile(): CandidateProfile {
     if (this.closed || !this.db) return { ...this.cachedProfile };
-    const rows = this.execAll("SELECT value FROM kv_store WHERE key = 'candidate_profile' LIMIT 1");
-    if (!rows.length) return { ...DEFAULT_CANDIDATE_PROFILE };
+    const raw = this.getKvRaw('candidate_profile');
+    if (!raw) return { ...DEFAULT_CANDIDATE_PROFILE };
     try {
-      this.cachedProfile = { ...DEFAULT_CANDIDATE_PROFILE, ...JSON.parse(String(rows[0].value)) };
+      this.cachedProfile = normalizeCandidateProfile(JSON.parse(raw));
       return { ...this.cachedProfile };
     } catch {
       return { ...DEFAULT_CANDIDATE_PROFILE };
@@ -1005,121 +2630,392 @@ export class RadarDatabase {
   }
 
   saveCandidateProfile(patch: Partial<CandidateProfile>): CandidateProfile {
-    const merged = { ...this.getCandidateProfile(), ...patch };
+    const merged = normalizeCandidateProfile({ ...this.getCandidateProfile(), ...patch });
     this.cachedProfile = { ...merged };
-    if (this.closed || !this.db) return merged;
-    this.db.run(
-      "INSERT INTO kv_store (key, value) VALUES ('candidate_profile', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      [JSON.stringify(merged)]
-    );
-    this.dirty = true;
-    this.saveToDisk();
+    if (!this.closed && this.db && this.acceptingWrites) {
+      this.setKvRaw('candidate_profile', JSON.stringify(merged));
+      this.markMutated('high');
+    }
     return merged;
   }
 
-  exportToExcel(list: Announcement[], outFilePath: string, profile?: CandidateProfile): void {
+  // ===================== 个人数据备份/恢复与可选 90 天瘦身（O03） =====================
+
+  exportPersonalBackup(): Record<string, unknown> {
+    const s = this.getSanitizedSettings();
+    // M01 显式白名单：绝不导出任何密钥或本地工程路径
+    const safeSettings = {
+      favoriteCities: s.favoriteCities,
+      bypassProxyForDomestic: s.bypassProxyForDomestic,
+      concurrency: s.concurrency,
+      autoCheckUpdateOnStart: s.autoCheckUpdateOnStart,
+      autoCrawlIntervalHours: s.autoCrawlIntervalHours,
+      notifyOnUrgentOrNew: s.notifyOnUrgentOrNew,
+      minimizeToTrayOnClose: s.minimizeToTrayOnClose,
+      launchAtStartup: s.launchAtStartup,
+      enableLocalOcr: s.enableLocalOcr,
+      uiPreferences: s.uiPreferences || {},
+    };
+    const userAnnouncementStates = this.execAll(
+      `SELECT id, url, title, is_bookmarked, is_applied, is_read, user_note
+       FROM announcements
+       WHERE is_bookmarked = 1 OR is_applied = 1 OR user_note != ''`
+    );
+    return {
+      format: 'qilu-radar-personal-backup-v2',
+      exportedAt: new Date().toISOString(),
+      candidateProfile: this.getCandidateProfile(),
+      trialProfiles: this.listTrialProfiles(),
+      settings: safeSettings,
+      trackers: this.listApplicationTrackers(),
+      savedPositions: this.listSavedPositions(),
+      userAnnouncementStates,
+    };
+  }
+
+  importPersonalBackup(rawObj: unknown): {
+    restoredTrackers: number;
+    restoredPositions: number;
+    restoredNotes: number;
+    rev: number;
+  } {
+    if (!rawObj || typeof rawObj !== 'object') {
+      throw new Error('备份文件格式无效');
+    }
+    const data = rawObj as Record<string, unknown>;
+    if (data.format !== 'qilu-radar-personal-backup-v2') {
+      throw new Error('不是有效的齐鲁编制雷达个人备份文件');
+    }
+    if (this.closed || !this.db || !this.acceptingWrites) {
+      throw new Error('数据库当前不可写');
+    }
+
+    let restoredTrackers = 0;
+    let restoredPositions = 0;
+    let restoredNotes = 0;
+
+    this.runInTransaction(() => {
+      if (data.candidateProfile && typeof data.candidateProfile === 'object') {
+        const norm = normalizeCandidateProfile(data.candidateProfile as Partial<CandidateProfile>);
+        this.setKvRaw('candidate_profile', JSON.stringify(norm));
+        this.cachedProfile = norm;
+      }
+      if (Array.isArray(data.trialProfiles)) {
+        this.setKvRaw('trial_profiles', JSON.stringify(data.trialProfiles.slice(0, 12)));
+      }
+      if (data.settings && typeof data.settings === 'object') {
+        const s = data.settings as Partial<typeof DEFAULT_SETTINGS>;
+        const cur = this.getSettings();
+        const merged = {
+          ...cur,
+          favoriteCities: Array.isArray(s.favoriteCities) ? s.favoriteCities : cur.favoriteCities,
+          autoCrawlIntervalHours:
+            typeof s.autoCrawlIntervalHours === 'number' ? s.autoCrawlIntervalHours : cur.autoCrawlIntervalHours,
+          notifyOnUrgentOrNew:
+            typeof s.notifyOnUrgentOrNew === 'boolean' ? s.notifyOnUrgentOrNew : cur.notifyOnUrgentOrNew,
+          minimizeToTrayOnClose:
+            typeof s.minimizeToTrayOnClose === 'boolean' ? s.minimizeToTrayOnClose : cur.minimizeToTrayOnClose,
+          enableLocalOcr: typeof s.enableLocalOcr === 'boolean' ? s.enableLocalOcr : cur.enableLocalOcr,
+          uiPreferences: s.uiPreferences || cur.uiPreferences,
+          aiApiKey: '',
+          githubPublishToken: '',
+        };
+        this.setKvRaw('settings', JSON.stringify(merged));
+      }
+      if (Array.isArray(data.userAnnouncementStates)) {
+        for (const st of data.userAnnouncementStates as Array<Record<string, unknown>>) {
+          const id = String(st.id || '');
+          const url = String(st.url || '');
+          if (!id && !url) continue;
+          this.db.run(
+            `UPDATE announcements
+             SET is_bookmarked = ?, is_applied = ?, is_read = ?, user_note = ?
+             WHERE id = ? OR url = ?`,
+            [
+              st.is_bookmarked ? 1 : 0,
+              st.is_applied ? 1 : 0,
+              st.is_read ? 1 : 0,
+              String(st.user_note || ''),
+              id,
+              url,
+            ]
+          );
+          restoredNotes += 1;
+        }
+      }
+      if (Array.isArray(data.trackers)) {
+        for (const tr of data.trackers as ApplicationTrackerRecord[]) {
+          if (!tr?.announcementId) continue;
+          this.db.run(
+            `INSERT INTO application_tracker (announcement_id, stage, manual_schedule_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(announcement_id) DO UPDATE SET
+               stage=excluded.stage, manual_schedule_json=excluded.manual_schedule_json, updated_at=excluded.updated_at`,
+            [
+              tr.announcementId,
+              tr.stage || 'watching',
+              JSON.stringify(tr.manualSchedule || {}),
+              tr.updatedAt || new Date().toISOString(),
+            ]
+          );
+          restoredTrackers += 1;
+        }
+      }
+      if (Array.isArray(data.savedPositions)) {
+        for (const sp of data.savedPositions as SavedPositionRecord[]) {
+          if (!sp?.announcementId || !sp?.positionKey) continue;
+          this.db.run(
+            `INSERT OR REPLACE INTO saved_positions (
+              id, announcement_id, position_key, position_code, unit, post_name, headcount,
+              major, education, source_name, snapshot_json, note, stale_warning, saved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              sp.id || `sp_${crypto.randomBytes(6).toString('hex')}`,
+              sp.announcementId,
+              sp.positionKey,
+              sp.positionCode || '',
+              sp.unit || '',
+              sp.postName || '',
+              sp.headcount ?? null,
+              sp.major || '',
+              sp.education || '',
+              sp.sourceName || '',
+              JSON.stringify(sp.snapshot || {}),
+              sp.note || '',
+              sp.staleWarning ? 1 : 0,
+              sp.savedAt || new Date().toISOString(),
+            ]
+          );
+          restoredPositions += 1;
+        }
+      }
+    });
+
+    const rev = this.markMutated('high');
+    return { restoredTrackers, restoredPositions, restoredNotes, rev };
+  }
+
+  /**
+   * 可选大库瘦身（仅当库 > 30 MB 或用户手动触发时清理超 90 天已截止且未关注/未报名的冗余大字段，O03）
+   */
+  pruneExpiredLargePayloads(force = false): { prunedCount: number } {
+    if (this.closed || !this.db || !this.acceptingWrites) return { prunedCount: 0 };
+    if (!force && fs.existsSync(this.dbPath) && fs.statSync(this.dbPath).size < 30 * 1024 * 1024) {
+      return { prunedCount: 0 };
+    }
+    const cutoff = formatDateYmd(new Date(Date.now() - 90 * 24 * 3600 * 1000));
+    const candidates = this.execAll(
+      `SELECT id FROM announcements
+       WHERE status = 'expired'
+         AND publish_date != '' AND publish_date < ?
+         AND is_bookmarked = 0 AND is_applied = 0
+         AND id NOT IN (SELECT announcement_id FROM application_tracker)
+         AND id NOT IN (SELECT announcement_id FROM saved_positions)
+         AND (length(positions_json) > 10 OR length(ocr_text) > 10)`,
+      [cutoff]
+    );
+    if (!candidates.length) return { prunedCount: 0 };
+    this.runInTransaction(() => {
+      for (const r of candidates) {
+        this.db.run("UPDATE announcements SET positions_json = '[]', ocr_text = '' WHERE id = ?", [
+          String(r.id),
+        ]);
+      }
+    });
+    if (candidates.length >= 20) {
+      try {
+        this.db.run('VACUUM');
+      } catch {
+        // ignore vacuum failure
+      }
+    }
+    this.markMutated('normal');
+    return { prunedCount: candidates.length };
+  }
+
+  // ===================== Excel 导出（修复 P0-3 15列宽错位、原生超链接与试算隔离） =====================
+
+  exportToExcel(
+    list: Announcement[],
+    outFilePath: string,
+    profile?: CandidateProfile,
+    opts?: { trialLabel?: string }
+  ): void {
     const activeProfile = profile ?? this.getCandidateProfile();
     const profileActive = hasConfiguredProfile(activeProfile);
-    const tierLabelMap: Record<string, string> = {
-      precise: '🟢 精准对口',
-      qualified: '🔵 符合条件',
-      pending: '🟡 信息待核',
-      low_fit: '⚪ 层级/经验低相关',
-      mismatch: '🔴 明确不符合',
-      unset: '未开启条件比对',
-    };
+    const isTrial = Boolean(opts?.trialLabel);
 
     const matchedDetailRows: Record<string, string | number>[] = [];
 
     const sheetData = list.map((a) => {
-      const ev = evaluateAnnouncementFit(a, activeProfile);
+      // 若传入的是列表投影（positions 未加载），按需从库补全岗位行用于明细表导出
+      const fullAnn = a.positions !== undefined ? a : this.getAnnouncementById(a.id) || a;
+      const ev = evaluateAnnouncementFit(fullAnn, activeProfile);
+      const es = ev.eligibilityStatus || 'unset';
+      const statusLabel = profileActive
+        ? ELIGIBILITY_META[es]?.label || ev.headline
+        : '未设置个人条件';
+
       const reasonText =
-        ev.displayTier === 'mismatch'
+        es === 'ineligible'
           ? ev.failReasons.join('；')
-          : ev.displayTier === 'low_fit'
+          : es === 'low_fit'
           ? [...ev.lowFitReasons, ...ev.failReasons].join('；')
-          : ev.displayTier === 'precise' || ev.displayTier === 'qualified'
-          ? ev.passReasons.join('；')
+          : es === 'confirmed_eligible' || es === 'likely_eligible_check'
+          ? [
+              ...ev.passReasons,
+              ...(ev.softReminders || []).map((s) => `需自查:${s.label}`),
+            ].join('；')
           : [...ev.uncertainReasons, ...ev.passReasons].join('；');
 
-      const matchedPosts = ev.positionResults.filter((r) => r.fit === 'match' || r.fit === 'maybe');
-      const postSample = matchedPosts
-        .slice(0, 3)
-        .map((r) => `${r.position.postName}${r.position.major ? `(${r.position.major.slice(0, 18)})` : ''}`)
-        .join('；');
-
-      for (const pr of matchedPosts) {
-        matchedDetailRows.push({
-          适配结论:
-            pr.displayTier === 'precise'
-              ? '🟢 精准对口'
-              : pr.displayTier === 'qualified'
-              ? '🔵 符合条件'
-              : '🟡 待核对',
-          地市: a.city,
-          区县: a.county || '市直',
-          所属公告: a.title,
-          招聘单位: pr.position.unit || a.organization,
-          岗位名称: pr.position.postName,
-          招录人数: pr.position.headcount ?? '',
-          学历要求: pr.position.education,
-          职称或等级: pr.position.professionalTitle || '',
-          专业要求: pr.position.major,
-          年龄要求: pr.position.age,
-          其他条件: [pr.position.gradStatus, pr.position.political, pr.position.workExp, pr.position.other]
-            .filter(Boolean)
-            .join('；'),
-          判断说明: [...pr.passReasons, ...pr.uncertainReasons].join('；'),
-          报名截止: a.regEndAt || (a.status === 'rolling' ? '长期/招满即止' : '待核实'),
-          官方原文链接: a.url,
-        });
+      if (profileActive) {
+        const matchedPosts = ev.positionResults.filter((r) => r.fit === 'match' || r.fit === 'maybe');
+        for (const pr of matchedPosts) {
+          const pEs = pr.eligibilityStatus || 'needs_manual_review';
+          matchedDetailRows.push({
+            适配结论: ELIGIBILITY_META[pEs]?.badgeText || '待核对',
+            地市: fullAnn.city,
+            区县: fullAnn.county || '市直',
+            所属公告: fullAnn.title,
+            招聘单位: pr.position.unit || fullAnn.organization,
+            岗位名称: pr.position.postName,
+            招录人数: pr.position.headcount ?? '',
+            学历要求: pr.position.education,
+            职称或等级: pr.position.professionalTitle || '',
+            专业要求: pr.position.major,
+            年龄要求: pr.position.age,
+            其他条件: [
+              pr.position.gradStatus,
+              pr.position.political,
+              pr.position.workExp,
+              pr.position.gender,
+              pr.position.other,
+            ]
+              .filter(Boolean)
+              .join('；'),
+            判断说明: [
+              ...pr.passReasons,
+              ...(pr.softReminders || []).map((s) => `自查:${s.label}`),
+              ...pr.uncertainReasons,
+            ].join('；'),
+            报名截止: fullAnn.regEndAt || (fullAnn.isRolling ? '长期/招满即止' : '待核实'),
+            官方原文链接: fullAnn.url,
+          });
+        }
+      } else if (fullAnn.positions && fullAnn.positions.length > 0) {
+        // 未填个人条件时同样导出所有已拆岗位明细表（修复 P0-3）
+        for (const pos of fullAnn.positions) {
+          matchedDetailRows.push({
+            适配结论: '全部岗位',
+            地市: fullAnn.city,
+            区县: fullAnn.county || '市直',
+            所属公告: fullAnn.title,
+            招聘单位: pos.unit || fullAnn.organization,
+            岗位名称: pos.postName,
+            招录人数: pos.headcount ?? '',
+            学历要求: pos.education,
+            职称或等级: pos.professionalTitle || '',
+            专业要求: pos.major,
+            年龄要求: pos.age,
+            其他条件: [pos.gradStatus, pos.political, pos.workExp, pos.gender, pos.other]
+              .filter(Boolean)
+              .join('；'),
+            判断说明: '',
+            报名截止: fullAnn.regEndAt || (fullAnn.isRolling ? '长期/招满即止' : '待核实'),
+            官方原文链接: fullAnn.url,
+          });
+        }
       }
 
+      const postSample = (ev.topMatchedPositions || [])
+        .slice(0, 3)
+        .map((p) => `${p.postName}${p.major ? `(${p.major.slice(0, 16)})` : ''}`)
+        .join('；');
+
+      const stageLabel =
+        !isTrial && fullAnn.trackerStage ? APPLICATION_STAGE_META[fullAnn.trackerStage]?.shortLabel : '';
+
       return {
-        适配结论: profileActive ? tierLabelMap[ev.displayTier] || ev.fitLevel : '未设置个人条件',
+        适配结论: isTrial ? `[试算:${opts?.trialLabel}] ${statusLabel}` : statusLabel,
         匹配岗位数:
-          ev.totalPositionCount > 0
-            ? `${ev.matchedPositionCount}/${ev.totalPositionCount}`
-            : '',
+          ev.totalPositionCount > 0 ? `${ev.matchedPositionCount}/${ev.totalPositionCount}` : '',
         判断说明与卡点: reasonText,
-        门槛摘要: a.requirements?.cardBadges?.join(' / ') || '',
-        报名状态: STATUS_META[a.status]?.label || a.status,
-        地市: a.city,
-        区县: a.county || '市直/通用',
-        编制类别: a.categories.map((c) => CATEGORY_META[c]?.shortLabel || c).join(' / '),
-        公告标题: a.title,
-        招录单位: a.organization,
-        招录人数: a.headcount ?? '',
+        门槛摘要: fullAnn.requirements?.cardBadges?.join(' / ') || '',
+        报名状态: STATUS_META[fullAnn.status]?.label || fullAnn.status,
+        地市: fullAnn.city,
+        区县: fullAnn.county || '市直/通用',
+        编制类别: fullAnn.categories.map((c) => CATEGORY_META[c]?.shortLabel || c).join(' / '),
+        公告标题: fullAnn.title,
+        招录单位: fullAnn.organization,
+        招录人数: fullAnn.headcount ?? '',
         匹配岗位预览: postSample,
-        报名开始: a.regStartAt || '',
-        报名截止: a.regEndAt || (a.status === 'rolling' ? '长期/招满即止' : '待核实'),
-        是否延期: a.isExtended ? '是' : '否',
-        发文日期: a.publishDate,
-        信息来源: a.sourceName,
-        我的状态: `${a.isApplied ? '已报名 ' : ''}${a.isBookmarked ? '已收藏' : ''}`.trim(),
-        个人备注: a.userNote || '',
-        官方原文链接: a.url,
+        报名开始: fullAnn.regStartAt || '',
+        报名截止: fullAnn.regEndAt || (fullAnn.isRolling ? '长期/招满即止' : '待核实'),
+        是否延期: fullAnn.isExtended ? '是' : '否',
+        发文日期: fullAnn.publishDate,
+        信息来源: fullAnn.sourceName,
+        我的状态: isTrial
+          ? ''
+          : [stageLabel, fullAnn.isBookmarked ? '已收藏' : ''].filter(Boolean).join(' / '),
+        个人备注: isTrial ? '' : fullAnn.userNote || '',
+        官方原文链接: fullAnn.url,
       };
     });
 
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(sheetData);
     ws['!cols'] = [
-      { wch: 14 }, { wch: 10 }, { wch: 30 }, { wch: 24 }, { wch: 11 },
+      { wch: 20 }, { wch: 11 }, { wch: 34 }, { wch: 24 }, { wch: 11 },
       { wch: 8 }, { wch: 10 }, { wch: 18 }, { wch: 44 }, { wch: 22 },
-      { wch: 9 }, { wch: 30 }, { wch: 17 }, { wch: 17 }, { wch: 8 },
-      { wch: 12 }, { wch: 22 }, { wch: 12 }, { wch: 22 }, { wch: 50 },
+      { wch: 9 }, { wch: 32 }, { wch: 17 }, { wch: 17 }, { wch: 8 },
+      { wch: 12 }, { wch: 22 }, { wch: 14 }, { wch: 22 }, { wch: 52 },
     ];
-    XLSX.utils.book_append_sheet(wb, ws, '山东在报编制岗位');
+    if (sheetData.length > 0) {
+      ws['!autofilter'] = { ref: `A1:T${sheetData.length + 1}` };
+      // 为第 20 列（T 列：官方原文链接）添加原生可点击超链接
+      for (let i = 0; i < sheetData.length; i += 1) {
+        const cellAddr = `T${i + 2}`;
+        const url = String(sheetData[i]['官方原文链接'] || '');
+        if (ws[cellAddr] && /^https?:\/\//i.test(url)) {
+          ws[cellAddr].l = { Target: url, Tooltip: '点击打开官方原文' };
+        }
+      }
+    }
+    XLSX.utils.book_append_sheet(wb, ws, isTrial ? '试算在报岗位汇总' : '山东在报编制岗位');
 
     if (matchedDetailRows.length > 0) {
       const wsDetail = XLSX.utils.json_to_sheet(matchedDetailRows);
+      // 修复 P0-3：严格 15 列对应 15 个列宽（含第 9 列 职称或等级）
       wsDetail['!cols'] = [
-        { wch: 12 }, { wch: 8 }, { wch: 10 }, { wch: 36 }, { wch: 22 },
-        { wch: 22 }, { wch: 8 }, { wch: 18 }, { wch: 28 }, { wch: 14 },
-        { wch: 28 }, { wch: 30 }, { wch: 17 }, { wch: 48 },
+        { wch: 16 }, // 1 适配结论
+        { wch: 8 },  // 2 地市
+        { wch: 10 }, // 3 区县
+        { wch: 36 }, // 4 所属公告
+        { wch: 22 }, // 5 招聘单位
+        { wch: 22 }, // 6 岗位名称
+        { wch: 9 },  // 7 招录人数
+        { wch: 16 }, // 8 学历要求
+        { wch: 14 }, // 9 职称或等级
+        { wch: 28 }, // 10 专业要求
+        { wch: 14 }, // 11 年龄要求
+        { wch: 28 }, // 12 其他条件
+        { wch: 32 }, // 13 判断说明
+        { wch: 17 }, // 14 报名截止
+        { wch: 50 }, // 15 官方原文链接
       ];
-      XLSX.utils.book_append_sheet(wb, wsDetail, '匹配岗位明细表');
+      wsDetail['!autofilter'] = { ref: `A1:O${matchedDetailRows.length + 1}` };
+      for (let i = 0; i < matchedDetailRows.length; i += 1) {
+        const cellAddr = `O${i + 2}`;
+        const url = String(matchedDetailRows[i]['官方原文链接'] || '');
+        if (wsDetail[cellAddr] && /^https?:\/\//i.test(url)) {
+          wsDetail[cellAddr].l = { Target: url, Tooltip: '点击打开官方原文' };
+        }
+      }
+      XLSX.utils.book_append_sheet(
+        wb,
+        wsDetail,
+        profileActive ? '匹配岗位明细表' : '全部岗位明细表'
+      );
     }
 
     XLSX.writeFile(wb, outFilePath);
