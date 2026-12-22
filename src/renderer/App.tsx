@@ -1,15 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeftRight,
-  ChevronDown,
-  Database,
-  FilterX,
-  Info,
-  Sparkles,
-  UserCheck,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, Info, X } from 'lucide-react';
 import {
   Announcement,
   AnnouncementFilter,
@@ -39,11 +29,12 @@ import {
 import { DEFAULT_SETTINGS, formatDateYmd } from '@shared/constants';
 import { DEFAULT_CANDIDATE_PROFILE, hasConfiguredProfile } from '@shared/matcher';
 import type { AppMetaInfo } from '../preload/index';
-import { TopHeader, MainView } from './components/TopHeader';
+import { AppTitleBar } from './components/AppTitleBar';
+import { AppSidebar, MainView, SmartViewKey } from './components/AppSidebar';
 import { CrawlStatusBar } from './components/CrawlStatusBar';
-import { FilterBar, FitFilterMode } from './components/FilterBar';
-import { AnnouncementCard } from './components/AnnouncementCard';
-import { DetailDrawer } from './components/DetailDrawer';
+import { FitFilterMode } from './components/BoardFilterBar';
+import { BoardView } from './components/BoardView';
+import { AnnouncementDetailPane } from './components/AnnouncementDetailPane';
 import { MyTrackerView } from './components/MyTrackerView';
 import { CalendarView } from './components/CalendarView';
 import { WechatPanel } from './components/WechatPanel';
@@ -54,8 +45,35 @@ import { TrialProfileModal } from './components/TrialProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
 import { SafeModeView } from './components/SafeModeView';
+import { useLayoutPrefs } from './hooks/useLayoutPrefs';
+import { useNoteDraftStore } from './hooks/useNoteDraftStore';
+import { useKeyboardNavigation } from './hooks/useKeyboardNavigation';
 
 const PAGE_CHUNK = 50;
+
+interface BoardFilterState {
+  tab: NonNullable<AnnouncementFilter['tab']>;
+  city: string;
+  county: string;
+  categories: EmploymentCategory[];
+  keyword: string;
+  onlyUnread: boolean;
+  onlyTodayNew: boolean;
+  sortBy: NonNullable<AnnouncementFilter['sortBy']>;
+  fitMode: FitFilterMode;
+}
+
+const DEFAULT_BOARD_FILTERS: BoardFilterState = {
+  tab: 'active',
+  city: '',
+  county: '',
+  categories: [],
+  keyword: '',
+  onlyUnread: false,
+  onlyTodayNew: false,
+  sortBy: 'smart',
+  fitMode: 'qualified',
+};
 
 const IDLE_CRAWL: CrawlProgress = {
   running: false,
@@ -80,11 +98,10 @@ const IDLE_ENRICH: EnrichProgress = {
 };
 
 export default function App() {
-  // 元信息与安全恢复状态
   const [meta, setMeta] = useState<AppMetaInfo | null>(null);
+  const [bootReady, setBootReady] = useState(false);
   const [ignoreSafeMode, setIgnoreSafeMode] = useState(false);
 
-  // 核心业务状态
   const [activeView, setActiveView] = useState<MainView>('board');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [profile, setProfile] = useState<CandidateProfile>(DEFAULT_CANDIDATE_PROFILE);
@@ -99,25 +116,18 @@ export default function App() {
   const [healthList, setHealthList] = useState<SourceHealth[]>([]);
   const [savedPositions, setSavedPositions] = useState<SavedPositionRecord[]>([]);
 
-  // 列表与筛选
-  const [tab, setTab] = useState<NonNullable<AnnouncementFilter['tab']>>('active');
-  const [city, setCity] = useState('');
-  const [county, setCounty] = useState('');
-  const [categories, setCategories] = useState<EmploymentCategory[]>([]);
-  const [keyword, setKeyword] = useState('');
-  const [onlyUnread, setOnlyUnread] = useState(false);
-  const [onlyTodayNew, setOnlyTodayNew] = useState(false);
-  const [sortBy, setSortBy] = useState<NonNullable<AnnouncementFilter['sortBy']>>('smart');
-  const [fitMode, setFitMode] = useState<FitFilterMode>('qualified');
-  const [filterCollapsed, setFilterCollapsed] = useState(true);
+  // P0-01：本人筛选态与试算临时筛选态物理分离，试算绝不污染本人 uiPreferences
+  const [mainFilters, setMainFilters] = useState<BoardFilterState>(DEFAULT_BOARD_FILTERS);
+  const [trialFilters, setTrialFilters] = useState<BoardFilterState>(DEFAULT_BOARD_FILTERS);
+  const filters = sessionMode === 'trial' ? trialFilters : mainFilters;
 
   const [rawList, setRawList] = useState<Announcement[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [visibleCount, setVisibleCount] = useState(PAGE_CHUNK);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectionSource, setSelectionSource] = useState<'auto' | 'user' | 'notification' | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
-  // 进度条与弹窗
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgress>(IDLE_CRAWL);
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgress>(IDLE_ENRICH);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -129,7 +139,6 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
 
-  // 底部轻量反馈条 + 60 秒倒计时刷新时钟
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -137,13 +146,36 @@ export default function App() {
   const reqSeqRef = useRef(0);
   const prefsHydratedRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const sessionModeRef = useRef<SessionMode>(sessionMode);
+  sessionModeRef.current = sessionMode;
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
 
-  const showToast = useCallback((msg: string, ms = 3600) => {
+  const showToast = useCallback((msg: string, ms = 3400) => {
     setToast(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), ms);
   }, []);
+
+  const persistUiPrefs = useCallback((patch: Partial<UiPreferences>) => {
+    if (!prefsHydratedRef.current || sessionModeRef.current === 'trial') return;
+    setSettings((prev) => ({
+      ...prev,
+      uiPreferences: { ...(prev.uiPreferences || {}), ...patch },
+    }));
+    void window.radarApi.saveUiPreferences(patch).catch(() => {});
+  }, []);
+
+  const layout = useLayoutPrefs(activeView, persistUiPrefs);
+
+  const persistNoteApi = useCallback(
+    async (id: string, note: string): Promise<{ ok: boolean }> => {
+      const res = await window.radarApi.updateAnnouncementState(id, { userNote: note }, 'main');
+      return { ok: Boolean(res?.ok) };
+    },
+    []
+  );
+  const noteStore = useNoteDraftStore(sessionMode, persistNoteApi);
 
   const activeTrialPreset = useMemo(() => {
     if (sessionMode !== 'trial' || !activeTrialId) return null;
@@ -156,7 +188,6 @@ export default function App() {
   );
 
   const profileActive = useMemo(() => hasConfiguredProfile(effectiveProfile), [effectiveProfile]);
-
   const todayYmd = useMemo(() => formatDateYmd(new Date(nowMs)), [nowMs]);
 
   const selectedSavedPosKeys = useMemo(() => {
@@ -168,7 +199,26 @@ export default function App() {
     return set;
   }, [savedPositions, selectedId, sessionMode]);
 
-  // 60 秒实时倒计时脉冲
+  const updateFilters = useCallback(
+    (patch: Partial<BoardFilterState>, persistKeys?: Array<keyof UiPreferences>) => {
+      if (sessionModeRef.current === 'trial') {
+        setTrialFilters((prev) => ({ ...prev, ...patch }));
+        return;
+      }
+      setMainFilters((prev) => ({ ...prev, ...patch }));
+      if (persistKeys && persistKeys.length > 0) {
+        const uiPatch: Partial<UiPreferences> = {};
+        for (const k of persistKeys) {
+          if (k in patch) {
+            (uiPatch as Record<string, unknown>)[k] = (patch as Record<string, unknown>)[k];
+          }
+        }
+        if (Object.keys(uiPatch).length > 0) persistUiPrefs(uiPatch);
+      }
+    },
+    [persistUiPrefs]
+  );
+
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 60_000);
     return () => {
@@ -177,30 +227,27 @@ export default function App() {
     };
   }, []);
 
-  // 持久化 UI 筛选偏好（轻量节流）
-  const persistUiPrefs = useCallback((patch: Partial<UiPreferences>) => {
-    if (!prefsHydratedRef.current) return;
-    setSettings((prev) => ({
-      ...prev,
-      uiPreferences: { ...(prev.uiPreferences || {}), ...patch },
-    }));
-    void window.radarApi.saveUiPreferences(patch).catch(() => {});
-  }, []);
-
-  // 刷新辅助统计数据
   const refreshAuxiliary = useCallback(async () => {
     try {
-      const [st, gFit, spList] = await Promise.all([
-        window.radarApi.getStats(),
-        window.radarApi.getGlobalFitStats({
-          sessionMode,
-          trialProfileId: activeTrialId || undefined,
-        }),
-        window.radarApi.listSavedPositions(),
-      ]);
+      const st = await window.radarApi.getStats();
       setStats(st);
-      setGlobalFitStats(gFit);
-      setSavedPositions(spList);
+      if (sessionMode === 'trial') {
+        setSavedPositions([]);
+        if (activeTrialId) {
+          const gFit = await window.radarApi.getGlobalFitStats({
+            sessionMode: 'trial',
+            trialProfileId: activeTrialId,
+          });
+          setGlobalFitStats(gFit);
+        }
+      } else {
+        const [gFit, spList] = await Promise.all([
+          window.radarApi.getGlobalFitStats({ sessionMode: 'main' }),
+          window.radarApi.listSavedPositions(),
+        ]);
+        setGlobalFitStats(gFit);
+        setSavedPositions(spList);
+      }
     } catch {
       // ignore transient error
     }
@@ -219,98 +266,122 @@ export default function App() {
     }
   }, []);
 
-  // 首次初始化 + 立即上报 Stage 2 渲染健康确认（防止 15 秒看门狗误回滚）
+  const reloadCorePersonalState = useCallback(async () => {
+    const [cfg, prof, trials, spList] = await Promise.all([
+      window.radarApi.getSettings(),
+      window.radarApi.getCandidateProfile(),
+      window.radarApi.listTrialProfiles(),
+      window.radarApi.listSavedPositions(),
+    ]);
+    setSettings(cfg);
+    setProfile(prof);
+    setProfileInitToken((n) => n + 1);
+    setTrialPresets(trials);
+    setSavedPositions(spList);
+    setRefreshNonce((n) => n + 1);
+  }, []);
+
+  // P0-04：解耦轻量首屏启动与耗时统计；仅在基础壳成功挂载且持有真实 meta.bootId 时上报 Stage 2 健康确认
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
-      try {
-        const [m, cfg, prof, trials, b, st, spList, cp, ep] = await Promise.all([
-          window.radarApi.getMeta(),
-          window.radarApi.getSettings(),
-          window.radarApi.getCandidateProfile(),
-          window.radarApi.listTrialProfiles(),
-          window.radarApi.getRulesBundle(),
-          window.radarApi.getStats(),
-          window.radarApi.listSavedPositions(),
-          window.radarApi.getCrawlProgress(),
-          window.radarApi.getEnrichProgress(),
-        ]);
+      const [m, cfg, prof, trials, b, cp, ep] = await Promise.all([
+        window.radarApi.getMeta(),
+        window.radarApi.getSettings(),
+        window.radarApi.getCandidateProfile(),
+        window.radarApi.listTrialProfiles(),
+        window.radarApi.getRulesBundle(),
+        window.radarApi.getCrawlProgress(),
+        window.radarApi.getEnrichProgress(),
+      ]);
+      if (!mounted) return;
+      setMeta(m);
+      setSettings(cfg);
+      setProfile(prof);
+      setTrialPresets(trials);
+      setBundle(b);
+      setCrawlProgress(cp);
+      setEnrichProgress(ep);
+
+      const prefs = cfg.uiPreferences || {};
+      setMainFilters({
+        ...DEFAULT_BOARD_FILTERS,
+        tab: prefs.tab || 'active',
+        city: prefs.city ?? '',
+        county: prefs.county ?? '',
+        categories: Array.isArray(prefs.categories) ? prefs.categories : [],
+        sortBy: prefs.sortBy || 'smart',
+        fitMode: prefs.fitMode || 'qualified',
+      });
+      layout.hydratePrefs({
+        sidebarCollapsed: prefs.sidebarCollapsed,
+        listPaneWidth: prefs.listPaneWidth,
+      });
+      prefsHydratedRef.current = true;
+      setBootReady(true);
+
+      if (!cfg.profileOnboardingDone) {
+        setOnboardingOpen(true);
+      }
+
+      // 延迟补齐统计，不阻塞首屏挂载
+      void Promise.all([
+        window.radarApi.getStats(),
+        window.radarApi.listSavedPositions(),
+        window.radarApi.getGlobalFitStats({ sessionMode: 'main' }),
+      ]).then(([st, spList, gFit]) => {
         if (!mounted) return;
-        setMeta(m);
-        setSettings(cfg);
-        setProfile(prof);
-        setTrialPresets(trials);
-        setBundle(b);
         setStats(st);
         setSavedPositions(spList);
-        setCrawlProgress(cp);
-        setEnrichProgress(ep);
-
-        // 恢复上次筛选状态
-        const prefs = cfg.uiPreferences || {};
-        if (prefs.tab) setTab(prefs.tab);
-        if (prefs.city !== undefined) setCity(prefs.city);
-        if (prefs.county !== undefined) setCounty(prefs.county);
-        if (Array.isArray(prefs.categories)) setCategories(prefs.categories);
-        if (prefs.sortBy) setSortBy(prefs.sortBy);
-        if (prefs.fitMode) setFitMode(prefs.fitMode);
-        if (typeof prefs.filterCollapsed === 'boolean') setFilterCollapsed(prefs.filterCollapsed);
-        prefsHydratedRef.current = true;
-
-        if (!cfg.profileOnboardingDone) {
-          setOnboardingOpen(true);
-        }
-
-        // 立即确认首帧已成功渲染（兼容 --hidden-to-tray 与 --smoke-test）
-        setTimeout(() => {
-          void window.radarApi.confirmRendered(m.bootId);
-        }, 40);
-
-        const gFit = await window.radarApi.getGlobalFitStats();
-        if (mounted) setGlobalFitStats(gFit);
-      } catch {
-        // 极端情况下也尽量发一次兜底心跳避免无故锁死
-        setTimeout(() => {
-          void window.radarApi.confirmRendered().catch(() => {});
-        }, 80);
-      }
+        setGlobalFitStats(gFit);
+      });
     };
-    void bootstrap();
+    void bootstrap().catch(() => {
+      // P0-04：初始化失败绝不发送虚假健康确认，交由 Stage 2 看门狗按策略回滚
+    });
     return () => {
       mounted = false;
     };
   }, []);
 
+  // 首屏真实挂载成功后用精确 bootId 上报健康（兼容 --hidden-to-tray 与 --smoke-test）
+  const confirmedBootRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!bootReady || !meta?.bootId) return;
+    if (confirmedBootRef.current === meta.bootId) return;
+    confirmedBootRef.current = meta.bootId;
+    const t = setTimeout(() => {
+      void window.radarApi.confirmRendered(meta.bootId);
+    }, 30);
+    return () => clearTimeout(t);
+  }, [bootReady, meta?.bootId]);
+
   // 订阅主进程推送事件
   useEffect(() => {
     const offCrawl = window.radarApi.onCrawlProgress((p) => {
       setCrawlProgress(p);
-      if (!p.running && p.totalSources > 0) {
-        setRefreshNonce((n) => n + 1);
-      }
+      if (!p.running && p.totalSources > 0) setRefreshNonce((n) => n + 1);
     });
     const offEnrich = window.radarApi.onEnrichProgress((p) => {
       setEnrichProgress(p);
-      if (!p.running && p.total > 0) {
-        setRefreshNonce((n) => n + 1);
-      }
+      if (!p.running && p.total > 0) setRefreshNonce((n) => n + 1);
     });
     const offData = window.radarApi.onDataUpdated(() => {
       setRefreshNonce((n) => n + 1);
     });
     const offOpenAnn = window.radarApi.onOpenAnnouncement(({ announcementId }) => {
       if (!announcementId) return;
+      void noteStore.flushNote(selectedIdRef.current);
       setSessionMode('main');
       setActiveTrialId(null);
       setActiveView('board');
       setSelectedId(announcementId);
+      setSelectionSource('notification');
     });
     const offUpdateAvail = window.radarApi.onUpdateAvailable(({ rulesUpdate: ru, appUpdate: au }) => {
       if (ru?.hasUpdate) setRulesUpdate(ru);
       if (au?.hasUpdate) setAppUpdate(au);
-      if (ru?.hasUpdate || au?.hasUpdate) {
-        setUpdateModalOpen(true);
-      }
+      if (ru?.hasUpdate || au?.hasUpdate) setUpdateModalOpen(true);
     });
     const offUpdateProg = window.radarApi.onUpdateProgress((p) => setUpdateProgress(p));
 
@@ -322,57 +393,67 @@ export default function App() {
       offUpdateAvail();
       offUpdateProg();
     };
-  }, []);
+  }, [noteStore]);
 
-  // 维护者工作台激活时加载最新健康列表
   useEffect(() => {
-    if (activeView === 'maintainer') {
-      void refreshMaintainerData();
-    }
+    if (activeView === 'maintainer') void refreshMaintainerData();
   }, [activeView, refreshNonce, refreshMaintainerData]);
 
-  // 查询公告主列表（带请求序号防旧响应覆盖）
+  // 构建主查询参数
   const currentFilter = useMemo<AnnouncementFilter>(
     () => ({
-      tab: sessionMode === 'trial' && tab === 'saved' ? 'active' : tab,
-      city: city || undefined,
-      county: county || undefined,
-      categories: categories.length ? categories : undefined,
-      search: keyword.trim() || undefined,
-      onlyUnread: sessionMode === 'trial' ? false : onlyUnread,
-      onlyTodayNew,
-      sortBy,
+      tab: sessionMode === 'trial' && filters.tab === 'saved' ? 'active' : filters.tab,
+      city: filters.city || undefined,
+      county: filters.county || undefined,
+      categories: filters.categories.length ? filters.categories : undefined,
+      search: filters.keyword.trim() || undefined,
+      onlyUnread: sessionMode === 'trial' ? false : filters.onlyUnread,
+      onlyTodayNew: filters.onlyTodayNew,
+      sortBy: filters.sortBy,
+      fitMode: filters.fitMode,
       lightweight: true,
       sessionMode,
       trialProfileId: activeTrialId || undefined,
     }),
-    [tab, city, county, categories, keyword, onlyUnread, onlyTodayNew, sortBy, sessionMode, activeTrialId]
+    [filters, sessionMode, activeTrialId]
   );
 
+  // 仅当筛选条件改变时重置分页；普通 refreshNonce 刷新保留当前 visibleCount（P1-06）
+  const prevFilterSigRef = useRef('');
   useEffect(() => {
+    if (sessionMode === 'trial' && !activeTrialId) return;
+    const filterSig = JSON.stringify(currentFilter);
+    const filterChanged = prevFilterSigRef.current !== filterSig;
+    prevFilterSigRef.current = filterSig;
+
     const seq = ++reqSeqRef.current;
-    setLoadingList(true);
-    void window.radarApi
+    if (filterChanged) setLoadingList(true);
+    window.radarApi
       .queryAnnouncements(currentFilter)
       .then((list) => {
         if (seq !== reqSeqRef.current) return;
         setRawList(list);
-        setVisibleCount(PAGE_CHUNK);
+        if (filterChanged) setVisibleCount(PAGE_CHUNK);
         setLoadingList(false);
       })
-      .catch(() => {
-        if (seq === reqSeqRef.current) setLoadingList(false);
+      .catch((err) => {
+        if (seq !== reqSeqRef.current) return;
+        setLoadingList(false);
+        if (sessionMode === 'trial') {
+          showToast(err instanceof Error ? err.message : '亲友试算档案异常，已切回本人档案', 4500);
+          setSessionMode('main');
+          setActiveTrialId(null);
+        }
       });
-  }, [currentFilter, refreshNonce]);
+  }, [currentFilter, refreshNonce, sessionMode, activeTrialId, showToast]);
 
   useEffect(() => {
-    void refreshAuxiliary();
-  }, [refreshAuxiliary, refreshNonce]);
+    if (bootReady) void refreshAuxiliary();
+  }, [bootReady, refreshAuxiliary, refreshNonce]);
 
-  // 根据 B07 资格结论应用客户端 fitMode 过滤
-  const { displayList, filteredOutCount } = useMemo(() => {
+  const { displayList, qualifiedCount, filteredOutCount } = useMemo(() => {
     if (!profileActive || currentFilter.tab === 'saved') {
-      return { displayList: rawList, filteredOutCount: 0 };
+      return { displayList: rawList, qualifiedCount: rawList.length, filteredOutCount: 0 };
     }
     let outCount = 0;
     const matchedOrPending: Announcement[] = [];
@@ -386,77 +467,64 @@ export default function App() {
         matchedOrPending.push(item);
       }
     }
-    if (fitMode === 'qualified') {
-      return { displayList: matchedOrPending, filteredOutCount: outCount };
+    if (filters.fitMode === 'qualified') {
+      return {
+        displayList: matchedOrPending,
+        qualifiedCount: matchedOrPending.length,
+        filteredOutCount: outCount,
+      };
     }
-    if (fitMode === 'filtered') {
-      return { displayList: filteredOut, filteredOutCount: outCount };
+    if (filters.fitMode === 'filtered') {
+      return {
+        displayList: filteredOut,
+        qualifiedCount: matchedOrPending.length,
+        filteredOutCount: outCount,
+      };
     }
-    return { displayList: rawList, filteredOutCount: outCount };
-  }, [rawList, profileActive, fitMode, currentFilter.tab]);
+    return {
+      displayList: rawList,
+      qualifiedCount: matchedOrPending.length,
+      filteredOutCount: outCount,
+    };
+  }, [rawList, profileActive, filters.fitMode, currentFilter.tab]);
+
+  // 宽屏常驻双栏自动预选首条（绝不触发 isRead 写入，且不打断系统通知指定打开的公告 P0-02）
+  // 当窗口收窄进入抽屉态（<1040px）时，清理仅由宽屏自动预选产生的 selectedId，避免一缩窄就强行弹出抽屉遮住列表
+  useEffect(() => {
+    if (layout.detailMode === 'drawer' && selectionSource === 'auto') {
+      setSelectedId(null);
+      setSelectionSource(null);
+      return;
+    }
+    if (activeView !== 'board' || layout.detailMode !== 'inline' || loadingList) return;
+    if (selectionSource === 'notification' && selectedId) return;
+    if (displayList.length === 0) {
+      if (selectionSource === 'auto') setSelectedId(null);
+      return;
+    }
+    const stillVisible = selectedId && displayList.some((x) => x.id === selectedId);
+    if (!stillVisible) {
+      setSelectedId(displayList[0].id);
+      setSelectionSource('auto');
+    }
+  }, [activeView, layout.detailMode, loadingList, displayList, selectedId, selectionSource]);
 
   const visibleItems = useMemo(
     () => displayList.slice(0, visibleCount),
     [displayList, visibleCount]
   );
+  const allDisplayIds = useMemo(() => displayList.map((i) => i.id), [displayList]);
 
-  // 滚动到底部自动加载下一批卡片
-  useEffect(() => {
-    const el = loadMoreRef.current;
-    if (!el || visibleCount >= displayList.length) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisibleCount((n) => Math.min(displayList.length, n + PAGE_CHUNK));
-        }
-      },
-      { rootMargin: '240px' }
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [visibleCount, displayList.length]);
-
-  // 全局快捷键：Esc 关抽屉/弹窗、Ctrl+F 聚焦搜索、↑/↓ 切换列表选中项
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        if (activeView === 'board' && searchInputRef.current) {
-          e.preventDefault();
-          searchInputRef.current.focus();
-          searchInputRef.current.select();
-        }
-        return;
-      }
-      if (e.key === 'Escape') {
-        if (selectedId) setSelectedId(null);
-        else if (settingsOpen) setSettingsOpen(false);
-        else if (trialModalOpen) setTrialModalOpen(false);
-        else if (updateModalOpen) setUpdateModalOpen(false);
-        return;
-      }
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (activeView !== 'board' || !visibleItems.length) return;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const curIdx = selectedId ? visibleItems.findIndex((i) => i.id === selectedId) : -1;
-        const nextIdx =
-          e.key === 'ArrowDown'
-            ? Math.min(visibleItems.length - 1, curIdx + 1)
-            : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
-        const target = visibleItems[nextIdx];
-        if (target) setSelectedId(target.id);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, visibleItems, selectedId, settingsOpen, trialModalOpen, updateModalOpen]);
-
-  // 动作处理器
-  const handleSelectAnnouncement = useCallback(
+  // 显式用户选择公告（点击或键盘上下键）：先 flush 旧笔记，再唯一执行标读（P0-02）
+  const handleUserSelectAnnouncement = useCallback(
     (id: string) => {
+      if (selectedIdRef.current && selectedIdRef.current !== id) {
+        void noteStore.flushNote(selectedIdRef.current);
+      }
       setSelectedId(id);
-      if (sessionMode === 'main') {
+      setSelectionSource('user');
+
+      if (sessionModeRef.current === 'main') {
         const target = rawList.find((x) => x.id === id);
         if (target && !target.isRead) {
           setRawList((prev) => prev.map((x) => (x.id === id ? { ...x, isRead: true } : x)));
@@ -466,13 +534,78 @@ export default function App() {
         }
       }
     },
-    [sessionMode, rawList, refreshAuxiliary]
+    [noteStore, rawList, refreshAuxiliary]
   );
+
+  // 跨页（我的报考 / 报考日历）就地打开抽屉详情，不切换当前页面上下文（P1-04）
+  const handleOpenDrawerFromSubView = useCallback(
+    (id: string) => {
+      if (selectedIdRef.current && selectedIdRef.current !== id) {
+        void noteStore.flushNote(selectedIdRef.current);
+      }
+      setSelectedId(id);
+      setSelectionSource('user');
+    },
+    [noteStore]
+  );
+
+  const hasAnyModalOpen = onboardingOpen || trialModalOpen || settingsOpen || updateModalOpen;
+
+  useKeyboardNavigation({
+    activeView,
+    detailMode: layout.detailMode,
+    focusReading: layout.focusReading,
+    selectedId,
+    itemIds: allDisplayIds,
+    hasAnyModalOpen,
+    onFocusSearch: () => {
+      if (activeView !== 'board') setActiveView('board');
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }, 20);
+    },
+    onCloseTopModal: () => {
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (trialModalOpen) {
+        setTrialModalOpen(false);
+        return true;
+      }
+      if (updateModalOpen && !updateBusy) {
+        setUpdateModalOpen(false);
+        return true;
+      }
+      if (onboardingOpen) {
+        setOnboardingOpen(false);
+        return true;
+      }
+      return false;
+    },
+    onExitFocusReading: () => layout.setFocusReading(false),
+    onCloseDrawer: () => {
+      void noteStore.flushNote(selectedIdRef.current);
+      setSelectedId(null);
+      setSelectionSource(null);
+    },
+    onNavigateItem: (nextId, nextIndex) => {
+      if (nextIndex >= visibleCount) {
+        setVisibleCount(Math.min(displayList.length, nextIndex + PAGE_CHUNK));
+      }
+      handleUserSelectAnnouncement(nextId);
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-announcement-id="${CSS.escape(nextId)}"]`);
+        el?.scrollIntoView({ block: 'nearest' });
+      });
+    },
+  });
 
   const handleToggleBookmark = useCallback(
     async (id: string, next: boolean) => {
-      if (sessionMode === 'trial') {
-        showToast('临时试算模式下不可修改收藏，点上方“切回本人档案”即可操作');
+      if (sessionModeRef.current === 'trial') {
+        showToast('亲友试算模式下不可修改本人收藏，点击左下角切回「本人档案」即可操作');
         return;
       }
       setRawList((prev) =>
@@ -482,17 +615,13 @@ export default function App() {
             : x
         )
       );
-      await window.radarApi.updateAnnouncementState(id, { isBookmarked: next }, 'main');
+      const res = await window.radarApi.updateAnnouncementState(id, { isBookmarked: next }, 'main');
+      if (!res?.ok) {
+        showToast('当前处于只读保护模式，暂无法修改收藏');
+      }
       setRefreshNonce((n) => n + 1);
     },
-    [sessionMode, showToast]
-  );
-
-  const handleUpdateNote = useCallback(
-    async (id: string, note: string) => {
-      await window.radarApi.updateAnnouncementState(id, { userNote: note }, sessionMode);
-    },
-    [sessionMode]
+    [showToast]
   );
 
   const handleUpsertTracker = useCallback(
@@ -500,31 +629,94 @@ export default function App() {
       announcementId: string,
       patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule }
     ) => {
-      await window.radarApi.upsertTracker(announcementId, patch, sessionMode);
+      await window.radarApi.upsertTracker(announcementId, patch, sessionModeRef.current);
       setRefreshNonce((n) => n + 1);
     },
-    [sessionMode]
+    []
   );
 
   const handleToggleSavePosition = useCallback(
     async (announcementId: string, pos: PositionRow) => {
-      const res = await window.radarApi.toggleSavedPosition(announcementId, pos, '', sessionMode);
+      const res = await window.radarApi.toggleSavedPosition(announcementId, pos, '', sessionModeRef.current);
       showToast(res.saved ? `已星标岗位「${pos.postName || pos.unit}」` : '已取消星标岗位');
       setRefreshNonce((n) => n + 1);
     },
-    [sessionMode, showToast]
+    [showToast]
   );
 
   const handleChangeView = useCallback(
     (next: MainView) => {
-      if (sessionMode === 'trial' && (next === 'tracker' || next === 'calendar' || next === 'mine')) {
+      void noteStore.flushNote(selectedIdRef.current);
+      if (sessionModeRef.current === 'trial' && (next === 'tracker' || next === 'calendar' || next === 'mine')) {
         setSessionMode('main');
         setActiveTrialId(null);
         showToast('已自动切回本人档案视图');
       }
+      if (next !== 'board') {
+        // 切到子页时先关闭看板选中抽屉，防止子页凭空弹出看板的详情抽屉
+        setSelectedId(null);
+        setSelectionSource(null);
+      } else if (activeView === 'board') {
+        // 再次点「在报看板」主入口，清空快捷视图回到常规在报全部
+        updateFilters({ tab: 'active', onlyUnread: false, onlyTodayNew: false }, ['tab']);
+      }
       setActiveView(next);
     },
-    [sessionMode, showToast]
+    [activeView, noteStore, showToast, updateFilters]
+  );
+
+  const handleSelectSmartView = useCallback(
+    (smart: SmartViewKey) => {
+      void noteStore.flushNote(selectedIdRef.current);
+      setActiveView('board');
+      if (smart === 'urgent') {
+        updateFilters({ tab: 'urgent', onlyUnread: false, onlyTodayNew: false }, ['tab']);
+      } else if (smart === 'today') {
+        updateFilters({ tab: 'active', onlyUnread: false, onlyTodayNew: true }, ['tab']);
+      } else if (smart === 'saved') {
+        if (sessionModeRef.current === 'trial') return;
+        updateFilters({ tab: 'saved', onlyUnread: false, onlyTodayNew: false }, ['tab']);
+      } else if (smart === 'unread') {
+        if (sessionModeRef.current === 'trial') return;
+        updateFilters({ tab: 'active', onlyUnread: true, onlyTodayNew: false }, ['tab']);
+      }
+    },
+    [noteStore, updateFilters]
+  );
+
+  const activeSmartView: SmartViewKey | null = useMemo(() => {
+    if (activeView !== 'board') return null;
+    if (filters.tab === 'urgent' && !filters.onlyTodayNew && !filters.onlyUnread) return 'urgent';
+    if (filters.tab === 'saved') return 'saved';
+    if (filters.onlyTodayNew && !filters.onlyUnread) return 'today';
+    if (filters.onlyUnread && !filters.onlyTodayNew && sessionMode !== 'trial') return 'unread';
+    return null;
+  }, [activeView, filters, sessionMode]);
+
+  const handleSwitchToMain = useCallback(() => {
+    void noteStore.flushAll();
+    setSessionMode('main');
+    setActiveTrialId(null);
+    setSelectedId(null);
+    setSelectionSource(null);
+    showToast('已切回本人报考档案');
+  }, [noteStore, showToast]);
+
+  const handleSwitchToTrial = useCallback(
+    (presetId: string) => {
+      void noteStore.flushAll();
+      const p = trialPresets.find((t) => t.id === presetId);
+      setSessionMode('trial');
+      setActiveTrialId(presetId);
+      setTrialFilters({ ...DEFAULT_BOARD_FILTERS });
+      setSelectedId(null);
+      setSelectionSource(null);
+      if (activeView === 'tracker' || activeView === 'calendar' || activeView === 'mine') {
+        setActiveView('board');
+      }
+      showToast(`已进入亲友试算模式：${p?.label || '临时档案'}`);
+    },
+    [noteStore, trialPresets, activeView, showToast]
   );
 
   const handleCheckUpdatesNow = useCallback(async () => {
@@ -587,7 +779,6 @@ export default function App() {
       setRefreshNonce((n) => n + 1);
       showToast('个人报考条件已保存！');
 
-      // 首次空库自动启动一轮极速抓取，避免冷启动白板
       const curStats = await window.radarApi.getStats();
       if (curStats.totalActive + curStats.expiredCount === 0) {
         showToast('正在为您首次极速抓取山东重点考编公告...');
@@ -598,20 +789,24 @@ export default function App() {
   );
 
   const handleResetFilters = useCallback(() => {
-    setTab('active');
-    setCity('');
-    setCounty('');
-    setCategories([]);
-    setKeyword('');
-    setOnlyUnread(false);
-    setOnlyTodayNew(false);
-    setFitMode('qualified');
-    persistUiPrefs({ tab: 'active', city: '', county: '', categories: [], fitMode: 'qualified' });
-  }, [persistUiPrefs]);
+    updateFilters(
+      {
+        tab: 'active',
+        city: '',
+        county: '',
+        categories: [],
+        keyword: '',
+        onlyUnread: false,
+        onlyTodayNew: false,
+        fitMode: 'qualified',
+      },
+      ['tab', 'city', 'county', 'categories', 'fitMode']
+    );
+  }, [updateFilters]);
 
   const handleExportExcel = useCallback(async () => {
     try {
-      const onlyQual = profileActive && fitMode === 'qualified' && currentFilter.tab !== 'saved';
+      const onlyQual = profileActive && filters.fitMode === 'qualified' && currentFilter.tab !== 'saved';
       const res = await window.radarApi.exportExcel(currentFilter, onlyQual);
       if (!res.canceled) {
         showToast(`已导出 ${res.count ?? 0} 条公告及岗位清单到 Excel！`);
@@ -619,25 +814,28 @@ export default function App() {
     } catch (e) {
       showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 4500);
     }
-  }, [currentFilter, profileActive, fitMode, showToast]);
+  }, [currentFilter, profileActive, filters.fitMode, showToast]);
 
-  // 安全模式 / 数据库只读恢复视图
+  const appVersion = meta?.appVersion || '2.1.0';
+
   if (meta && (meta.bootPhase === 'safe_mode' || meta.dbRecoveryMode) && !ignoreSafeMode) {
     return (
       <SafeModeView
         safeModeReason={meta.safeModeReason}
         dbRecoveryMode={meta.dbRecoveryMode}
         dbRecoveryReason={meta.dbRecoveryReason}
-        appVersion={meta.appVersion}
+        appVersion={appVersion}
         onExportDiagnostics={async () => {
           await window.radarApi.exportDiagnostics();
         }}
         onImportBackup={async () => {
           const res = await window.radarApi.importPersonalBackup();
           if (!res.canceled) {
-            setRefreshNonce((n) => n + 1);
+            const freshMeta = await window.radarApi.getMeta();
+            setMeta(freshMeta);
+            await reloadCorePersonalState();
             setIgnoreSafeMode(true);
-            showToast('个人备份已恢复！');
+            showToast('个人备份已验证恢复！');
           }
         }}
         onContinueReadOnly={() => setIgnoreSafeMode(true)}
@@ -647,83 +845,62 @@ export default function App() {
 
   const hasPendingUpdate = Boolean(rulesUpdate?.hasUpdate || appUpdate?.hasUpdate);
 
+  const detailPaneNode = (
+    <AnnouncementDetailPane
+      mode={layout.detailMode}
+      announcementId={selectedId}
+      profile={effectiveProfile}
+      sessionMode={sessionMode}
+      activeTrialId={activeTrialId}
+      activeTrialLabel={activeTrialPreset?.label}
+      aiEnabled={Boolean(settings.aiEnabled && settings.hasAiApiKey)}
+      localOcrEnabled={settings.enableLocalOcr !== false}
+      initialSearchKeyword={filters.keyword}
+      savedPositionKeys={selectedSavedPosKeys}
+      focusReading={layout.focusReading}
+      getNoteDraft={noteStore.getDraft}
+      onChangeNoteDraft={noteStore.updateDraft}
+      onRetryNoteSave={(id) => void noteStore.retryNote(id)}
+      onToggleFocusReading={() => layout.setFocusReading((v) => !v)}
+      onClose={() => {
+        void noteStore.flushNote(selectedIdRef.current);
+        setSelectedId(null);
+        setSelectionSource(null);
+      }}
+      onDataChanged={() => setRefreshNonce((n) => n + 1)}
+      onToggleBookmark={handleToggleBookmark}
+      onUpsertTracker={handleUpsertTracker}
+      onToggleSavePosition={handleToggleSavePosition}
+      onOpenExternal={(url) => void window.radarApi.openExternal(url)}
+    />
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      <TopHeader
-        activeView={activeView}
-        onChangeView={handleChangeView}
-        stats={stats}
-        settings={settings}
+    <div className="h-screen w-screen flex flex-col bg-[#F3F5F8] text-[#0F172A] overflow-hidden">
+      {/* Windows 11 一体化无边框顶栏 */}
+      <AppTitleBar
+        appVersion={appVersion}
+        keyword={filters.keyword}
+        searchInputRef={searchInputRef}
         crawlProgress={crawlProgress}
-        sessionMode={sessionMode}
-        activeTrialPreset={activeTrialPreset}
-        trialPresets={trialPresets}
+        enrichProgress={enrichProgress}
         hasPendingUpdate={hasPendingUpdate}
+        onChangeKeyword={(kw) => updateFilters({ keyword: kw })}
+        onSearchSubmit={() => {
+          if (activeView !== 'board') setActiveView('board');
+        }}
         onStartCrawl={(mode) => void window.radarApi.startCrawl({ mode })}
         onCancelCrawl={() => void window.radarApi.cancelCrawl()}
-        onSwitchToMainProfile={() => {
-          setSessionMode('main');
-          setActiveTrialId(null);
-          showToast('已切回本人报考档案');
+        onStartEnrich={() => {
+          void window.radarApi.startEnrich(40);
+          showToast('已在后台启动职位表自动拆解');
         }}
-        onSwitchToTrialProfile={(presetId) => {
-          const p = trialPresets.find((t) => t.id === presetId);
-          setSessionMode('trial');
-          setActiveTrialId(presetId);
-          if (activeView === 'tracker' || activeView === 'calendar' || activeView === 'mine') {
-            setActiveView('board');
-          }
-          showToast(`已进入亲友试算模式：${p?.label || '临时档案'}`);
-        }}
-        onOpenTrialManager={() => setTrialModalOpen(true)}
+        onCancelEnrich={() => void window.radarApi.cancelEnrich()}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onClickLogo={() => handleChangeView('board')}
       />
 
-      {/* 数据只读保护横幅 */}
-      {meta?.dbRecoveryMode && (
-        <div className="bg-rose-50 border-b border-rose-200 px-5 py-2 text-xs text-rose-800 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>
-              当前处于只读保护模式（{meta.dbRecoveryReason || '本地数据异常'}），为保护您的原始记录已暂停写入，建议前往「设置」导入个人备份或导出诊断包。
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIgnoreSafeMode(false)}
-            className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold shrink-0 cursor-pointer"
-          >
-            打开恢复向导
-          </button>
-        </div>
-      )}
-
-      {/* 亲友临时试算隔离提示条（D4 / H09） */}
-      {sessionMode === 'trial' && activeTrialPreset && (
-        <div className="bg-amber-50 border-b border-amber-300 px-5 py-2 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <ArrowLeftRight className="w-4 h-4 text-amber-700 shrink-0" />
-            <span>
-              正在用亲友 <strong className="font-bold">【{activeTrialPreset.label}】</strong>{' '}
-              的条件临时试算 · 仅展示匹配结果，绝不改动您的收藏、报考进度与笔记
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSessionMode('main');
-              setActiveTrialId(null);
-              showToast('已切回本人档案');
-            }}
-            className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
-          >
-            一键切回本人档案
-          </button>
-        </div>
-      )}
-
-      {/* 独立高频抓取 / 拆表进度条 */}
+      {/* 顶部细进度条（仅在后台抓取/拆表时出现） */}
       <CrawlStatusBar
         crawlProgress={crawlProgress}
         enrichProgress={enrichProgress}
@@ -731,311 +908,236 @@ export default function App() {
         onCancelEnrich={() => void window.radarApi.cancelEnrich()}
       />
 
-      {/* 主内容区 */}
-      <main className="flex-1">
-        {activeView === 'board' && (
-          <>
-            <FilterBar
+      {/* 主工作区：左导航 + 右页面内容 */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {!layout.focusReading && (
+          <AppSidebar
+            activeView={activeView}
+            activeSmartView={activeSmartView}
+            collapsed={layout.effectiveSidebarCollapsed}
+            stats={stats}
+            settings={settings}
+            profile={profile}
+            sessionMode={sessionMode}
+            activeTrialPreset={activeTrialPreset}
+            trialPresets={trialPresets}
+            hasPendingUpdate={hasPendingUpdate}
+            onChangeView={handleChangeView}
+            onSelectSmartView={handleSelectSmartView}
+            onSwitchToMainProfile={handleSwitchToMain}
+            onSwitchToTrialProfile={handleSwitchToTrial}
+            onOpenTrialManager={() => setTrialModalOpen(true)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenUpdateModal={() => setUpdateModalOpen(true)}
+            onToggleCollapse={layout.toggleSidebar}
+          />
+        )}
+
+        <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-[#F8F9FB]">
+          {/* 数据只读保护横幅 */}
+          {meta?.dbRecoveryMode && (
+            <div className="bg-rose-50 border-b border-rose-200 px-5 py-2 text-[12px] text-rose-900 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="truncate">
+                  当前处于只读保护模式（{meta.dbRecoveryReason || '本地数据异常'}），为保护历史记录已暂停写入。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIgnoreSafeMode(false)}
+                className="h-7 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium shrink-0 cursor-pointer"
+              >
+                打开恢复向导
+              </button>
+            </div>
+          )}
+
+          {/* 亲友临时试算强隔离横幅 */}
+          {sessionMode === 'trial' && activeTrialPreset && (
+            <div className="bg-amber-50 border-b border-amber-200/90 px-5 py-1.5 text-[12px] text-amber-950 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <ArrowLeftRight className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>
+                  正在使用亲友 <strong className="font-semibold">【{activeTrialPreset.label}】</strong> 条件试算 ·
+                  当前视图完全隔离，绝不改动本人收藏、已读、进度与笔记
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleSwitchToMain}
+                className="h-6 px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11.5px] font-medium cursor-pointer"
+              >
+                切回本人档案
+              </button>
+            </div>
+          )}
+
+          {activeView === 'board' && (
+            <BoardView
               stats={stats}
               tab={currentFilter.tab || 'active'}
-              city={city}
-              county={county}
-              categories={categories}
-              keyword={keyword}
-              onlyUnread={onlyUnread}
-              onlyTodayNew={onlyTodayNew}
-              sortBy={sortBy}
-              fitMode={fitMode}
+              city={filters.city}
+              county={filters.county}
+              categories={filters.categories}
+              onlyUnread={filters.onlyUnread}
+              onlyTodayNew={filters.onlyTodayNew}
+              sortBy={filters.sortBy}
+              fitMode={filters.fitMode}
               profileActive={profileActive}
               sessionMode={sessionMode}
-              collapsed={filterCollapsed}
-              resultCount={displayList.length}
+              rawCount={rawList.length}
+              qualifiedCount={qualifiedCount}
               filteredOutCount={filteredOutCount}
-              searchInputRef={searchInputRef}
-              onChangeTab={(nextTab) => {
-                setTab(nextTab);
-                persistUiPrefs({ tab: nextTab });
-              }}
-              onChangeCity={(nextCity) => {
-                setCity(nextCity);
-                setCounty('');
-                persistUiPrefs({ city: nextCity, county: '' });
-              }}
-              onChangeCounty={(nextCounty) => {
-                setCounty(nextCounty);
-                persistUiPrefs({ county: nextCounty });
-              }}
+              displayList={displayList}
+              visibleItems={visibleItems}
+              visibleCount={visibleCount}
+              loadingList={loadingList}
+              selectedId={selectedId}
+              nowMs={nowMs}
+              todayYmd={todayYmd}
+              detailMode={layout.detailMode}
+              focusReading={layout.focusReading}
+              listPaneWidth={layout.listPaneWidth}
+              isDraggingSplit={layout.isDraggingSplit}
+              onSplitterPointerDown={layout.onSplitterPointerDown}
+              onChangeTab={(nextTab) => updateFilters({ tab: nextTab }, ['tab'])}
+              onChangeCity={(nextCity) => updateFilters({ city: nextCity, county: '' }, ['city', 'county'])}
+              onChangeCounty={(nextCounty) => updateFilters({ county: nextCounty }, ['county'])}
               onToggleCategory={(cat) => {
-                const next = categories.includes(cat)
-                  ? categories.filter((c) => c !== cat)
-                  : [...categories, cat];
-                setCategories(next);
-                persistUiPrefs({ categories: next });
+                const next = filters.categories.includes(cat)
+                  ? filters.categories.filter((c) => c !== cat)
+                  : [...filters.categories, cat];
+                updateFilters({ categories: next }, ['categories']);
               }}
-              onChangeKeyword={(kw) => setKeyword(kw)}
-              onToggleUnread={() => setOnlyUnread((v) => !v)}
-              onToggleTodayNew={() => setOnlyTodayNew((v) => !v)}
-              onChangeSortBy={(nextSort) => {
-                setSortBy(nextSort);
-                persistUiPrefs({ sortBy: nextSort });
-              }}
-              onChangeFitMode={(nextMode) => {
-                setFitMode(nextMode);
-                persistUiPrefs({ fitMode: nextMode });
-              }}
-              onToggleCollapsed={() => {
-                const next = !filterCollapsed;
-                setFilterCollapsed(next);
-                persistUiPrefs({ filterCollapsed: next });
-              }}
+              onToggleUnread={() => updateFilters({ onlyUnread: !filters.onlyUnread })}
+              onToggleTodayNew={() => updateFilters({ onlyTodayNew: !filters.onlyTodayNew })}
+              onChangeSortBy={(nextSort) => updateFilters({ sortBy: nextSort }, ['sortBy'])}
+              onChangeFitMode={(nextMode) => updateFilters({ fitMode: nextMode }, ['fitMode'])}
               onResetFilters={handleResetFilters}
               onMarkAllRead={async () => {
                 if (sessionMode === 'trial') return;
-                await window.radarApi.markAllRead('main');
-                setRefreshNonce((n) => n + 1);
-                showToast('已将当前在招公告全部标为已读');
+                const res = await window.radarApi.markAllRead('main');
+                if (res?.ok) {
+                  setRefreshNonce((n) => n + 1);
+                  showToast('已将全部在报公告标为已读');
+                }
               }}
               onExportExcel={() => void handleExportExcel()}
               onStartEnrich={() => {
                 void window.radarApi.startEnrich(40);
                 showToast('已在后台启动职位表自动拆解');
               }}
+              onStartFastCrawl={() => void window.radarApi.startCrawl({ mode: 'fast' })}
+              onGoMine={() => handleChangeView('mine')}
+              onSelectAnnouncement={handleUserSelectAnnouncement}
+              onToggleBookmark={(id, next) => void handleToggleBookmark(id, next)}
+              onOpenExternal={(url) => void window.radarApi.openExternal(url)}
+              onLoadMore={() => setVisibleCount((n) => Math.min(displayList.length, n + PAGE_CHUNK))}
+              detailSlot={detailPaneNode}
             />
+          )}
 
-            <div className="max-w-7xl mx-auto px-5 py-4 space-y-3">
-              {/* 未设个人条件时的贴心引导条 */}
-              {!profileActive && sessionMode === 'main' && (
-                <div className="rounded-2xl bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div className="flex items-center gap-2 text-blue-950">
-                    <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span>
-                      填好学历、专业和出生年月后，系统会自动拆解每个岗位表，把<strong>你能报的岗位</strong>优先置顶！
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveView('mine')}
-                    className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    去填写报考条件
-                  </button>
-                </div>
-              )}
+          {activeView === 'tracker' && (
+            <MyTrackerView
+              refreshNonce={refreshNonce}
+              onOpenAnnouncement={handleOpenDrawerFromSubView}
+              onJumpToBoard={() => handleChangeView('board')}
+              onDataChanged={() => setRefreshNonce((n) => n + 1)}
+            />
+          )}
 
-              {/* 公告列表 */}
-              {loadingList ? (
-                <div className="py-16 text-center text-xs text-slate-400">正在加载招聘公告...</div>
-              ) : visibleItems.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-300 bg-white py-16 px-6 text-center space-y-3">
-                  <div className="w-12 h-12 rounded-2xl bg-slate-100 mx-auto flex items-center justify-center text-slate-400">
-                    {stats && stats.totalActive + stats.expiredCount === 0 ? (
-                      <Database className="w-6 h-6" />
-                    ) : (
-                      <FilterX className="w-6 h-6" />
-                    )}
-                  </div>
-                  <div className="text-sm font-bold text-slate-800">
-                    {stats && stats.totalActive + stats.expiredCount === 0
-                      ? '本地还没有招聘公告'
-                      : '当前筛选条件下暂无符合的公告'}
-                  </div>
-                  <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    {stats && stats.totalActive + stats.expiredCount === 0
-                      ? '点击上方「极速刷新」即可立即抓取山东 16 地市重点官方招考公告。'
-                      : filteredOutCount > 0 && fitMode === 'qualified'
-                      ? `还有 ${filteredOutCount} 条公告因学历/专业/年龄等硬门槛未匹配被收起，您可以切换查看全部或放宽筛选条件。`
-                      : '试试切换地市、清空搜索词，或点击「极速刷新」拉取最新公告。'}
-                  </p>
-                  <div className="flex items-center justify-center gap-2 pt-1">
-                    {stats && stats.totalActive + stats.expiredCount === 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => void window.radarApi.startCrawl({ mode: 'fast' })}
-                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
-                      >
-                        立即极速抓取
-                      </button>
-                    ) : (
-                      <>
-                        {filteredOutCount > 0 && fitMode === 'qualified' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFitMode('all');
-                              persistUiPrefs({ fitMode: 'all' });
-                            }}
-                            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
-                          >
-                            查看全部 ({rawList.length})
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={handleResetFilters}
-                          className="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
-                        >
-                          清空筛选条件
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div className="space-y-2.5">
-                    {visibleItems.map((item) => (
-                      <AnnouncementCard
-                        key={item.id}
-                        item={item}
-                        selected={selectedId === item.id}
-                        sessionMode={sessionMode}
-                        nowMs={nowMs}
-                        todayYmd={todayYmd}
-                        onSelect={handleSelectAnnouncement}
-                        onToggleBookmark={(id, next) => void handleToggleBookmark(id, next)}
-                        onOpenExternal={(url) => void window.radarApi.openExternal(url)}
-                      />
-                    ))}
-                  </div>
+          {activeView === 'calendar' && (
+            <CalendarView
+              refreshNonce={refreshNonce}
+              onOpenAnnouncement={handleOpenDrawerFromSubView}
+              onJumpToBoard={() => handleChangeView('board')}
+            />
+          )}
 
-                  {/* 底部加载更多锚点 */}
-                  {visibleCount < displayList.length && (
-                    <div ref={loadMoreRef} className="py-5 text-center">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setVisibleCount((n) => Math.min(displayList.length, n + PAGE_CHUNK))
-                        }
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
-                      >
-                        <ChevronDown className="w-4 h-4" />
-                        加载更多（已显示 {visibleCount} / 共 {displayList.length} 条）
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </>
-        )}
+          {activeView === 'wechat' && (
+            <WechatPanel
+              items={bundle?.wechatDirectory || []}
+              favoriteCities={settings.favoriteCities}
+              uiPrefs={settings.uiPreferences}
+              onSaveUiPrefs={persistUiPrefs}
+            />
+          )}
 
-        {activeView === 'tracker' && (
-          <MyTrackerView
-            onOpenAnnouncement={(id) => {
-              setSelectedId(id);
-            }}
-            onDataChanged={() => setRefreshNonce((n) => n + 1)}
-          />
-        )}
+          {activeView === 'mine' && (
+            <MinePanel
+              profile={profile}
+              stats={stats}
+              globalFitStats={globalFitStats}
+              initToken={profileInitToken}
+              onSaveProfile={async (next) => {
+                const saved = await window.radarApi.saveCandidateProfile(next);
+                setProfile(saved);
+                setProfileInitToken((n) => n + 1);
+                setRefreshNonce((n) => n + 1);
+                showToast('个人报考条件已更新，全库匹配已重新计算');
+              }}
+              onJumpToBoard={(mode) => {
+                setActiveView('board');
+                if (mode === 'saved') {
+                  updateFilters({ tab: 'saved', onlyUnread: false, onlyTodayNew: false }, ['tab']);
+                } else {
+                  updateFilters({ tab: 'active', fitMode: 'qualified', onlyUnread: false, onlyTodayNew: false }, [
+                    'tab',
+                    'fitMode',
+                  ]);
+                }
+              }}
+              onJumpToTracker={() => handleChangeView('tracker')}
+              onJumpToCalendar={() => handleChangeView('calendar')}
+            />
+          )}
 
-        {activeView === 'calendar' && (
-          <CalendarView
-            onOpenAnnouncement={(id) => {
-              setSelectedId(id);
-            }}
-          />
-        )}
-
-        {activeView === 'wechat' && (
-          <WechatPanel
-            items={bundle?.wechatDirectory || []}
-            favoriteCities={settings.favoriteCities}
-            uiPrefs={settings.uiPreferences}
-            onSaveUiPrefs={persistUiPrefs}
-          />
-        )}
-
-        {activeView === 'mine' && (
-          <MinePanel
-            profile={profile}
-            stats={stats}
-            globalFitStats={globalFitStats}
-            initToken={profileInitToken}
-            onSaveProfile={async (next) => {
-              const saved = await window.radarApi.saveCandidateProfile(next);
-              setProfile(saved);
-              setProfileInitToken((n) => n + 1);
-              setRefreshNonce((n) => n + 1);
-              showToast('个人报考条件已更新，全库匹配已重新计算！');
-            }}
-            onJumpToBoard={(mode) => {
-              setActiveView('board');
-              if (mode === 'saved') {
-                setTab('saved');
-                persistUiPrefs({ tab: 'saved' });
-              } else {
-                setTab('active');
-                setFitMode('qualified');
-                persistUiPrefs({ tab: 'active', fitMode: 'qualified' });
-              }
-            }}
-            onJumpToTracker={() => setActiveView('tracker')}
-            onJumpToCalendar={() => setActiveView('calendar')}
-          />
-        )}
-
-        {activeView === 'maintainer' && settings.maintainerMode && (
-          <MaintainerPanel
-            appVersion={meta?.appVersion || '2.0.0'}
-            bundle={bundle}
-            healthList={healthList}
-            onTestSingle={async (sourceId) => {
-              await window.radarApi.startCrawl({
-                mode: 'single',
-                singleSourceId: sourceId,
-                ignoreBackoff: true,
-              });
-              await refreshMaintainerData();
-            }}
-            onUpsertSource={async (src: SourceConfig) => {
-              const b = await window.radarApi.upsertSource(src);
-              setBundle(b);
-            }}
-            onDeleteSource={async (sourceId) => {
-              const b = await window.radarApi.deleteSource(sourceId);
-              setBundle(b);
-            }}
-            onExportLocal={async () => {
-              const res = await window.radarApi.exportLocalRules();
-              if (!res.canceled) showToast(`规则包已导出至：${res.filePath}`);
-            }}
-            onImportLocal={async () => {
-              const res = await window.radarApi.importLocalRules();
-              if (!res.canceled) {
+          {activeView === 'maintainer' && settings.maintainerMode && (
+            <MaintainerPanel
+              appVersion={appVersion}
+              bundle={bundle}
+              healthList={healthList}
+              onTestSingle={async (sourceId) => {
+                await window.radarApi.startCrawl({
+                  mode: 'single',
+                  singleSourceId: sourceId,
+                  ignoreBackoff: true,
+                });
                 await refreshMaintainerData();
-                showToast(`已导入规则包 v${res.version}（${res.sourceCount} 站）`);
-              }
-            }}
-            onPublishRules={async (opts: PublishRulesOptions) => {
-              await window.radarApi.publishRulesUpdate(opts);
-            }}
-            onPublishApp={async (opts: PublishAppOptions) => {
-              await window.radarApi.publishAppUpdate(opts);
-            }}
-          />
-        )}
-      </main>
+              }}
+              onUpsertSource={async (src: SourceConfig) => {
+                const b = await window.radarApi.upsertSource(src);
+                setBundle(b);
+              }}
+              onDeleteSource={async (sourceId) => {
+                const b = await window.radarApi.deleteSource(sourceId);
+                setBundle(b);
+              }}
+              onExportLocal={async () => {
+                const res = await window.radarApi.exportLocalRules();
+                if (!res.canceled) showToast(`规则包已导出至：${res.filePath}`);
+              }}
+              onImportLocal={async () => {
+                const res = await window.radarApi.importLocalRules();
+                if (!res.canceled) {
+                  await refreshMaintainerData();
+                  showToast(`已导入规则包 v${res.version}（${res.sourceCount} 站）`);
+                }
+              }}
+              onPublishRules={async (opts: PublishRulesOptions) => {
+                await window.radarApi.publishRulesUpdate(opts);
+              }}
+              onPublishApp={async (opts: PublishAppOptions) => {
+                await window.radarApi.publishAppUpdate(opts);
+              }}
+            />
+          )}
+        </main>
+      </div>
 
-      {/* 右侧详情抽屉 */}
-      <DetailDrawer
-        announcementId={selectedId}
-        profile={effectiveProfile}
-        sessionMode={sessionMode}
-        activeTrialId={activeTrialId}
-        activeTrialLabel={activeTrialPreset?.label}
-        aiEnabled={Boolean(settings.aiEnabled && settings.hasAiApiKey)}
-        localOcrEnabled={settings.enableLocalOcr !== false}
-        initialSearchKeyword={keyword}
-        savedPositionKeys={selectedSavedPosKeys}
-        onClose={() => setSelectedId(null)}
-        onDataChanged={() => setRefreshNonce((n) => n + 1)}
-        onToggleBookmark={handleToggleBookmark}
-        onUpdateNote={handleUpdateNote}
-        onUpsertTracker={handleUpsertTracker}
-        onToggleSavePosition={handleToggleSavePosition}
-        onOpenExternal={(url) => void window.radarApi.openExternal(url)}
-      />
+      {/* 窄屏看板 / 我的报考 / 报考日历 就地抽屉详情 */}
+      {layout.detailMode === 'drawer' && detailPaneNode}
 
       {/* 首次个人条件引导弹窗 */}
       <ProfileModal
@@ -1053,20 +1155,13 @@ export default function App() {
         onSave={handleSaveOnboarding}
       />
 
-      {/* 亲友临时试算条件管理弹窗 */}
+      {/* 亲友试算条件管理弹窗 */}
       <TrialProfileModal
         open={trialModalOpen}
         presets={trialPresets}
         activeTrialId={activeTrialId}
         onClose={() => setTrialModalOpen(false)}
-        onSelectPreset={(id) => {
-          setSessionMode('trial');
-          setActiveTrialId(id);
-          setTrialModalOpen(false);
-          if (activeView === 'tracker' || activeView === 'calendar' || activeView === 'mine') {
-            setActiveView('board');
-          }
-        }}
+        onSelectPreset={handleSwitchToTrial}
         onSavePreset={async (preset) => {
           const res = await window.radarApi.saveTrialProfile(preset);
           setTrialPresets(res.list);
@@ -1084,11 +1179,11 @@ export default function App() {
         }}
       />
 
-      {/* 系统设置弹窗 */}
+      {/* 左导右容商业设置弹窗 */}
       <SettingsModal
         open={settingsOpen}
         settings={settings}
-        appVersion={meta?.appVersion || '2.0.0'}
+        appVersion={appVersion}
         rulesVersion={meta?.rulesVersion || bundle?.version || '-'}
         onClose={() => setSettingsOpen(false)}
         onSave={async (patch) => {
@@ -1104,9 +1199,10 @@ export default function App() {
           setSettings(next);
           setRefreshNonce((n) => n + 1);
         }}
+        onBackupRestored={reloadCorePersonalState}
       />
 
-      {/* 在线验签更新弹窗 */}
+      {/* 右下角更新浮卡 */}
       <UpdateModal
         open={updateModalOpen}
         rulesUpdate={rulesUpdate}
@@ -1123,7 +1219,7 @@ export default function App() {
       {/* 底部轻量 Toast */}
       {toast && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 animate-fade-in">
-          <div className="flex items-center gap-2 rounded-full bg-slate-900/95 text-white px-4 py-2 text-xs font-medium shadow-xl border border-slate-700/80">
+          <div className="flex items-center gap-2 rounded-xl bg-[#0F172A]/95 text-white px-4 py-2 text-[12.5px] font-medium shadow-modal border border-white/10">
             <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span>{toast}</span>
             <button

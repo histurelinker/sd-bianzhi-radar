@@ -12,6 +12,7 @@ import {
   Notification,
   powerMonitor,
   safeStorage,
+  screen,
   session,
   shell,
   Tray,
@@ -46,7 +47,12 @@ import { registerAttachmentWorkerPaths } from './parser/worker-client';
 import { ReminderService } from './reminder-service';
 import { RulesManager } from './rules-manager';
 import { assertPublicHttpUrl, parseSafeExternalUrl } from './security/net-guard';
-import { RadarDatabase, SecretCryptoAdapter } from './storage/db';
+import {
+  isSameUrlOrigin,
+  RadarDatabase,
+  sanitizeAnnouncementForTrial,
+  SecretCryptoAdapter,
+} from './storage/db';
 import { HotAppBootTarget, HotAppManager, RUNTIME_COMPAT_VERSION } from './updater/hot-app-manager';
 import { HotUpdater } from './updater/hot-updater';
 
@@ -258,7 +264,11 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   }
 
   function restoreAndFocusMainWindow(): void {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isQuitting) return;
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      void createMainWindow();
+      return;
+    }
     if (!mainWindow.isVisible()) mainWindow.show();
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
@@ -799,6 +809,25 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     }
   }
 
+  /**
+   * P0-01：主进程统一校验试算档案上下文，失效/缺失时明确拒绝，严禁静默回退到本人档案
+   */
+  function resolveStrictTrialPreset(opts?: {
+    sessionMode?: SessionMode;
+    trialProfileId?: string | null;
+  }) {
+    if (opts?.sessionMode !== 'trial') return null;
+    const id = (opts.trialProfileId || '').trim();
+    if (!id) {
+      throw new Error('试算上下文缺少亲友档案编号，已拒绝回退至本人档案');
+    }
+    const preset = db.getTrialProfileById(id);
+    if (!preset) {
+      throw new Error('当前亲友试算档案已失效或被删除，请重新选择或切回本人档案');
+    }
+    return preset;
+  }
+
   function assertMaintainerEnabled(): void {
     if (!db.getSettings().maintainerMode) {
       throw new Error('该操作仅限维护者模式使用');
@@ -824,18 +853,25 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       userDataDir: ctx.userDataDir,
     }));
 
-    // Stage 2 渲染健康确认（仅接受主窗口主框架发来的有效 bootId，B04）
+    // Stage 2 渲染健康确认（P0-04：先严格核验 bootId 并确认热更管理器接受，再停止看门狗）
     ipcMain.handle('app:confirm-rendered', (event, receivedBootId?: string) => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
       if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
         return false;
       }
-      bootConfirmed = true;
-      if (renderWatchdogTimer) {
-        clearTimeout(renderWatchdogTimer);
-        renderWatchdogTimer = null;
+      const cleanId = typeof receivedBootId === 'string' ? receivedBootId.trim() : '';
+      if (!cleanId || cleanId !== ctx.bootId) {
+        return false;
       }
-      return ctx.confirmBootHealthy(receivedBootId || ctx.bootId);
+      const accepted = ctx.confirmBootHealthy(cleanId);
+      if (accepted) {
+        bootConfirmed = true;
+        if (renderWatchdogTimer) {
+          clearTimeout(renderWatchdogTimer);
+          renderWatchdogTimer = null;
+        }
+      }
+      return accepted;
     });
 
     ipcMain.handle('app:quit-completely', async () => {
@@ -851,20 +887,11 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle(
       'announcements:get-detail',
       (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        const trialPreset = resolveStrictTrialPreset(opts);
         const ann = db.getAnnouncementById(id);
         if (!ann) return null;
-        if (opts?.sessionMode === 'trial') {
-          // H09：试算模式下强制剥离本人私人笔记、AI复核与报考进度，防止隐私与状态串线
-          return {
-            ...ann,
-            isBookmarked: false,
-            isApplied: false,
-            trackerStage: null,
-            manualSchedule: null,
-            savedPositionCount: 0,
-            userNote: '',
-            aiReview: null,
-          };
+        if (trialPreset) {
+          return sanitizeAnnouncementForTrial(ann);
         }
         return ann;
       }
@@ -875,9 +902,9 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle(
       'announcements:global-fit-stats',
       (_, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
-        if (opts?.sessionMode === 'trial' && opts.trialProfileId) {
-          const preset = db.getTrialProfileById(opts.trialProfileId);
-          if (preset) return db.getGlobalFitStats(preset.profile);
+        const trialPreset = resolveStrictTrialPreset(opts);
+        if (trialPreset) {
+          return db.getGlobalFitStats(trialPreset.profile);
         }
         return db.getGlobalFitStats();
       }
@@ -892,6 +919,9 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         sessionMode?: SessionMode
       ) => {
         assertNotTrialWrite(sessionMode);
+        if (!db.isWritable()) {
+          return { ok: false, persistedRevision: 0 };
+        }
         const rev = db.updateUserState(id, patch);
         // 高价值写入（备注/收藏/已报名）真实等待落盘完成后才回传成功（B05）
         if (
@@ -907,6 +937,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
     ipcMain.handle('announcements:mark-all-read', async (_, sessionMode?: SessionMode) => {
       assertNotTrialWrite(sessionMode);
+      if (!db.isWritable()) return { ok: false };
       const rev = db.markAllVisibleRead();
       await db.waitForPersisted(rev);
       return { ok: true };
@@ -915,19 +946,25 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle(
       'announcements:export-excel',
       async (_, filter: AnnouncementFilter, onlyQualified = false, selectedIds?: string[]) => {
-        const isTrial = filter.sessionMode === 'trial';
-        const trialPreset =
-          isTrial && filter.trialProfileId ? db.getTrialProfileById(filter.trialProfileId) : null;
+        const trialPreset = resolveStrictTrialPreset({
+          sessionMode: filter.sessionMode,
+          trialProfileId: filter.trialProfileId,
+        });
         const activeProfile = trialPreset ? trialPreset.profile : db.getCandidateProfile();
 
-        let list = db.queryAnnouncements({ ...filter, lightweight: false });
+        let list = db.queryAnnouncements({ ...filter, lightweight: false }, activeProfile);
+        const effectiveFitMode = filter.fitMode ?? (onlyQualified ? 'qualified' : 'all');
         if (Array.isArray(selectedIds) && selectedIds.length > 0) {
           const mapById = new Map(list.map((a) => [a.id, a]));
           list = selectedIds
             .map((id) => mapById.get(id))
             .filter((a): a is NonNullable<typeof a> => Boolean(a));
-        } else if (onlyQualified && hasConfiguredProfile(activeProfile)) {
-          list = list.filter((a) => evaluateAnnouncementFit(a, activeProfile).fitLevel !== 'mismatch');
+        } else if (hasConfiguredProfile(activeProfile) && filter.tab !== 'saved' && effectiveFitMode !== 'all') {
+          list = list.filter((a) => {
+            const st = a.listMatchSummary?.eligibilityStatus;
+            const isOut = st === 'ineligible' || st === 'low_fit';
+            return effectiveFitMode === 'filtered' ? isOut : !isOut;
+          });
         }
         const { canceled, filePath } = await dialog.showSaveDialog({
           title: '导出山东在报编制岗位表',
@@ -1017,25 +1054,37 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return crawler.getEnrichProgress();
     });
     ipcMain.handle('enrich:progress', () => crawler.getEnrichProgress());
-    ipcMain.handle('enrich:single', async (_, id: string) => {
-      return crawler.enrichSingleAnnouncement(id);
-    });
+    ipcMain.handle(
+      'enrich:single',
+      async (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        const trialPreset = resolveStrictTrialPreset(opts);
+        const updated = await crawler.enrichSingleAnnouncement(id);
+        if (!updated) return null;
+        return trialPreset ? sanitizeAnnouncementForTrial(updated) : updated;
+      }
+    );
 
     ipcMain.handle('ocr:probe', async (_, forceReprobe = false) => {
       return probeLocalOcrCapability(Boolean(forceReprobe));
     });
-    ipcMain.handle('ocr:run', async (_, announcementId: string) => {
-      return crawler.runLocalOcrForAnnouncement(announcementId);
-    });
+    ipcMain.handle(
+      'ocr:run',
+      async (_, announcementId: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
+        const trialPreset = resolveStrictTrialPreset(opts);
+        const res = await crawler.runLocalOcrForAnnouncement(announcementId);
+        if (trialPreset && res.announcement) {
+          return { ...res, announcement: sanitizeAnnouncementForTrial(res.announcement) };
+        }
+        return res;
+      }
+    );
 
     ipcMain.handle(
       'ai:review-eligibility',
       async (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
-        if (opts?.sessionMode === 'trial' && opts.trialProfileId) {
-          const preset = db.getTrialProfileById(opts.trialProfileId);
-          if (preset) {
-            return crawler.reviewAnnouncementWithAI(id, { profileOverride: preset.profile, persist: false });
-          }
+        const trialPreset = resolveStrictTrialPreset(opts);
+        if (trialPreset) {
+          return crawler.reviewAnnouncementWithAI(id, { profileOverride: trialPreset.profile, persist: false });
         }
         return crawler.reviewAnnouncementWithAI(id, { persist: true });
       }
@@ -1046,7 +1095,19 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       async (_, params: { baseUrl?: string; apiKey?: string; model?: string }) => {
         const cur = db.getSettings();
         const baseUrl = (params.baseUrl ?? cur.aiBaseUrl ?? '').trim();
-        const apiKey = (params.apiKey?.trim() ? params.apiKey.trim() : cur.aiApiKey) || '';
+        const typedKey = params.apiKey?.trim() || '';
+        let apiKey = typedKey;
+        if (!apiKey) {
+          // P0-03：切换服务商/跨源时严禁把已保存的旧密钥自动发往新地址
+          if (!isSameUrlOrigin(baseUrl, cur.aiBaseUrl)) {
+            return {
+              ok: false,
+              latencyMs: 0,
+              message: '已更换接口地址，请填写新平台对应的访问密钥（API Key）后再测试连接',
+            };
+          }
+          apiKey = cur.aiApiKey || '';
+        }
         const model = (params.model ?? cur.aiModel ?? 'deepseek-chat').trim();
         return testAiConnection(baseUrl, apiKey, model);
       }
@@ -1117,6 +1178,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle('settings:get', () => db.getSanitizedSettings());
     ipcMain.handle('settings:save', async (_, patch: Partial<AppSettings>) => {
       const saved = db.saveSettings(patch);
+      rulesManager.setMaintainerMode(Boolean(saved.maintainerMode));
       await db.waitForPersisted();
       scheduleBackgroundTasks();
       return saved;
@@ -1277,20 +1339,53 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   }
 
   async function createMainWindow(): Promise<void> {
-    const savedBounds = db.getSettings().uiPreferences?.windowBounds;
-    const width = Math.max(1080, Math.min(2560, savedBounds?.width || 1360));
-    const height = Math.max(700, Math.min(1600, savedBounds?.height || 860));
+    const prefs = db.getSettings().uiPreferences || {};
+    const savedBounds = prefs.windowBounds;
+    const width = Math.max(920, Math.min(2560, savedBounds?.width || 1380));
+    const height = Math.max(680, Math.min(1600, savedBounds?.height || 880));
 
+    // P1-02：多显示器工作区越界校验（防止拔掉副屏后窗口留在不可见区域）
+    let safeX: number | undefined;
+    let safeY: number | undefined;
+    if (typeof savedBounds?.x === 'number' && typeof savedBounds?.y === 'number') {
+      const displays = screen.getAllDisplays();
+      const visibleOnAny = displays.some((d) => {
+        const wa = d.workArea;
+        return (
+          savedBounds.x! + width > wa.x + 80 &&
+          savedBounds.x! < wa.x + wa.width - 80 &&
+          savedBounds.y! + height > wa.y + 80 &&
+          savedBounds.y! < wa.y + wa.height - 60
+        );
+      });
+      if (visibleOnAny) {
+        safeX = savedBounds.x;
+        safeY = savedBounds.y;
+      }
+    }
+
+    const isWin = process.platform === 'win32';
     mainWindow = new BrowserWindow({
-      x: savedBounds?.x,
-      y: savedBounds?.y,
+      x: safeX,
+      y: safeY,
       width,
       height,
-      minWidth: 1080,
-      minHeight: 700,
+      minWidth: 920,
+      minHeight: 680,
+      backgroundColor: '#F3F5F8',
       title: '齐鲁编制雷达 — 山东考编与国企招聘助手',
       show: !IS_SMOKE_TEST && !STARTED_HIDDEN_TO_TRAY,
       autoHideMenuBar: true,
+      ...(isWin
+        ? {
+            titleBarStyle: 'hidden' as const,
+            titleBarOverlay: {
+              color: '#F3F5F8',
+              symbolColor: '#475569',
+              height: 40,
+            },
+          }
+        : {}),
       webPreferences: {
         preload: ctx.preloadPath,
         contextIsolation: true,
@@ -1298,6 +1393,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         sandbox: true,
       },
     });
+
+    if (prefs.windowMaximized && !IS_SMOKE_TEST && !STARTED_HIDDEN_TO_TRAY) {
+      mainWindow.maximize();
+    }
 
     // B03 导航隔离：禁止主窗口跳出本地界面或被拖拽链接劫持
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -1331,18 +1430,23 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     });
 
-    // 记忆窗口尺寸与位置
+    // P1-02：使用 getNormalBounds() + 独立 windowMaximized 记忆窗口状态，屏蔽全屏干扰
     const saveBoundsDebounced = () => {
-      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return;
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
       if (windowBoundsTimer) clearTimeout(windowBoundsTimer);
       windowBoundsTimer = setTimeout(() => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        const b = mainWindow.getBounds();
-        db.saveUiPreferences({ windowBounds: { x: b.x, y: b.y, width: b.width, height: b.height } });
+        if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
+        const nb = mainWindow.getNormalBounds();
+        db.saveUiPreferences({
+          windowBounds: { x: nb.x, y: nb.y, width: nb.width, height: nb.height },
+          windowMaximized: mainWindow.isMaximized(),
+        });
       }, 600);
     };
     mainWindow.on('resize', saveBoundsDebounced);
     mainWindow.on('move', saveBoundsDebounced);
+    mainWindow.on('maximize', saveBoundsDebounced);
+    mainWindow.on('unmaximize', saveBoundsDebounced);
 
     // D5：默认点右上角 × 缩至系统托盘继续监控提醒（用户可在设置里改成直接退出）
     mainWindow.on('close', (ev) => {
@@ -1415,7 +1519,11 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   });
 
   app.on('window-all-closed', () => {
-    if (isQuitting || IS_SMOKE_TEST) {
+    const keepInTray =
+      !isQuitting &&
+      !IS_SMOKE_TEST &&
+      Boolean(db && db.getSettings().minimizeToTrayOnClose !== false && tray && !tray.isDestroyed());
+    if (!keepInTray) {
       void gracefulShutdown().then(() => app.exit(0));
     }
   });

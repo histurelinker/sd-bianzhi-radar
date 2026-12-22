@@ -42,6 +42,62 @@ import { sanitizeStoredPositions } from '../parser/attachments';
 
 export { CURRENT_PARSER_VERSION };
 
+/**
+ * 规范化 URL 来源（protocol + hostname + port），用于 AI 密钥与接口地址强绑定校验（P0-03）
+ */
+export function normalizeUrlOrigin(raw?: string | null): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isSameUrlOrigin(a?: string | null, b?: string | null): boolean {
+  const oa = normalizeUrlOrigin(a);
+  const ob = normalizeUrlOrigin(b);
+  return Boolean(oa && ob && oa === ob);
+}
+
+/**
+ * 按本机时区精确判断时间戳是否落在“今日”（修复东八区凌晨 UTC 前缀错位 P2-02）
+ */
+export function isTimestampLocalToday(raw?: string | null, now: Date = new Date()): boolean {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  const todayPrefix = formatDateYmd(now);
+  // 纯日期或无时区本地时间串（YYYY-MM-DD / YYYY-MM-DD HH:mm:ss）
+  if (/^\d{4}-\d{2}-\d{2}($|\s)/.test(s)) {
+    return s.startsWith(todayPrefix);
+  }
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) {
+    return s.startsWith(todayPrefix);
+  }
+  return formatDateYmd(new Date(ms)) === todayPrefix;
+}
+
+/**
+ * 试算会话统一公告脱敏投影：彻底剥离本人全部私人状态（含 isRead，P0-01）
+ */
+export function sanitizeAnnouncementForTrial(ann: Announcement): Announcement {
+  return {
+    ...ann,
+    isBookmarked: false,
+    isApplied: false,
+    isRead: false,
+    userNote: '',
+    trackerStage: null,
+    manualSchedule: null,
+    savedPositionCount: 0,
+    aiReview: null,
+  };
+}
+
 export interface SecretCryptoAdapter {
   isAvailable: () => boolean;
   encrypt: (plain: string) => string; // base64
@@ -197,6 +253,8 @@ export class RadarDatabase {
 
   // B05 单写入串行队列状态
   private mutationRevision = 0;
+  /** 仅公告内容/岗位表/档案变化时递增，避免普通已读与界面布局偏好清空全库匹配缓存（P1-06） */
+  private contentMatchRevision = 0;
   private persistedRevision = 0;
   private inFlightSave: Promise<void> | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
@@ -855,13 +913,17 @@ export class RadarDatabase {
 
   /**
    * 标记内存修改并进入 B05 单写入串行队列（绝不并发写盘覆盖新快照）
+   * @param invalidateMatchCache 普通已读/UI布局等非内容改动传 false，保留全库匹配缓存
    */
-  private markMutated(priority: 'normal' | 'high' = 'normal'): number {
+  private markMutated(priority: 'normal' | 'high' = 'normal', invalidateMatchCache = true): number {
     if (!this.acceptingWrites || this.closed || this.recoveryMode) {
       return this.mutationRevision;
     }
     this.mutationRevision += 1;
-    this.listEvalCache.clear();
+    if (invalidateMatchCache) {
+      this.contentMatchRevision += 1;
+      this.listEvalCache.clear();
+    }
     const rev = this.mutationRevision;
 
     if (priority === 'high') {
@@ -948,6 +1010,14 @@ export class RadarDatabase {
       }
     });
     return run;
+  }
+
+  public isWritable(): boolean {
+    return !this.closed && Boolean(this.db) && this.acceptingWrites && !this.recoveryMode;
+  }
+
+  public getContentMatchRevision(): number {
+    return this.contentMatchRevision;
   }
 
   /**
@@ -1612,7 +1682,7 @@ export class RadarDatabase {
       if (!cur) this.upsertApplicationTrackerInternal(id, { stage: 'watching' });
     }
 
-    return this.markMutated(patch.isRead !== undefined && fields.length === 1 ? 'normal' : 'high');
+    return this.markMutated(patch.isRead !== undefined && fields.length === 1 ? 'normal' : 'high', false);
   }
 
   markAllVisibleRead(): number {
@@ -1620,7 +1690,7 @@ export class RadarDatabase {
     this.db.run(
       "UPDATE announcements SET is_read = 1 WHERE is_hidden = 0 AND is_read = 0 AND status IN ('urgent','open','upcoming','rolling','needs_verify')"
     );
-    return this.markMutated('normal');
+    return this.markMutated('normal', false);
   }
 
   // ===================== 报考进度状态机与单行岗位收藏（H10） =====================
@@ -1726,7 +1796,7 @@ export class RadarDatabase {
       return { record: null, rev: this.mutationRevision };
     }
     const record = this.upsertApplicationTrackerInternal(announcementId, patch);
-    const rev = this.markMutated('high');
+    const rev = this.markMutated('high', false);
     return { record, rev };
   }
 
@@ -1745,7 +1815,7 @@ export class RadarDatabase {
     );
     if (existing.length > 0) {
       this.db.run('DELETE FROM saved_positions WHERE id = ?', [String(existing[0].id)]);
-      const rev = this.markMutated('high');
+      const rev = this.markMutated('high', false);
       return { saved: false, rev };
     }
 
@@ -1778,7 +1848,7 @@ export class RadarDatabase {
     if (!this.getApplicationTracker(announcementId)) {
       this.upsertApplicationTrackerInternal(announcementId, { stage: 'watching' });
     }
-    const rev = this.markMutated('high');
+    const rev = this.markMutated('high', false);
     return {
       saved: true,
       rev,
@@ -1804,7 +1874,7 @@ export class RadarDatabase {
   updateSavedPositionNote(savedPosId: string, note: string): number {
     if (this.closed || !this.db || !this.acceptingWrites) return this.mutationRevision;
     this.db.run('UPDATE saved_positions SET note = ? WHERE id = ?', [note, savedPosId]);
-    return this.markMutated('high');
+    return this.markMutated('high', false);
   }
 
   listSavedPositions(announcementId?: string): SavedPositionRecord[] {
@@ -1989,7 +2059,7 @@ export class RadarDatabase {
       'INSERT OR IGNORE INTO reminder_log (reminder_key, announcement_id, event_type, fired_at) VALUES (?, ?, ?, ?)',
       [reminderKey, announcementId, eventType, new Date().toISOString()]
     );
-    this.markMutated('normal');
+    this.markMutated('normal', false);
   }
 
   // ===================== 亲友临时试算画像（D4 / H09） =====================
@@ -2108,10 +2178,20 @@ export class RadarDatabase {
     if (changed) this.markMutated('normal');
   }
 
-  private getEffectiveProfileForFilter(filter: AnnouncementFilter): CandidateProfile {
-    if (filter.sessionMode === 'trial' && filter.trialProfileId) {
+  private getEffectiveProfileForFilter(
+    filter: AnnouncementFilter,
+    profileOverride?: CandidateProfile
+  ): CandidateProfile {
+    if (profileOverride) return profileOverride;
+    if (filter.sessionMode === 'trial') {
+      if (!filter.trialProfileId) {
+        throw new Error('当前处于亲友试算模式，但未指定有效的试算档案，已拒绝回退到本人档案');
+      }
       const preset = this.getTrialProfileById(filter.trialProfileId);
-      if (preset) return preset.profile;
+      if (!preset) {
+        throw new Error('该亲友试算档案已不存在或被删除，请重新选择或切回本人档案');
+      }
+      return preset.profile;
     }
     return this.getCandidateProfile();
   }
@@ -2122,7 +2202,7 @@ export class RadarDatabase {
       .update(JSON.stringify(profile))
       .digest('hex')
       .slice(0, 12);
-    const cacheGroupKey = `${profileHash}:${this.mutationRevision}:${dayKey}`;
+    const cacheGroupKey = `${profileHash}:${this.contentMatchRevision}:${dayKey}`;
     if (this.listEvalCacheKey !== cacheGroupKey) {
       this.listEvalCacheKey = cacheGroupKey;
       this.listEvalCache.clear();
@@ -2136,10 +2216,15 @@ export class RadarDatabase {
     return ev;
   }
 
-  queryAnnouncements(filter: AnnouncementFilter = {}): Announcement[] {
+  queryAnnouncements(filter: AnnouncementFilter = {}, profileOverride?: CandidateProfile): Announcement[] {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
     const isTrial = filter.sessionMode === 'trial';
+
+    // P0-01：试算模式严禁查询本人收藏/已报/跟踪集合
+    if (isTrial && filter.tab === 'saved') {
+      return [];
+    }
 
     if (filter.tab !== 'saved') {
       where.push('is_hidden = 0');
@@ -2155,10 +2240,6 @@ export class RadarDatabase {
     }
     if (filter.onlyUnread && !isTrial) {
       where.push('is_read = 0');
-    }
-    if (filter.onlyTodayNew) {
-      where.push('first_seen_at LIKE ?');
-      params.push(`${formatDateYmd(new Date())}%`);
     }
 
     switch (filter.tab || 'active') {
@@ -2203,22 +2284,16 @@ export class RadarDatabase {
     const trackerMap = isTrial ? new Map<string, ApplicationTrackerRecord>() : this.getTrackerMap();
     const savedPosCounts = isTrial ? new Map<string, number>() : this.getSavedPositionCountMap();
 
-    const activeProfile = this.getEffectiveProfileForFilter(filter);
+    const activeProfile = this.getEffectiveProfileForFilter(filter, profileOverride);
     const profileActive = hasConfiguredProfile(activeProfile);
-    const dayKey = formatDateYmd(new Date());
+    const now = new Date();
+    const dayKey = formatDateYmd(now);
 
     let list = this.execAll(sql, params).map((r) => {
-      const full = this.rowToAnnouncement(r, { lightweight: false, trackerMap, savedPosCounts });
-      // H09：试算模式下强制剥离主档案私人数据（笔记、已读、收藏、报名进度、本人 AI 复核）
+      let full = this.rowToAnnouncement(r, { lightweight: false, trackerMap, savedPosCounts });
+      // H09 / P0-01：试算模式下强制剥离主档案全部私人数据
       if (isTrial) {
-        full.isBookmarked = false;
-        full.isApplied = false;
-        full.isRead = false;
-        full.userNote = '';
-        full.trackerStage = null;
-        full.manualSchedule = null;
-        full.savedPositionCount = 0;
-        full.aiReview = null;
+        full = sanitizeAnnouncementForTrial(full);
       }
 
       // 计算表内搜索命中行数
@@ -2247,6 +2322,10 @@ export class RadarDatabase {
       }
       return full;
     });
+
+    if (filter.onlyTodayNew) {
+      list = list.filter((a) => isTimestampLocalToday(a.firstSeenAt, now));
+    }
 
     if (filter.categories && filter.categories.length > 0) {
       const set = new Set(filter.categories);
@@ -2312,11 +2391,14 @@ export class RadarDatabase {
   }
 
   /**
-   * 全局在报匹配统计（供「我的」页面独立使用，不受看板地区/归档筛选污染 P0-4）
+   * 全局在报匹配统计（供「我的」页面独立使用，支持亲友试算档案严格隔离 P0-01）
    */
   getGlobalFitStats(profileOverride?: CandidateProfile): GlobalFitStats {
     const profile = profileOverride || this.getCandidateProfile();
-    const active = this.queryAnnouncements({ tab: 'active', lightweight: true });
+    const active = this.queryAnnouncements(
+      { tab: 'active', lightweight: true, sessionMode: profileOverride ? 'trial' : 'main' },
+      profile
+    );
     const stats: GlobalFitStats = {
       totalActive: active.length,
       confirmedCount: 0,
@@ -2342,9 +2424,10 @@ export class RadarDatabase {
 
   getStats(sources: SourceConfig[]): DashboardStats {
     const rows = this.execAll(
-      'SELECT status, first_seen_at, is_bookmarked, is_applied, is_read, is_hidden FROM announcements'
+      'SELECT id, status, first_seen_at, is_bookmarked, is_applied, is_read, is_hidden FROM announcements'
     );
-    const todayPrefix = formatDateYmd(new Date());
+    const now = new Date();
+    const trackerMap = this.getTrackerMap();
     let urgentCount = 0;
     let openCount = 0;
     let upcomingCount = 0;
@@ -2354,12 +2437,17 @@ export class RadarDatabase {
     let todayNewCount = 0;
     let unreadActiveCount = 0;
     let bookmarkedCount = 0;
+    let savedTabCount = 0;
     let appliedCount = 0;
 
     for (const r of rows) {
+      const id = String(r.id);
       const hidden = Boolean(r.is_hidden);
-      if (r.is_bookmarked) bookmarkedCount++;
-      if (r.is_applied) appliedCount++;
+      const isBookmarked = Boolean(r.is_bookmarked);
+      const isApplied = Boolean(r.is_applied);
+      if (isBookmarked) bookmarkedCount++;
+      if (isApplied) appliedCount++;
+      if (isBookmarked || isApplied || trackerMap.has(id)) savedTabCount++;
       if (hidden) continue;
 
       const st = String(r.status);
@@ -2371,14 +2459,16 @@ export class RadarDatabase {
       else if (st === 'expired') expiredCount++;
 
       if (st !== 'expired') {
-        if (String(r.first_seen_at || '').startsWith(todayPrefix)) todayNewCount++;
+        if (isTimestampLocalToday(String(r.first_seen_at || ''), now)) todayNewCount++;
         if (!r.is_read) unreadActiveCount++;
       }
     }
 
-    const trackedCount = Number(
-      this.execAll('SELECT COUNT(*) AS c FROM application_tracker')[0]?.c || 0
-    );
+    const trackedCount = trackerMap.size;
+    let activeTrackedCount = 0;
+    for (const tr of trackerMap.values()) {
+      if (tr.stage !== 'rejected' && tr.stage !== 'dropped') activeTrackedCount++;
+    }
     const savedPositionCount = Number(
       this.execAll('SELECT COUNT(*) AS c FROM saved_positions')[0]?.c || 0
     );
@@ -2399,8 +2489,10 @@ export class RadarDatabase {
       todayNewCount,
       unreadActiveCount,
       bookmarkedCount,
+      savedTabCount,
       appliedCount,
       trackedCount,
+      activeTrackedCount,
       savedPositionCount,
       expiredCount,
       totalSources: sources.length,
@@ -2543,19 +2635,16 @@ export class RadarDatabase {
     };
   }
 
-  saveSettings(patch: Partial<typeof DEFAULT_SETTINGS>): ReturnType<RadarDatabase['getSanitizedSettings']> {
+  saveSettings(
+    patch: Partial<typeof DEFAULT_SETTINGS>,
+    opts?: { priority?: 'normal' | 'high'; invalidateMatchCache?: boolean }
+  ): ReturnType<RadarDatabase['getSanitizedSettings']> {
     const cur = this.getSettings();
-    // M01：若切换了 AI 接口域名，禁止把旧密钥自动发往未知新域名
+    // M01 / P0-03：按规范化协议+主机+端口判断是否跨源，跨源禁止复用旧密钥
     let shouldResetAiKey = false;
-    if (patch.aiBaseUrl && patch.aiBaseUrl !== cur.aiBaseUrl) {
-      try {
-        const oldHost = new URL(cur.aiBaseUrl).hostname;
-        const newHost = new URL(patch.aiBaseUrl).hostname;
-        if (oldHost !== newHost && !patch.aiApiKey) {
-          shouldResetAiKey = true;
-        }
-      } catch {
-        // ignore
+    if (patch.aiBaseUrl && patch.aiBaseUrl.trim() !== cur.aiBaseUrl.trim()) {
+      if (!isSameUrlOrigin(cur.aiBaseUrl, patch.aiBaseUrl) && !patch.aiApiKey) {
+        shouldResetAiKey = true;
       }
     }
 
@@ -2592,7 +2681,7 @@ export class RadarDatabase {
       if (typeof patch.githubPublishToken === 'string' && patch.githubPublishToken.trim()) {
         this.setKvRaw('secret_github_token_enc', this.secretCrypto.encrypt(nextGhToken));
       }
-      this.markMutated('high');
+      this.markMutated(opts?.priority ?? 'high', opts?.invalidateMatchCache ?? false);
     }
     return this.getSanitizedSettings();
   }
@@ -2606,14 +2695,14 @@ export class RadarDatabase {
     if (!this.closed && this.db && this.acceptingWrites) {
       this.setKvRaw(key, trimmed ? this.secretCrypto.encrypt(trimmed) : '');
     }
-    const rev = this.markMutated('high');
+    const rev = this.markMutated('high', false);
     return { sanitized: this.getSanitizedSettings(), rev };
   }
 
   saveUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
     const cur = this.getSettings().uiPreferences || {};
     const merged: UiPreferences = { ...cur, ...patch };
-    this.saveSettings({ uiPreferences: merged });
+    this.saveSettings({ uiPreferences: merged }, { priority: 'normal', invalidateMatchCache: false });
     return merged;
   }
 
@@ -2686,7 +2775,29 @@ export class RadarDatabase {
     if (data.format !== 'qilu-radar-personal-backup-v2') {
       throw new Error('不是有效的齐鲁编制雷达个人备份文件');
     }
-    if (this.closed || !this.db || !this.acceptingWrites) {
+    if (this.closed || !this.db) {
+      throw new Error('数据库已关闭，无法导入备份');
+    }
+
+    // P2-04：只读恢复模式导入备份时，先保留原始损坏文件证物，在独立候选库验证完整后再原子切回可写
+    const recoveringFromReadOnly = this.recoveryMode && !this.acceptingWrites;
+    let prevDb: Database | null = null;
+    if (recoveringFromReadOnly) {
+      if (fs.existsSync(this.dbPath)) {
+        const evidencePath = `${this.dbPath}.corrupt-${Date.now()}.bak`;
+        fs.copyFileSync(this.dbPath, evidencePath);
+      }
+      prevDb = this.db;
+      const candidate = new this.SQL.Database();
+      this.db = candidate;
+      try {
+        this.runSchemaAndMigrations(0);
+      } catch (err) {
+        this.db = prevDb;
+        candidate.close();
+        throw err;
+      }
+    } else if (!this.acceptingWrites) {
       throw new Error('数据库当前不可写');
     }
 
@@ -2791,7 +2902,36 @@ export class RadarDatabase {
       }
     });
 
-    const rev = this.markMutated('high');
+    if (recoveringFromReadOnly) {
+      const candidateBuf = Buffer.from(this.db.export());
+      const verifyDb = new this.SQL.Database(candidateBuf);
+      const ok = this.checkDbIntegrity(verifyDb);
+      verifyDb.close();
+      if (!ok) {
+        const badCand = this.db;
+        if (prevDb) this.db = prevDb;
+        badCand.close();
+        throw new Error('恢复后的数据库完整性自检失败，已保持只读保护并保留原始文件');
+      }
+      this.writeBufferAtomicallySync(candidateBuf);
+      if (prevDb) {
+        try {
+          prevDb.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.recoveryMode = false;
+      this.recoveryMessage = '';
+      this.acceptingWrites = true;
+      this.mutationRevision += 1;
+      this.contentMatchRevision += 1;
+      this.persistedRevision = this.mutationRevision;
+      this.listEvalCache.clear();
+      return { restoredTrackers, restoredPositions, restoredNotes, rev: this.mutationRevision };
+    }
+
+    const rev = this.markMutated('high', true);
     return { restoredTrackers, restoredPositions, restoredNotes, rev };
   }
 

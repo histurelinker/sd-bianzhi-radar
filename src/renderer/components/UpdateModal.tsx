@@ -21,6 +21,9 @@ function formatPatchSize(bytes?: number): string {
   return `约 ${(bytes / 1048576).toFixed(1)} MB`;
 }
 
+/**
+ * 右下角精致桌面级更新浮卡（去除土味大紫蓝渐变横幅，保持克制商业质感）
+ */
 export const UpdateModal: React.FC<Props> = ({
   open,
   rulesUpdate,
@@ -50,35 +53,42 @@ export const UpdateModal: React.FC<Props> = ({
   );
 
   return (
-    <div className="fixed right-5 bottom-5 z-50 w-[410px] max-w-[calc(100vw-2rem)] animate-[fadeIn_0.2s_ease-out]">
-      <div className="rounded-2xl bg-white shadow-2xl border border-blue-200/90 ring-1 ring-slate-900/5 overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white">
-          <div className="flex items-center gap-2 min-w-0">
-            <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+    <div
+      role="dialog"
+      aria-label="软件更新通知"
+      className="fixed right-5 bottom-5 z-50 w-[400px] max-w-[calc(100vw-2rem)] animate-fade-in"
+    >
+      <div className="rounded-2xl bg-white shadow-modal border border-slate-200/90 overflow-hidden">
+        <div className="flex items-start justify-between px-4 py-3.5 bg-[#FAFBFD] border-b border-slate-200/80 gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-[#EEF3FF] text-[#1D4ED8] flex items-center justify-center shrink-0 mt-0.5">
+              <Sparkles className="w-4 h-4" />
+            </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-bold leading-tight flex items-center gap-1.5 truncate">
+              <h2 className="text-[13.5px] font-semibold text-[#0F172A] leading-tight flex items-center gap-1.5 truncate">
                 {isAnyForce
                   ? '收到重要版本升级'
                   : isStagedReady
-                  ? '新版本已准备好'
+                  ? '新版本已就绪'
                   : '发现新版本可更新'}
                 {isAnyCanary && (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-bold shrink-0">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10.5px] font-medium shrink-0">
                     灰度预览
                   </span>
                 )}
               </h2>
-              <p className="text-[11px] text-blue-100 mt-0.5 truncate">
+              <p className="text-[11.5px] text-[#5B677A] mt-0.5 truncate">
                 {isStagedReady
                   ? '点一下 1 秒切换新版，不点的话下次开软件也会自动生效'
-                  : '收藏、报考进度与笔记全部原样保留，升级过程安全省心'}
+                  : '收藏、报考进度与笔记原样保留，升级安全无忧'}
               </p>
             </div>
           </div>
           {!busy && (
             <button
+              type="button"
               onClick={onClose}
-              className="p-1 rounded-lg hover:bg-white/15 transition cursor-pointer shrink-0"
+              className="p-1 rounded-lg text-[#5B677A] hover:bg-slate-200/70 hover:text-[#0F172A] transition-colors cursor-pointer shrink-0"
               title="暂时收起"
             >
               <X className="w-4 h-4" />
@@ -88,78 +98,76 @@ export const UpdateModal: React.FC<Props> = ({
 
         <div className="p-4 space-y-3 max-h-[60vh] overflow-y-auto">
           {showRulesCard && rulesUpdate && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+            <div className="rounded-xl border border-slate-200/85 bg-[#FAFBFD] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-900">
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#0F172A]">
                   <RefreshCw className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  山东招聘网站清单新版（免重启）
+                  山东招聘网站清单新版
                 </span>
-                <span className="text-[11px] font-mono bg-white px-1.5 py-0.5 rounded border border-emerald-200 text-emerald-700 shrink-0">
+                <span className="text-[11.5px] font-mono bg-white px-2 py-0.5 rounded-md border border-slate-200 text-[#334155] shrink-0 tabular-nums">
                   v{rulesUpdate.currentVersion} → v{rulesUpdate.latestVersion}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap line-clamp-3">
+              <p className="text-[12px] text-[#475569] leading-relaxed whitespace-pre-wrap line-clamp-3">
                 {rulesUpdate.changelog}
               </p>
               <button
+                type="button"
                 disabled={busy}
                 onClick={onApplyRules}
-                className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                className="w-full h-9 px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${busy && progress?.kind === 'rules' ? 'animate-spin' : ''}`}
                 />
-                1 秒更新网站清单
+                1 秒免重启更新网站清单
               </button>
             </div>
           )}
 
           {showAppCard && appUpdate && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 space-y-2">
+            <div className="rounded-xl border border-slate-200/85 bg-[#FAFBFD] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 text-xs font-bold text-blue-900">
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#0F172A]">
                   {isHotPatch ? (
-                    <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <Zap className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
                   ) : (
-                    <Download className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <Download className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
                   )}
                   {isStagedReady
-                    ? '轻量新版已备好（免安装向导）'
+                    ? '轻量新版已备好'
                     : isHotPatch
                     ? '轻量新版可秒级升级'
-                    : '软件全量大版本升级'}
+                    : '软件全量安装包升级'}
                 </span>
-                <span className="text-[11px] font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200 text-blue-700 shrink-0">
+                <span className="text-[11.5px] font-mono bg-white px-2 py-0.5 rounded-md border border-slate-200 text-[#1D4ED8] shrink-0 tabular-nums">
                   v{appUpdate.currentVersion} → v{appUpdate.latestVersion}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
+              <p className="text-[12px] text-[#475569] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
                 {appUpdate.changelog}
               </p>
-              <div className="space-y-1">
-                <p className="text-[11px] text-slate-600 flex items-center gap-1">
+              <div className="space-y-1 text-[11.5px] text-[#5B677A]">
+                <p className="flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  已通过官方数字签名安全校验 · 收藏、进度与笔记全部保留
+                  已通过官方数字签名校验 · 个人数据原样保留
                   {isHotPatch
-                    ? ` · 仅 ${formatPatchSize(appUpdate.patchSizeBytes)}`
+                    ? ` · ${formatPatchSize(appUpdate.patchSizeBytes)}`
                     : appUpdate.sizeBytes
                     ? ` · 约 ${(appUpdate.sizeBytes / 1048576).toFixed(1)} MB`
                     : ''}
                 </p>
                 {includesRulesUpgrade && (
-                  <p className="text-[11px] text-emerald-700">
-                    ✓ 本次升级已同步包含最新山东招聘网站清单，一步到位
+                  <p className="text-emerald-700 pl-5">
+                    ✓ 本次升级已同步包含最新山东招聘网站清单
                   </p>
                 )}
               </div>
               <button
+                type="button"
                 disabled={busy}
                 onClick={onInstallApp}
-                className={`w-full py-2 px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition cursor-pointer ${
-                  isStagedReady
-                    ? 'bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300'
-                    : 'bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300'
-                }`}
+                className="w-full h-9 px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 {isStagedReady ? (
                   <>
@@ -182,19 +190,19 @@ export const UpdateModal: React.FC<Props> = ({
           )}
 
           {progress && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-slate-700 truncate pr-2">{progress.message}</span>
-                <span className="font-mono text-slate-500 shrink-0">{progress.percent}%</span>
+            <div className="rounded-xl border border-slate-200/80 bg-[#F8F9FB] p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="font-medium text-[#334155] truncate pr-2">{progress.message}</span>
+                <span className="font-mono text-[#5B677A] shrink-0 tabular-nums">{progress.percent}%</span>
               </div>
               <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
                 <div
                   className={`h-full transition-all duration-200 ${
                     progress.stage === 'error'
-                      ? 'bg-red-500'
+                      ? 'bg-rose-500'
                       : progress.stage === 'done' || progress.stage === 'staged'
                       ? 'bg-emerald-500'
-                      : 'bg-blue-600'
+                      : 'bg-[#1D4ED8]'
                   }`}
                   style={{ width: `${Math.max(4, progress.percent)}%` }}
                 />
@@ -203,14 +211,15 @@ export const UpdateModal: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-[11px]">
-          <span className="text-slate-400">
-            {isStagedReady ? '异常自动回退保护 · 安全无忧' : '官方离线数字签名校验 · 安全无忧'}
+        <div className="px-4 py-2.5 bg-[#FAFBFD] border-t border-slate-100 flex items-center justify-between text-[11.5px]">
+          <span className="text-[#5B677A]">
+            {isStagedReady ? '异常自动回退保护' : '官方离线数字签名校验'}
           </span>
           <button
+            type="button"
             disabled={busy}
             onClick={onClose}
-            className="px-2.5 py-1 rounded-lg text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 font-medium transition cursor-pointer"
+            className="px-2.5 py-1 rounded-lg text-[#475569] hover:bg-slate-200/70 disabled:opacity-50 font-medium transition-colors cursor-pointer"
           >
             {isStagedReady ? '下次打开再升' : '稍后再说'}
           </button>

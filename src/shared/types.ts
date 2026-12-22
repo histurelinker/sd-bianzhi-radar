@@ -502,7 +502,10 @@ export interface UiPreferences {
   sortBy?: AnnouncementFilter['sortBy'];
   fitMode?: 'qualified' | 'all' | 'filtered';
   filterCollapsed?: boolean;
+  sidebarCollapsed?: boolean;
+  listPaneWidth?: number;
   windowBounds?: { x?: number; y?: number; width: number; height: number };
+  windowMaximized?: boolean;
   wechatChecked?: Record<string, { followed: boolean; lastCheckedAt?: string }>;
   customWechatItems?: WechatCheckItem[];
 }
@@ -619,6 +622,7 @@ export interface AnnouncementFilter {
   categories?: EmploymentCategory[];
   tab?: 'active' | 'urgent' | 'upcoming' | 'rolling' | 'needs_verify' | 'saved' | 'expired' | 'all';
   sortBy?: 'smart' | 'urgency' | 'newest' | 'headcount';
+  fitMode?: 'qualified' | 'all' | 'filtered';
   onlyUnread?: boolean;
   onlyTodayNew?: boolean;
   sessionMode?: 'main' | 'trial';
@@ -638,8 +642,10 @@ export interface DashboardStats {
   todayNewCount: number;
   unreadActiveCount?: number;
   bookmarkedCount: number;
+  savedTabCount?: number;
   appliedCount: number;
   trackedCount?: number;
+  activeTrackedCount?: number;
   savedPositionCount?: number;
   expiredCount: number;
   totalSources: number;

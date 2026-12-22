@@ -93,7 +93,7 @@ export class RulesManager {
   private readonly draftBundlePath: string;
   private readonly legacyUnsignedPath: string;
   private readonly builtinBundlePath: string;
-  private readonly allowMaintainerDraft: boolean;
+  private allowMaintainerDraft: boolean;
 
   constructor(userDataDir: string, builtinBundlePath: string, allowMaintainerDraft = false) {
     this.signedBundlePath = path.join(userDataDir, 'rules-signed-v2.json');
@@ -196,6 +196,16 @@ export class RulesManager {
 
   getVersion(): string {
     return this.bundle.version;
+  }
+
+  /**
+   * 运行时切换维护者模式时同步刷新生效轨道（无需重启软件）
+   */
+  setMaintainerMode(enabled: boolean): RulesBundle {
+    if (this.allowMaintainerDraft === enabled) return this.bundle;
+    this.allowMaintainerDraft = enabled;
+    this.loadBestBundle();
+    return this.bundle;
   }
 
   /**

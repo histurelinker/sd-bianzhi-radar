@@ -1,12 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Download, Search, Star, X } from 'lucide-react';
+import { AlertCircle, Check, Copy, Download, Search, Star, X } from 'lucide-react';
 import {
   Announcement,
+  EligibilityStatus,
   PositionMatchResult,
   PositionRow,
   SessionMode,
 } from '@shared/types';
-import { ELIGIBILITY_META } from '@shared/constants';
+import { getEligibilityTone } from '../design/semantic';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { SelectMenu } from './ui/SelectMenu';
+import { SemanticBadge } from './ui/SemanticBadge';
 
 interface Props {
   open: boolean;
@@ -20,8 +24,10 @@ interface Props {
   onExportThisNotice: () => Promise<void>;
 }
 
+type ModalEligFilter = 'all' | 'confirmed_eligible' | 'likely_eligible_check' | 'needs_manual_review' | 'excluded';
+
 /**
- * 大屏全量岗位表查看弹窗（彻底消除旧版仅展示前 80 行截断！支持分页加载、筛选、排序、单岗星标与微信转发）
+ * 大屏全量岗位明细表弹窗（P1-08：按真实 eligibilityStatus 分档，绝不将“需自查”混充“稳过可报”）
  */
 export const PositionTableModal: React.FC<Props> = ({
   open,
@@ -35,12 +41,27 @@ export const PositionTableModal: React.FC<Props> = ({
   onExportThisNotice,
 }) => {
   const [kw, setKw] = useState(initialKeyword);
-  const [fitFilter, setFitFilter] = useState<'all' | 'match' | 'maybe' | 'mismatch'>('all');
+  const [eligFilter, setEligFilter] = useState<ModalEligFilter>('all');
   const [sortBy, setSortBy] = useState<'fit' | 'headcount' | 'row'>('fit');
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const isTrial = sessionMode === 'trial';
+
+  const counts = useMemo(() => {
+    let confirmed = 0;
+    let likely = 0;
+    let manual = 0;
+    let excluded = 0;
+    for (const r of positionResults) {
+      const es: EligibilityStatus = r.eligibilityStatus || 'unset';
+      if (es === 'confirmed_eligible') confirmed++;
+      else if (es === 'likely_eligible_check') likely++;
+      else if (es === 'needs_manual_review') manual++;
+      else if (es === 'ineligible' || es === 'low_fit') excluded++;
+    }
+    return { total: positionResults.length, confirmed, likely, manual, excluded };
+  }, [positionResults]);
 
   const rows = useMemo(() => {
     const tokens = kw
@@ -50,7 +71,12 @@ export const PositionTableModal: React.FC<Props> = ({
       .filter(Boolean);
 
     let list = positionResults.filter((r) => {
-      if (fitFilter !== 'all' && r.fit !== fitFilter) return false;
+      const es: EligibilityStatus = r.eligibilityStatus || 'unset';
+      if (eligFilter === 'confirmed_eligible' && es !== 'confirmed_eligible') return false;
+      if (eligFilter === 'likely_eligible_check' && es !== 'likely_eligible_check') return false;
+      if (eligFilter === 'needs_manual_review' && es !== 'needs_manual_review') return false;
+      if (eligFilter === 'excluded' && es !== 'ineligible' && es !== 'low_fit') return false;
+
       if (tokens.length > 0) {
         const hay = `${r.position.positionCode || ''} ${r.position.unit} ${r.position.postName} ${r.position.major} ${r.position.education} ${r.position.other}`.toLowerCase();
         if (!tokens.every((t) => hay.includes(t))) return false;
@@ -64,7 +90,7 @@ export const PositionTableModal: React.FC<Props> = ({
       list = [...list].sort((a, b) => a.position.rowIndex - b.position.rowIndex);
     }
     return list;
-  }, [positionResults, kw, fitFilter, sortBy]);
+  }, [positionResults, kw, eligFilter, sortBy]);
 
   if (!open) return null;
 
@@ -88,27 +114,30 @@ export const PositionTableModal: React.FC<Props> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="完整岗位明细表"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[94vw] h-[90vh] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
+      <div className="w-full max-w-[94vw] h-[90vh] rounded-2xl bg-white shadow-modal border border-slate-200/90 flex flex-col overflow-hidden animate-fade-in">
         {/* 顶栏 */}
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+        <div className="px-6 py-4 border-b border-slate-200/85 flex items-center justify-between gap-4 bg-[#FAFBFD]">
           <div className="min-w-0">
-            <h2 className="text-sm font-extrabold text-slate-900 truncate">
-              完整岗位明细表（共 {positionResults.length} 个岗位）— {announcement.title}
+            <h2 className="text-[15px] font-semibold text-[#0F172A] truncate">
+              完整岗位明细表（共 {positionResults.length} 岗）— {announcement.title}
             </h2>
-            <p className="text-[11px] text-slate-500 mt-0.5">
-              支持多词空格搜索、按适配度/人数排序，点击行首星标可将心仪具体岗位收进「我的报考」。
+            <p className="text-[12px] text-[#5B677A] mt-0.5">
+              支持多词空格精准检索，点击行首星标可将具体细分岗位收进「我的报考」对比追踪。
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => void onExportThisNotice()}
-              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              className="h-8 px-3.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               导出本公告 Excel
@@ -116,107 +145,109 @@ export const PositionTableModal: React.FC<Props> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200 hover:text-slate-800 cursor-pointer"
+              className="p-1.5 rounded-lg text-[#5B677A] hover:bg-slate-200/70 hover:text-[#0F172A] cursor-pointer"
+              aria-label="关闭大屏岗位表"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
         {/* 过滤工具条 */}
-        <div className="px-5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="px-6 py-3 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3 bg-white">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-[#5B677A] absolute left-3 top-2.5 pointer-events-none" />
               <input
                 value={kw}
                 onChange={(e) => {
                   setKw(e.target.value);
                   setVisibleLimit(120);
                 }}
-                placeholder="搜单位、岗位名、专业、代码..."
-                className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:border-blue-500"
+                placeholder="搜单位、岗位名、专业或代码..."
+                className="w-full h-8 pl-8 pr-7 rounded-lg border border-slate-200/90 bg-[#F8F9FB] focus:bg-white focus:outline-none focus:border-[#1D4ED8] text-[12.5px]"
               />
               {kw && (
                 <button
                   type="button"
                   onClick={() => setKw('')}
-                  className="absolute right-2 top-2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  className="absolute right-2 top-2 text-[#5B677A] hover:text-[#0F172A] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            <div className="inline-flex rounded-xl bg-slate-100 p-0.5 font-semibold">
-              {(
-                [
-                  ['all', `全部 (${positionResults.length})`],
-                  ['match', `可报 (${positionResults.filter((r) => r.fit === 'match').length})`],
-                  ['maybe', `待核 (${positionResults.filter((r) => r.fit === 'maybe').length})`],
-                  ['mismatch', `不符 (${positionResults.filter((r) => r.fit === 'mismatch').length})`],
-                ] as const
-              ).map(([k, lbl]) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setFitFilter(k)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] cursor-pointer ${
-                    fitFilter === k ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              size="xs"
+              value={eligFilter}
+              onChange={(v) => {
+                setEligFilter(v);
+                setVisibleLimit(120);
+              }}
+              options={[
+                { value: 'all', label: '全部', count: counts.total },
+                { value: 'confirmed_eligible', label: '高度匹配', count: counts.confirmed, accent: 'emerald' },
+                { value: 'likely_eligible_check', label: '需自查', count: counts.likely, accent: 'amber' },
+                { value: 'needs_manual_review', label: '核原文', count: counts.manual },
+                { value: 'excluded', label: '偏低/不符', count: counts.excluded, accent: 'rose' },
+              ]}
+            />
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-slate-400">当前显示 {rows.length} 条</span>
-            <select
+          <div className="flex items-center gap-2.5">
+            <span className="text-[12px] text-[#5B677A] tabular-nums">当前显示 {rows.length} 岗</span>
+            <SelectMenu
+              size="xs"
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'fit' | 'headcount' | 'row')}
-              className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium bg-white"
-            >
-              <option value="fit">按匹配度优先</option>
-              <option value="headcount">按招录人数降序</option>
-              <option value="row">按原表行序</option>
-            </select>
+              onChange={(v) => setSortBy(v as 'fit' | 'headcount' | 'row')}
+              options={[
+                { value: 'fit', label: '按匹配度优先' },
+                { value: 'headcount', label: '按招录人数降序' },
+                { value: 'row', label: '按原表行序' },
+              ]}
+              align="right"
+              className="w-36"
+            />
           </div>
         </div>
 
-        {/* 表格内容 */}
+        {/* 商业级高密度数据表格 */}
         <div className="flex-1 overflow-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 bg-slate-100 text-slate-600 font-bold z-10 border-b border-slate-200">
+          <table className="w-full text-left border-collapse text-[12.5px] min-w-[1120px]">
+            <thead className="sticky top-0 bg-[#F3F5F8] text-[#475569] font-semibold z-10 border-b border-slate-200/90">
               <tr>
-                <th className="py-2.5 px-3 w-20">操作</th>
-                <th className="py-2.5 px-3 w-28">适配结论</th>
-                <th className="py-2.5 px-3 w-44">招聘单位</th>
-                <th className="py-2.5 px-3 w-40">岗位名称/代码</th>
-                <th className="py-2.5 px-2 w-14 text-center">人数</th>
-                <th className="py-2.5 px-3 w-28">学历/学位</th>
-                <th className="py-2.5 px-3 min-w-[200px]">专业要求</th>
-                <th className="py-2.5 px-3 w-24">年龄</th>
+                <th className="py-2.5 px-3 w-[76px]">操作</th>
+                <th className="py-2.5 px-3 w-[52px] text-center">行号</th>
+                <th className="py-2.5 px-3 w-[112px]">资格结论</th>
+                <th className="py-2.5 px-3 w-[190px]">招聘单位</th>
+                <th className="py-2.5 px-3 w-[170px]">岗位名称 / 代码</th>
+                <th className="py-2.5 px-2 w-[62px] text-center">人数</th>
+                <th className="py-2.5 px-3 w-[124px]">学历 / 学位</th>
+                <th className="py-2.5 px-3 min-w-[230px]">专业要求</th>
+                <th className="py-2.5 px-3 w-[96px]">年龄</th>
                 <th className="py-2.5 px-3 min-w-[220px]">其他条件与判断依据</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-slate-200/70">
               {rows.slice(0, visibleLimit).map((r, i) => {
                 const p = r.position;
                 const pKey = p.positionKey || String(p.rowIndex);
                 const isSaved = !isTrial && savedPositionKeys.has(pKey);
                 const es = r.eligibilityStatus || 'unset';
-                const meta = ELIGIBILITY_META[es];
+                const tone = getEligibilityTone(es);
                 return (
-                  <tr key={`${pKey}-${i}`} className="hover:bg-blue-50/40 align-top">
+                  <tr
+                    key={`${pKey}-${i}`}
+                    className="odd:bg-white even:bg-[#FAFBFD]/65 hover:bg-[#EEF3FF]/50 align-top transition-colors"
+                  >
                     <td className="py-2.5 px-3">
                       <div className="flex items-center gap-1">
                         {!isTrial && (
                           <button
                             type="button"
                             onClick={() => void onToggleSavePosition(p)}
-                            className={`p-1 rounded-md cursor-pointer transition ${
+                            className={`p-1 rounded-md cursor-pointer transition-colors ${
                               isSaved
                                 ? 'text-amber-500 bg-amber-50 hover:bg-amber-100'
                                 : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100'
@@ -229,7 +260,7 @@ export const PositionTableModal: React.FC<Props> = ({
                         <button
                           type="button"
                           onClick={() => copyPositionSummary(p)}
-                          className="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer"
+                          className="p-1 rounded-md text-[#5B677A] hover:text-[#1D4ED8] hover:bg-[#EEF3FF] cursor-pointer"
                           title="复制本岗位摘要发微信"
                         >
                           {copiedKey === pKey ? (
@@ -240,38 +271,42 @@ export const PositionTableModal: React.FC<Props> = ({
                         </button>
                       </div>
                     </td>
+                    <td className="py-2.5 px-3 text-center text-[#5B677A] tabular-nums">{p.rowIndex}</td>
                     <td className="py-2.5 px-3">
-                      {es !== 'unset' && meta ? (
-                        <span className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold border ${meta.badgeClass}`}>
-                          {meta.badgeText}
-                        </span>
+                      {es !== 'unset' ? (
+                        <SemanticBadge tone={tone} text={tone.shortLabel} />
                       ) : (
-                        <span className="text-slate-400">-</span>
+                        <span className="text-[#5B677A]">-</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 text-slate-700 font-medium">{p.unit || '-'}</td>
+                    <td className="py-2.5 px-3 text-[#334155] font-medium leading-relaxed">{p.unit || '-'}</td>
                     <td className="py-2.5 px-3">
-                      <div className="font-bold text-slate-900">{p.postName || '-'}</div>
-                      {p.positionCode && <div className="text-[10px] font-mono text-slate-400">{p.positionCode}</div>}
+                      <div className="font-semibold text-[#0F172A] leading-snug">{p.postName || '-'}</div>
+                      {p.positionCode && (
+                        <div className="text-[11px] font-mono text-[#5B677A] mt-0.5">{p.positionCode}</div>
+                      )}
                     </td>
-                    <td className="py-2.5 px-2 text-center font-bold text-slate-800">{p.headcount ?? '-'}</td>
-                    <td className="py-2.5 px-3 text-slate-700">
+                    <td className="py-2.5 px-2 text-center font-semibold text-[#0F172A] tabular-nums">
+                      {p.headcount ?? '-'}
+                    </td>
+                    <td className="py-2.5 px-3 text-[#334155]">
                       <div>{p.education || '-'}</div>
-                      {p.degree && <div className="text-[10px] text-slate-500">{p.degree}</div>}
+                      {p.degree && <div className="text-[11.5px] text-[#5B677A] mt-0.5">{p.degree}</div>}
                     </td>
-                    <td className="py-2.5 px-3 text-slate-800 leading-relaxed">{p.major || '-'}</td>
-                    <td className="py-2.5 px-3 text-slate-600">{p.age || '-'}</td>
+                    <td className="py-2.5 px-3 text-[#0F172A] leading-relaxed">{p.major || '-'}</td>
+                    <td className="py-2.5 px-3 text-[#475569] tabular-nums">{p.age || '-'}</td>
                     <td className="py-2.5 px-3 space-y-1">
-                      <div className="text-slate-600 leading-relaxed">
+                      <div className="text-[#475569] leading-relaxed">
                         {[p.gradStatus, p.political, p.workExp, p.gender, p.other].filter(Boolean).join('；') || '-'}
                       </div>
                       {r.softReminders && r.softReminders.length > 0 && (
-                        <div className="text-[11px] text-amber-700 font-medium">
-                          ⚠ {r.softReminders.map((s) => s.label).join('；')}
+                        <div className="text-[11.5px] text-amber-800 font-medium flex items-start gap-1">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                          <span>{r.softReminders.map((s) => s.label).join('；')}</span>
                         </div>
                       )}
                       {r.failReasons.length > 0 && (
-                        <div className="text-[11px] text-rose-600">✕ {r.failReasons.join('；')}</div>
+                        <div className="text-[11.5px] text-rose-700">✕ {r.failReasons.join('；')}</div>
                       )}
                     </td>
                   </tr>
@@ -281,11 +316,11 @@ export const PositionTableModal: React.FC<Props> = ({
           </table>
 
           {rows.length > visibleLimit && (
-            <div className="p-4 text-center">
+            <div className="p-4 text-center bg-white border-t border-slate-100">
               <button
                 type="button"
                 onClick={() => setVisibleLimit((n) => n + 200)}
-                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-[#F3F5F8] hover:bg-slate-200/80 text-[#334155] text-[12.5px] font-medium cursor-pointer tabular-nums"
               >
                 继续加载更多（剩余 {rows.length - visibleLimit} 个岗位）
               </button>

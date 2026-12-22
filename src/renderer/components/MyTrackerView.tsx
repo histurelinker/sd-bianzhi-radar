@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   ClipboardList,
   Copy,
@@ -14,20 +15,37 @@ import {
   ApplicationTrackerRecord,
   SavedPositionRecord,
 } from '@shared/types';
-import { APPLICATION_STAGE_META } from '@shared/constants';
+import { STAGE_TONE } from '../design/semantic';
+import { EmptyState } from './ui/EmptyState';
+import { PageHeader } from './ui/PageHeader';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { SelectMenu } from './ui/SelectMenu';
+import { SemanticBadge } from './ui/SemanticBadge';
 
 interface Props {
+  refreshNonce: number;
   onOpenAnnouncement: (id: string) => void;
+  onJumpToBoard: () => void;
   onDataChanged: () => void;
 }
 
-const STAGE_GROUPS: Array<{ title: string; stages: ApplicationStage[]; accent: string }> = [
-  { title: '进行中（待缴费 / 已报名 / 备考）', stages: ['wait_payment', 'applied_review', 'paid_exam', 'written_done', 'interview'], accent: 'text-blue-700' },
-  { title: '备料拟报 & 重点关注', stages: ['preparing', 'watching'], accent: 'text-emerald-700' },
-  { title: '已结束 / 已放弃', stages: ['rejected', 'dropped'], accent: 'text-slate-500' },
+const STAGE_GROUPS: Array<{ title: string; stages: ApplicationStage[] }> = [
+  { title: '进行中（待缴费 / 待初审 / 备考 / 进面）', stages: ['wait_payment', 'applied_review', 'paid_exam', 'written_done', 'interview'] },
+  { title: '备料拟报与重点关注', stages: ['preparing', 'watching'] },
+  { title: '已结束 / 已放弃', stages: ['rejected', 'dropped'] },
 ];
 
-export const MyTrackerView: React.FC<Props> = ({ onOpenAnnouncement, onDataChanged }) => {
+const ALL_STAGE_OPTIONS = (Object.keys(STAGE_TONE) as ApplicationStage[]).map((k) => ({
+  value: k,
+  label: STAGE_TONE[k].label,
+}));
+
+export const MyTrackerView: React.FC<Props> = ({
+  refreshNonce,
+  onOpenAnnouncement,
+  onJumpToBoard,
+  onDataChanged,
+}) => {
   const [subTab, setSubTab] = useState<'trackers' | 'positions'>('trackers');
   const [trackers, setTrackers] = useState<ApplicationTrackerRecord[]>([]);
   const [annMap, setAnnMap] = useState<Map<string, Announcement>>(new Map());
@@ -49,9 +67,21 @@ export const MyTrackerView: React.FC<Props> = ({ onOpenAnnouncement, onDataChang
 
   useEffect(() => {
     void loadAll();
-  }, []);
+  }, [refreshNonce]);
 
-  const handleChangeStage = async (annId: string, nextStage: ApplicationStage | null) => {
+  const kpi = useMemo(() => {
+    let waitPay = 0;
+    let active = 0;
+    let plan = 0;
+    for (const t of trackers) {
+      if (t.stage === 'wait_payment') waitPay++;
+      if (['wait_payment', 'applied_review', 'paid_exam', 'written_done', 'interview'].includes(t.stage)) active++;
+      if (['preparing', 'watching'].includes(t.stage)) plan++;
+    }
+    return { waitPay, active, plan, savedPos: savedPositions.length };
+  }, [trackers, savedPositions]);
+
+  const handleChangeStage = async (annId: string, nextStage: ApplicationStage) => {
     await window.radarApi.upsertTracker(annId, { stage: nextStage }, 'main');
     await loadAll();
     onDataChanged();
@@ -83,219 +113,239 @@ export const MyTrackerView: React.FC<Props> = ({ onOpenAnnouncement, onDataChang
   };
 
   return (
-    <div className="max-w-5xl mx-auto p-6 space-y-5">
-      <div className="rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-            <ClipboardList className="w-6 h-6" />
+    <div className="flex-1 min-h-0 flex flex-col bg-[#F8F9FB] overflow-hidden">
+      <PageHeader
+        title="我的报考总管"
+        subtitle="集中追踪所有关注、已报名、待缴费、备考中的公告以及星标细分岗位，不错过任何缴费与笔试节点。"
+        actions={
+          <SegmentedControl
+            value={subTab}
+            onChange={setSubTab}
+            options={[
+              { value: 'trackers', label: '公告进度', count: trackers.length },
+              { value: 'positions', label: '星标细分岗位', count: savedPositions.length },
+            ]}
+          />
+        }
+      />
+
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-5xl mx-auto p-6 space-y-5">
+          {/* 4 格轻量 KPI 汇总条 */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <div className="text-[12px] text-[#5B677A]">初审通过待缴费</div>
+              <div className={`text-[22px] font-semibold mt-1 tabular-nums ${kpi.waitPay > 0 ? 'text-orange-700' : 'text-[#0F172A]'}`}>
+                {kpi.waitPay}
+              </div>
+            </div>
+            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <div className="text-[12px] text-[#5B677A]">正在推进 / 备考</div>
+              <div className="text-[22px] font-semibold text-[#1D4ED8] mt-1 tabular-nums">{kpi.active}</div>
+            </div>
+            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <div className="text-[12px] text-[#5B677A]">备料拟报 / 关注</div>
+              <div className="text-[22px] font-semibold text-[#0F172A] mt-1 tabular-nums">{kpi.plan}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('positions')}
+              className="text-left rounded-xl bg-white border border-slate-200/85 hover:border-[#1D4ED8]/40 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors cursor-pointer"
+            >
+              <div className="text-[12px] text-[#5B677A]">已星标细分岗位</div>
+              <div className="text-[22px] font-semibold text-amber-700 mt-1 tabular-nums">{kpi.savedPos}</div>
+            </button>
           </div>
-          <div>
-            <h1 className="text-lg font-extrabold">我的报考总管</h1>
-            <p className="text-xs text-blue-100 mt-0.5">
-              把所有关注、已报名、待缴费、备考的公告以及星标的具体岗位集中管理，不再用纸笔记漏截止日。
-            </p>
-          </div>
-        </div>
-        <div className="inline-flex rounded-xl bg-white/15 p-1 text-xs font-bold">
-          <button
-            type="button"
-            onClick={() => setSubTab('trackers')}
-            className={`px-3.5 py-1.5 rounded-lg transition cursor-pointer ${
-              subTab === 'trackers' ? 'bg-white text-blue-700 shadow-xs' : 'text-white hover:bg-white/10'
-            }`}
-          >
-            公告进度 ({trackers.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('positions')}
-            className={`px-3.5 py-1.5 rounded-lg transition cursor-pointer ${
-              subTab === 'positions' ? 'bg-white text-blue-700 shadow-xs' : 'text-white hover:bg-white/10'
-            }`}
-          >
-            星标细分岗位 ({savedPositions.length})
-          </button>
+
+          {subTab === 'trackers' ? (
+            trackers.length === 0 ? (
+              <EmptyState
+                icon={<ClipboardList className="w-6 h-6" />}
+                title="还没有标记报考进度的公告"
+                description="在「在报看板」查看任意公告，右上角点击收藏或在详情页选择「备料拟报 / 待初审 / 待缴费 / 备考」，就会自动汇总到这里并同步至考务日历。"
+                primaryAction={{
+                  label: '去在报看板挑岗位',
+                  onClick: onJumpToBoard,
+                  trailingIcon: <ArrowRight className="w-3.5 h-3.5" />,
+                }}
+              />
+            ) : (
+              <div className="space-y-5">
+                {STAGE_GROUPS.map((grp) => {
+                  const items = trackers.filter((t) => grp.stages.includes(t.stage));
+                  if (items.length === 0) return null;
+                  return (
+                    <section key={grp.title} className="space-y-2">
+                      <h2 className="text-[12.5px] font-semibold text-[#475569] px-1 tabular-nums">
+                        {grp.title} · {items.length}
+                      </h2>
+                      <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-visible">
+                        {items.map((tr) => {
+                          const ann = annMap.get(tr.announcementId);
+                          const stageTone = STAGE_TONE[tr.stage];
+                          return (
+                            <div
+                              key={tr.announcementId}
+                              className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-[#FAFBFD] transition-colors"
+                            >
+                              <div
+                                className="min-w-0 flex-1 cursor-pointer"
+                                onClick={() => onOpenAnnouncement(tr.announcementId)}
+                              >
+                                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                                  <SemanticBadge tone={stageTone} />
+                                  {ann && (
+                                    <span className="text-[#475569] font-medium">
+                                      {ann.city}
+                                      {ann.county ? `·${ann.county}` : ''}
+                                    </span>
+                                  )}
+                                  {ann?.regEndAt && (
+                                    <span className="text-rose-700 font-medium tabular-nums">
+                                      报名截止 {ann.regEndAt}
+                                    </span>
+                                  )}
+                                  {tr.manualSchedule?.writtenExamAt && (
+                                    <span className="text-[#1D4ED8] font-medium tabular-nums">
+                                      笔试 {tr.manualSchedule.writtenExamAt}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[14px] font-semibold text-[#0F172A] mt-1.5 hover:text-[#1D4ED8] transition-colors">
+                                  {ann?.title || `公告 ${tr.announcementId}`}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <SelectMenu
+                                  size="xs"
+                                  value={tr.stage}
+                                  onChange={(v) => void handleChangeStage(tr.announcementId, v as ApplicationStage)}
+                                  options={ALL_STAGE_OPTIONS}
+                                  className="w-36"
+                                  align="right"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenAnnouncement(tr.announcementId)}
+                                  className="h-7 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF3FF] hover:border-blue-200 hover:text-[#1D4ED8] text-[#334155] text-[12px] font-medium cursor-pointer transition-colors"
+                                >
+                                  查看详情
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            )
+          ) : savedPositions.length === 0 ? (
+            <EmptyState
+              icon={<Star className="w-6 h-6 text-amber-500" />}
+              title="还没有星标具体细分岗位"
+              description="打开任意公告的岗位明细表，点击行首的 ★ 星标，就能把心仪的具体岗位（如“历下区财务岗 01”）单独收集到这里对比备注。"
+              primaryAction={{
+                label: '去在报看板挑岗位',
+                onClick: onJumpToBoard,
+                trailingIcon: <ArrowRight className="w-3.5 h-3.5" />,
+              }}
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {savedPositions.map((sp) => (
+                <div
+                  key={sp.id}
+                  className="rounded-xl bg-white border border-slate-200/85 p-4 flex flex-col justify-between gap-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                >
+                  <div className="space-y-2.5">
+                    {sp.staleWarning && (
+                      <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[12px] text-amber-900 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                        官方曾重新发布岗位表，此岗位信息可能已变动，建议核对原文。
+                      </div>
+                    )}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-semibold text-[#0F172A] flex items-center gap-2 flex-wrap">
+                          <span>{sp.postName}</span>
+                          {sp.headcount ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[11.5px] font-medium tabular-nums">
+                              招 {sp.headcount} 人
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[12px] text-[#5B677A] mt-0.5">
+                          {sp.unit}
+                          {sp.positionCode ? ` · 代码 ${sp.positionCode}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => copySavedPos(sp)}
+                          className="p-1.5 rounded-lg text-[#5B677A] hover:text-[#1D4ED8] hover:bg-[#EEF3FF] cursor-pointer"
+                          title="复制发微信"
+                        >
+                          {copiedId === sp.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveSavedPos(sp)}
+                          className="p-1.5 rounded-lg text-[#5B677A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          title="取消星标"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="text-[12px] text-[#334155] bg-[#F8F9FB] border border-slate-200/70 rounded-lg p-3 space-y-1">
+                      <div>
+                        <span className="text-[#5B677A]">专业要求：</span>
+                        {sp.major || '详见原表'}
+                      </div>
+                      <div>
+                        <span className="text-[#5B677A]">学历条件：</span>
+                        {sp.education || '详见原表'}
+                      </div>
+                      {sp.announcementRegEndAt && (
+                        <div className="text-rose-700 font-medium tabular-nums">
+                          报名截止：{sp.announcementRegEndAt}
+                        </div>
+                      )}
+                    </div>
+
+                    <input
+                      defaultValue={sp.note}
+                      onBlur={(e) => void handleUpdatePosNote(sp.id, e.target.value)}
+                      placeholder="给这个岗位写句备忘（失焦自动保存）..."
+                      className="w-full h-8 rounded-lg border border-slate-200/90 bg-white px-2.5 text-[12px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenAnnouncement(sp.announcementId)}
+                    className="w-full h-8 rounded-lg bg-[#F3F5F8] hover:bg-[#EEF3FF] text-[#334155] hover:text-[#1D4ED8] text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span className="truncate max-w-[260px]">
+                      所属公告：{sp.announcementTitle || '打开详情'}
+                    </span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
-
-      {subTab === 'trackers' ? (
-        trackers.length === 0 ? (
-          <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-12 text-center space-y-2">
-            <div className="text-sm font-bold text-slate-700">还没有标记报考进度的公告</div>
-            <p className="text-xs text-slate-500">
-              在「在报看板」中点开任意公告，选择「关注中 / 备料拟报 / 已报名待初审 / 待缴费 / 备考」即可出现在这里。
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-5">
-            {STAGE_GROUPS.map((grp) => {
-              const items = trackers.filter((t) => grp.stages.includes(t.stage));
-              if (items.length === 0) return null;
-              return (
-                <section key={grp.title} className="space-y-2.5">
-                  <h2 className={`text-xs font-extrabold ${grp.accent}`}>
-                    {grp.title}（{items.length}）
-                  </h2>
-                  <div className="space-y-2">
-                    {items.map((tr) => {
-                      const ann = annMap.get(tr.announcementId);
-                      const stageMeta = APPLICATION_STAGE_META[tr.stage];
-                      return (
-                        <div
-                          key={tr.announcementId}
-                          className="rounded-2xl bg-white border border-slate-200 hover:border-blue-300 p-4 flex flex-wrap items-center justify-between gap-3 transition"
-                        >
-                          <div
-                            className="min-w-0 flex-1 cursor-pointer"
-                            onClick={() => onOpenAnnouncement(tr.announcementId)}
-                          >
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className={`px-2 py-0.5 rounded-md border font-bold ${stageMeta.badgeClass}`}>
-                                {stageMeta.label}
-                              </span>
-                              {ann && (
-                                <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-semibold">
-                                  {ann.city}
-                                </span>
-                              )}
-                              {ann?.regEndAt && (
-                                <span className="text-rose-600 font-semibold">报名截止：{ann.regEndAt}</span>
-                              )}
-                              {tr.manualSchedule?.writtenExamAt && (
-                                <span className="text-blue-700 font-semibold">
-                                  笔试：{tr.manualSchedule.writtenExamAt}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-sm font-bold text-slate-900 mt-1.5 hover:text-blue-700">
-                              {ann?.title || `公告 ${tr.announcementId}`}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <select
-                              value={tr.stage}
-                              onChange={(e) =>
-                                void handleChangeStage(tr.announcementId, e.target.value as ApplicationStage)
-                              }
-                              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700"
-                            >
-                              {Object.entries(APPLICATION_STAGE_META).map(([k, m]) => (
-                                <option key={k} value={k}>
-                                  {m.label}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => onOpenAnnouncement(tr.announcementId)}
-                              className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold cursor-pointer"
-                            >
-                              查看详情
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )
-      ) : savedPositions.length === 0 ? (
-        <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-12 text-center space-y-2">
-          <Star className="w-8 h-8 text-amber-400 mx-auto" />
-          <div className="text-sm font-bold text-slate-700">还没有星标具体细分岗位</div>
-          <p className="text-xs text-slate-500">
-            在公告详情的岗位表里，点击每一行最左侧的 ★ 星标，就能把心仪的具体岗位（如“历下区财务岗 01”）单独收藏对比！
-          </p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {savedPositions.map((sp) => (
-            <div
-              key={sp.id}
-              className="rounded-2xl bg-white border border-slate-200 p-4 flex flex-col justify-between gap-3"
-            >
-              <div className="space-y-2">
-                {sp.staleWarning && (
-                  <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-800 flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    官方曾重新发布岗位表，此岗位名称/代码可能已变更，建议打开原文核对。
-                  </div>
-                )}
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-extrabold text-slate-900">
-                      {sp.postName}
-                      {sp.headcount ? (
-                        <span className="ml-1.5 text-xs font-semibold text-emerald-700">招 {sp.headcount} 人</span>
-                      ) : null}
-                    </div>
-                    <div className="text-xs text-slate-600 mt-0.5">
-                      {sp.unit}
-                      {sp.positionCode ? ` · 代码 ${sp.positionCode}` : ''}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => copySavedPos(sp)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer"
-                      title="复制发微信"
-                    >
-                      {copiedId === sp.id ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveSavedPos(sp)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                      title="取消星标"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="text-[11px] text-slate-600 bg-slate-50 rounded-xl p-2.5 space-y-1">
-                  <div>
-                    <strong>专业要求：</strong>
-                    {sp.major || '详见原表'}
-                  </div>
-                  <div>
-                    <strong>学历条件：</strong>
-                    {sp.education || '详见原表'}
-                  </div>
-                  {sp.announcementRegEndAt && (
-                    <div className="text-rose-600 font-semibold">报名截止：{sp.announcementRegEndAt}</div>
-                  )}
-                </div>
-
-                <input
-                  defaultValue={sp.note}
-                  onBlur={(e) => void handleUpdatePosNote(sp.id, e.target.value)}
-                  placeholder="给这个岗位写句备忘（失焦自动保存）..."
-                  className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={() => onOpenAnnouncement(sp.announcementId)}
-                className="w-full py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                查看所属公告：{sp.announcementTitle?.slice(0, 26) || '打开详情'}
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 };
