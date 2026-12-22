@@ -22,6 +22,8 @@ import {
 import { SHANDONG_REGIONS } from '@shared/shandong-regions';
 import { expandUserMajors } from '@shared/major-taxonomy';
 import { calculateAgeYears, DEFAULT_CANDIDATE_PROFILE } from '@shared/matcher';
+import { SelectMenu } from './ui/SelectMenu';
+import { Switch } from './ui/Switch';
 
 interface Props {
   profile: CandidateProfile;
@@ -36,18 +38,18 @@ interface Props {
 }
 
 const EDU_OPTIONS: { value: EducationLevel; label: string; tip: string }[] = [
-  { value: 'college', label: '大专', tip: '高职/专科' },
-  { value: 'bachelor', label: '本科', tip: '普通本科/自考等' },
-  { value: 'master', label: '硕士研究生', tip: '学硕/专硕' },
+  { value: 'college', label: '大专', tip: '高职 / 专科' },
+  { value: 'bachelor', label: '本科', tip: '普通本科 / 自考等' },
+  { value: 'master', label: '硕士研究生', tip: '学硕 / 专硕' },
   { value: 'doctor', label: '博士研究生', tip: '含博士后' },
 ];
 
 const TITLE_OPTIONS: { value: ProfessionalTitleLevel; label: string; tip: string }[] = [
-  { value: 'none', label: '无职称', tip: '未评职称/刚毕业' },
-  { value: 'junior', label: '初级职称', tip: '助教/助理工程师等' },
-  { value: 'intermediate', label: '中级职称', tip: '讲师/工程师/主治医师' },
-  { value: 'associate_senior', label: '副高级', tip: '副教授/高工/副主任医师' },
-  { value: 'senior', label: '正高级', tip: '教授/正高工/主任医师' },
+  { value: 'none', label: '无职称', tip: '未评职称 / 应届' },
+  { value: 'junior', label: '初级职称', tip: '助教 / 助理工程师' },
+  { value: 'intermediate', label: '中级职称', tip: '讲师 / 工程师 / 主治' },
+  { value: 'associate_senior', label: '副高级', tip: '副教授 / 高工 / 副高' },
+  { value: 'senior', label: '正高级', tip: '教授 / 正高工 / 主任' },
 ];
 
 const GRAD_OPTIONS: { value: GradStatus; label: string; tip: string }[] = [
@@ -64,9 +66,9 @@ const POL_OPTIONS: { value: PoliticalStatus; label: string }[] = [
 ];
 
 const SPECIAL_ID_OPTIONS: { value: SpecialIdentity; label: string }[] = [
-  { value: 'veteran', label: '退役大学生士兵/退役军人' },
+  { value: 'veteran', label: '退役大学生士兵 / 退役军人' },
   { value: 'grassroots_service', label: '服务基层项目期满（三支一扶/西部计划等）' },
-  { value: 'public_funded_grad', label: '公费师范/公费医学/公费农科生' },
+  { value: 'public_funded_grad', label: '公费师范 / 公费医学 / 公费农科生' },
 ];
 
 const COMMON_CERTS = [
@@ -106,7 +108,6 @@ export const ProfileFormBody: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const lastTokenRef = useRef<number | string | null>(null);
 
-  // 动态计算出生年份与毕业届别，永不过期
   const currentYear = new Date().getFullYear();
   const birthYears = useMemo(() => Array.from({ length: 45 }, (_, i) => currentYear - 17 - i), [currentYear]);
   const gradYears = useMemo(() => [currentYear - 1, currentYear, currentYear + 1, currentYear + 2], [currentYear]);
@@ -140,7 +141,6 @@ export const ProfileFormBody: React.FC<Props> = ({
     [majorsInput]
   );
 
-  // 严格按 Set 精确比对排除词（修复旧版 substring includes 误亮 Bug）
   const excludeTokenSet = useMemo(
     () =>
       new Set(
@@ -247,11 +247,18 @@ export const ProfileFormBody: React.FC<Props> = ({
     }
   };
 
+  const cardBtnCls = (active: boolean) =>
+    `relative text-left px-3 py-2.5 rounded-xl border transition-all cursor-pointer ${
+      active
+        ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#0F172A] ring-1 ring-[#1D4ED8]/20'
+        : 'bg-white border-slate-200/90 text-[#334155] hover:border-slate-300 hover:bg-[#FAFBFD]'
+    }`;
+
   return (
-    <div className="space-y-5 text-xs">
+    <div className="space-y-6 text-[12.5px]">
       {/* 1. 最高学历 */}
-      <section className="space-y-2">
-        <div className="font-bold text-slate-900 text-sm">1. 最高学历</div>
+      <section className="space-y-2.5">
+        <div className="font-semibold text-[#0F172A] text-[13.5px]">1. 最高学历</div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {EDU_OPTIONS.map((opt) => {
             const active = form.education === opt.value;
@@ -260,51 +267,50 @@ export const ProfileFormBody: React.FC<Props> = ({
                 key={opt.value}
                 type="button"
                 onClick={() => setForm({ ...form, education: active ? '' : opt.value })}
-                className={`text-left px-3 py-2.5 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
-                    : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
-                }`}
+                className={cardBtnCls(active)}
               >
-                <div className="font-bold text-xs">{opt.label}</div>
-                <div className={`text-[11px] mt-0.5 ${active ? 'text-emerald-100' : 'text-slate-400'}`}>
-                  {opt.tip}
+                <div className="flex items-center justify-between gap-1">
+                  <span className={`font-semibold text-[13px] ${active ? 'text-[#1D4ED8]' : 'text-[#0F172A]'}`}>
+                    {opt.label}
+                  </span>
+                  {active && <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />}
                 </div>
+                <div className="text-[11.5px] text-[#5B677A] mt-0.5">{opt.tip}</div>
               </button>
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center gap-5 pt-1 text-slate-700">
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
+        <div className="flex flex-wrap items-center gap-6 pt-1.5 text-[#334155]">
+          <div className="flex items-center gap-2">
+            <Switch
+              size="sm"
               checked={form.fullTime}
-              onChange={(e) => setForm({ ...form, fullTime: e.target.checked })}
-              className="rounded"
+              onChange={(v) => setForm({ ...form, fullTime: v })}
+              ariaLabel="全日制普通高校学历"
             />
             <span>全日制普通高校学历</span>
-          </label>
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
+          </div>
+          <div className="flex items-center gap-2">
+            <Switch
+              size="sm"
               checked={form.hasDegree}
-              onChange={(e) => setForm({ ...form, hasDegree: e.target.checked })}
-              className="rounded"
+              onChange={(v) => setForm({ ...form, hasDegree: v })}
+              ariaLabel="已取得相应学位证"
             />
             <span>已取得（或按期取得）相应学位证</span>
-          </label>
+          </div>
         </div>
       </section>
 
       {/* 2. 个人职称 */}
-      <section className="space-y-2 pt-3 border-t border-slate-100">
+      <section className="space-y-2.5 pt-4 border-t border-slate-100">
         <div className="flex items-center justify-between gap-2">
-          <div className="font-bold text-slate-900 text-sm">
-            2. 个人职称（自动过滤高校/医院要求正高、副高、中级职称的岗位）
+          <div className="font-semibold text-[#0F172A] text-[13.5px]">
+            2. 个人职称
+            <span className="ml-2 text-[12px] font-normal text-[#5B677A]">
+              自动过滤要求正高/副高/中级职称的高校与医院岗
+            </span>
           </div>
-          {!form.professionalTitle && (
-            <span className="text-[11px] text-slate-400">未选则默认不按职称过滤</span>
-          )}
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           {TITLE_OPTIONS.map((opt) => {
@@ -314,16 +320,15 @@ export const ProfileFormBody: React.FC<Props> = ({
                 key={opt.value}
                 type="button"
                 onClick={() => setForm({ ...form, professionalTitle: active ? '' : opt.value })}
-                className={`text-left px-2.5 py-2 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
-                    : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
-                }`}
+                className={cardBtnCls(active)}
               >
-                <div className="font-bold text-xs">{opt.label}</div>
-                <div className={`text-[10px] mt-0.5 leading-tight ${active ? 'text-emerald-100' : 'text-slate-400'}`}>
-                  {opt.tip}
+                <div className="flex items-center justify-between gap-1">
+                  <span className={`font-semibold text-[12.5px] ${active ? 'text-[#1D4ED8]' : 'text-[#0F172A]'}`}>
+                    {opt.label}
+                  </span>
+                  {active && <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />}
                 </div>
+                <div className="text-[11px] text-[#5B677A] mt-0.5 leading-snug">{opt.tip}</div>
               </button>
             );
           })}
@@ -331,82 +336,81 @@ export const ProfileFormBody: React.FC<Props> = ({
       </section>
 
       {/* 3. 所学专业 */}
-      <section className="space-y-2 pt-3 border-t border-slate-100">
-        <div className="font-bold text-slate-900 text-sm">3. 所学专业（支持填 1～3 个或填 6 位专业代码）</div>
+      <section className="space-y-2 pt-4 border-t border-slate-100">
+        <div className="font-semibold text-[#0F172A] text-[13.5px]">
+          3. 所学专业
+          <span className="ml-2 text-[12px] font-normal text-[#5B677A]">支持填 1～3 个或 6 位专业代码</span>
+        </div>
         <input
           value={majorsInput}
           onChange={(e) => setMajorsInput(e.target.value)}
-          placeholder="例如：软件工程、或 会计学、或 法律(非法学)、或 学科教学(语文)"
-          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+          placeholder="例如：软件工程、会计学、法律(非法学)、工商管理..."
+          className="w-full h-10 rounded-xl border border-slate-200/95 bg-white px-3.5 text-[13.5px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15 focus:border-[#1D4ED8] transition-all"
         />
         {parsedMajors.length > 0 ? (
-          <div className="rounded-xl bg-emerald-50/80 border border-emerald-200 px-3.5 py-2 text-[11px] text-emerald-900 flex items-start gap-2">
-            <Sparkles className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          <div className="rounded-xl bg-[#F5F8FF] border border-blue-200/80 px-3.5 py-2.5 text-[12px] text-[#1E3A8A] flex items-start gap-2">
+            <Sparkles className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" />
             <div>
-              <span className="font-bold">教育部专业大类自动关联：</span>
+              <span className="font-semibold">教育部专业大类自动关联：</span>
               {expandedMajors.displayLabels.length > 0
-                ? `除了精确匹配「${parsedMajors.join(' / ')}」，还会自动匹配「${expandedMajors.displayLabels.join('、')}」以及“不限专业”岗位，绝不串到其他兄弟专业。`
-                : `已记录「${parsedMajors.join(' / ')}」及“不限专业”岗位；若名称较生僻，可把所属大类用顿号写在后面。`}
+                ? `除精确匹配「${parsedMajors.join(' / ')}」，还会自动匹配「${expandedMajors.displayLabels.join('、')}」及“不限专业”岗位，绝不串到其他兄弟专业。`
+                : `已记录「${parsedMajors.join(' / ')}」及“不限专业”岗位；若名称生僻，可将所属大类用顿号附在后面。`}
             </div>
           </div>
         ) : (
-          <p className="text-[11px] text-slate-500">
-            内置教育部 2026 本科与研究生专业目录（含代码），只需写毕业证上的具体专业名即可。
+          <p className="text-[12px] text-[#5B677A]">
+            内置教育部 2026 本科与研究生专业目录（含代码），直接填写毕业证上的专业全称即可。
           </p>
         )}
       </section>
 
       {/* 4. 出生年月 & 5. 政治面貌 */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+      <section className="grid grid-cols-1 sm:grid-cols-2 gap-5 pt-4 border-t border-slate-100">
         <div className="space-y-2">
-          <div className="font-bold text-slate-900 text-sm flex items-center justify-between">
-            <span>4. 出生年月（自动算周岁与出生日线）</span>
+          <div className="font-semibold text-[#0F172A] text-[13.5px] flex items-center justify-between">
+            <span>4. 出生年月</span>
             {computedAge !== null && (
-              <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md">
+              <span className="text-[12px] font-medium text-[#1D4ED8] bg-[#EEF3FF] px-2 py-0.5 rounded-md tabular-nums">
                 当前约 {computedAge} 周岁
               </span>
             )}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <select
+            <SelectMenu
+              size="md"
               value={birthY || ''}
-              onChange={(e) => setBirthPart(e.target.value, birthM || '01')}
-              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800"
-            >
-              <option value="">不填年份</option>
-              {birthYears.map((y) => (
-                <option key={y} value={String(y)}>
-                  {y} 年
-                </option>
-              ))}
-            </select>
-            <select
+              onChange={(v) => setBirthPart(v, birthM || '01')}
+              options={[
+                { value: '', label: '不填年份' },
+                ...birthYears.map((y) => ({ value: String(y), label: `${y} 年` })),
+              ]}
+              ariaLabel="出生年份"
+            />
+            <SelectMenu
+              size="md"
               value={birthY ? birthM || '01' : ''}
               disabled={!birthY}
-              onChange={(e) => setBirthPart(birthY, e.target.value)}
-              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 disabled:bg-slate-100"
-            >
-              <option value="">月份</option>
-              {BIRTH_MONTHS.map((m) => (
-                <option key={m} value={m}>
-                  {Number(m)} 月
-                </option>
-              ))}
-            </select>
+              onChange={(v) => setBirthPart(birthY, v)}
+              options={[
+                { value: '', label: '月份' },
+                ...BIRTH_MONTHS.map((m) => ({ value: m, label: `${Number(m)} 月` })),
+              ]}
+              ariaLabel="出生月份"
+            />
           </div>
-          <p className="text-[11px] text-slate-500">
-            兼容 35/38/40/43/45 岁上限、出生年月红线与硕博/应届放宽规则，边界月份自动保留提醒。
+          <p className="text-[11.5px] text-[#5B677A]">
+            自动识别 35/38/40/43/45 岁红线与硕博/应届放宽规则，边界月份保留提醒。
           </p>
         </div>
 
         <div className="space-y-2">
-          <div className="font-bold text-slate-900 text-sm">5. 政治面貌</div>
+          <div className="font-semibold text-[#0F172A] text-[13.5px]">5. 政治面貌</div>
           {form.politicalStatus === 'cpc_unconfirmed' && (
-            <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-800">
-              旧版本为“中共党员”，请确认选择下方「中共正式党员」或「中共预备党员」，以防误判限正式党员的岗位。
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11.5px] text-amber-900">
+              旧版本为“中共党员”，请确认选择下方「中共正式党员」或「中共预备党员」。
             </div>
           )}
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-2">
             {POL_OPTIONS.map((opt) => {
               const active = form.politicalStatus === opt.value;
               return (
@@ -414,13 +418,13 @@ export const ProfileFormBody: React.FC<Props> = ({
                   key={opt.value}
                   type="button"
                   onClick={() => setForm({ ...form, politicalStatus: active ? '' : opt.value })}
-                  className={`text-left px-3 py-1.5 rounded-lg border font-medium transition cursor-pointer flex items-center justify-between ${
+                  className={`h-9 px-3 rounded-lg border text-[12.5px] font-medium transition-colors cursor-pointer flex items-center justify-between ${
                     active
-                      ? 'bg-blue-600 border-blue-600 text-white'
-                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8] font-semibold'
+                      : 'bg-white border-slate-200/90 text-[#334155] hover:bg-[#FAFBFD]'
                   }`}
                 >
-                  <span>{opt.label}</span>
+                  <span className="truncate">{opt.label}</span>
                   {active && <Check className="w-3.5 h-3.5 shrink-0" />}
                 </button>
               );
@@ -430,8 +434,8 @@ export const ProfileFormBody: React.FC<Props> = ({
       </section>
 
       {/* 6. 毕业身份 */}
-      <section className="space-y-2 pt-3 border-t border-slate-100">
-        <div className="font-bold text-slate-900 text-sm">6. 毕业身份</div>
+      <section className="space-y-2.5 pt-4 border-t border-slate-100">
+        <div className="font-semibold text-[#0F172A] text-[13.5px]">6. 毕业身份</div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {GRAD_OPTIONS.map((opt) => {
             const active = form.gradStatus === opt.value;
@@ -440,32 +444,31 @@ export const ProfileFormBody: React.FC<Props> = ({
                 key={opt.value}
                 type="button"
                 onClick={() => setForm({ ...form, gradStatus: active ? '' : opt.value })}
-                className={`text-left px-3 py-2 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                    : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
-                }`}
+                className={cardBtnCls(active)}
               >
-                <div className="font-bold">{opt.label}</div>
-                <div className={`text-[11px] mt-0.5 ${active ? 'text-emerald-100' : 'text-slate-400'}`}>
-                  {opt.tip}
+                <div className="flex items-center justify-between">
+                  <span className={`font-semibold text-[12.5px] ${active ? 'text-[#1D4ED8]' : 'text-[#0F172A]'}`}>
+                    {opt.label}
+                  </span>
+                  {active && <Check className="w-3.5 h-3.5 text-[#1D4ED8]" />}
                 </div>
+                <div className="text-[11.5px] text-[#5B677A] mt-0.5">{opt.tip}</div>
               </button>
             );
           })}
         </div>
         {(form.gradStatus === 'fresh_current' || form.gradStatus === 'fresh_grace') && (
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            <span className="text-slate-600">毕业届别：</span>
+            <span className="text-[#5B677A]">毕业届别：</span>
             {gradYears.map((yr) => (
               <button
                 key={yr}
                 type="button"
                 onClick={() => setForm({ ...form, gradYear: form.gradYear === yr ? null : yr })}
-                className={`px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${
+                className={`h-7 px-3 rounded-lg border text-[12px] font-medium cursor-pointer tabular-nums ${
                   form.gradYear === yr
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                    : 'bg-white border-slate-200 text-[#334155] hover:bg-[#F3F5F8]'
                 }`}
               >
                 {yr} 届
@@ -476,36 +479,36 @@ export const ProfileFormBody: React.FC<Props> = ({
       </section>
 
       {/* 可折叠进阶条件 */}
-      <section className="pt-3 border-t border-slate-200">
+      <section className="pt-4 border-t border-slate-100">
         <button
           type="button"
           onClick={() => setShowAdvanced(!showAdvanced)}
-          className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-800 font-bold cursor-pointer"
+          className="w-full flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#F8F9FB] hover:bg-[#F1F4F9] border border-slate-200/85 text-[#0F172A] font-semibold text-[13px] cursor-pointer transition-colors"
         >
           <span>更多选填条件（跨专业本科学历 / 证书 / 户籍区县 / 院校 / 专项身份 / 排除词）</span>
-          <span className="flex items-center gap-1 text-slate-500 font-normal shrink-0">
-            {showAdvanced ? '收起' : '展开选填'}
+          <span className="flex items-center gap-1 text-[#5B677A] font-normal text-[12px] shrink-0">
+            {showAdvanced ? '收起' : '展开'}
             {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </span>
         </button>
 
         {showAdvanced && (
-          <div className="mt-3 p-4 rounded-xl bg-slate-50/70 border border-slate-200 space-y-4">
-            {/* 跨专业前置学历段 (H03) */}
+          <div className="mt-3 p-4 rounded-xl bg-[#FAFBFD] border border-slate-200/85 space-y-4">
+            {/* 跨专业前置学历段 */}
             {(form.education === 'master' || form.education === 'doctor') && (
-              <div className="space-y-2 pb-3 border-b border-slate-200/80">
-                <div className="flex items-center justify-between">
+              <div className="space-y-2 pb-3.5 border-b border-slate-200/75">
+                <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-bold text-slate-800">跨专业考研/考博？添加本科（前置）专业</div>
-                    <div className="text-[11px] text-slate-500">
-                      例如“本科计算机 + 硕士工商管理”：添加后遇到「本科及以上·计算机类」也能自动匹配，遇到「硕士及以上·计算机类」不会误推。
+                    <div className="font-semibold text-[#0F172A]">跨专业考研/考博？添加本科（前置）专业</div>
+                    <div className="text-[11.5px] text-[#5B677A] mt-0.5">
+                      如“本科计算机 + 硕士工商管理”，添加后可同步命中「本科及以上·计算机类」且不误推「硕士及以上·计算机类」。
                     </div>
                   </div>
                   {(form.priorEducations?.length || 0) < 2 && (
                     <button
                       type="button"
                       onClick={addPriorEdu}
-                      className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                      className="h-7 px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-[#EEF3FF] hover:text-[#1D4ED8] text-[#334155] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       添加前置学历
@@ -515,133 +518,134 @@ export const ProfileFormBody: React.FC<Props> = ({
                 {(form.priorEducations || []).map((pe, idx) => (
                   <div
                     key={idx}
-                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-xl border border-slate-200"
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-xl border border-slate-200/85"
                   >
-                    <select
-                      value={pe.level}
-                      onChange={(e) => updatePriorEdu(idx, { level: e.target.value as EducationLevel })}
-                      className="sm:col-span-3 rounded-lg border border-slate-200 px-2 py-1.5"
-                    >
-                      <option value="bachelor">本科</option>
-                      <option value="master">硕士</option>
-                      <option value="college">大专</option>
-                    </select>
+                    <div className="sm:col-span-3">
+                      <SelectMenu
+                        size="xs"
+                        value={pe.level}
+                        onChange={(v) => updatePriorEdu(idx, { level: v as EducationLevel })}
+                        options={[
+                          { value: 'bachelor', label: '本科' },
+                          { value: 'master', label: '硕士' },
+                          { value: 'college', label: '大专' },
+                        ]}
+                        className="w-full"
+                      />
+                    </div>
                     <input
                       value={pe.major}
                       onChange={(e) => updatePriorEdu(idx, { major: e.target.value })}
                       placeholder="前置学历具体专业名（如：计算机科学与技术）"
-                      className="sm:col-span-6 rounded-lg border border-slate-200 px-2.5 py-1.5"
+                      className="sm:col-span-6 h-7 rounded-lg border border-slate-200 px-2.5 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
                     />
-                    <label className="sm:col-span-2 flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <div className="sm:col-span-2 flex items-center gap-1.5 text-[11.5px] text-[#475569]">
+                      <Switch
+                        size="sm"
                         checked={pe.fullTime}
-                        onChange={(e) => updatePriorEdu(idx, { fullTime: e.target.checked })}
+                        onChange={(v) => updatePriorEdu(idx, { fullTime: v })}
+                        ariaLabel="前置学历是否全日制"
                       />
-                      全日制
-                    </label>
+                      <span>全日制</span>
+                    </div>
                     <button
                       type="button"
                       onClick={() => removePriorEdu(idx)}
-                      className="sm:col-span-1 p-1 text-slate-400 hover:text-rose-600 justify-self-end cursor-pointer"
+                      className="sm:col-span-1 p-1 text-[#5B677A] hover:text-rose-600 justify-self-end cursor-pointer"
                       title="删除此前置学历"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">工作年限</label>
-                <select
+                <label className="font-medium text-[#334155] block mb-1 text-[12px]">工作年限</label>
+                <SelectMenu
+                  size="sm"
                   value={form.workYears === null ? '' : String(form.workYears)}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      workYears: e.target.value === '' ? null : Number(e.target.value),
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2"
-                >
-                  <option value="">不填</option>
-                  <option value="0">0 年（无工作经历）</option>
-                  <option value="1">1 年</option>
-                  <option value="2">2 年</option>
-                  <option value="3">3 年</option>
-                  <option value="5">5 年</option>
-                  <option value="8">8 年</option>
-                  <option value="10">10 年及以上</option>
-                </select>
+                  onChange={(v) => setForm({ ...form, workYears: v === '' ? null : Number(v) })}
+                  className="w-full"
+                  options={[
+                    { value: '', label: '不填' },
+                    { value: '0', label: '0 年（无工作经历）' },
+                    { value: '1', label: '1 年' },
+                    { value: '2', label: '2 年' },
+                    { value: '3', label: '3 年' },
+                    { value: '5', label: '5 年' },
+                    { value: '8', label: '8 年' },
+                    { value: '10', label: '10 年及以上' },
+                  ]}
+                />
               </div>
 
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">户籍 / 生源地市</label>
-                <select
+                <label className="font-medium text-[#334155] block mb-1 text-[12px]">户籍 / 生源地市</label>
+                <SelectMenu
+                  size="sm"
                   value={form.hukouCity}
-                  onChange={(e) => setForm({ ...form, hukouCity: e.target.value, hukouCounty: '' })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2"
-                >
-                  <option value="">不填（不按户籍过滤）</option>
-                  <option value="山东">山东省内通用</option>
-                  {SHANDONG_REGIONS.map((r) => (
-                    <option key={r.city} value={r.city}>
-                      山东 · {r.city}
-                    </option>
-                  ))}
-                  <option value="省外">山东省外</option>
-                </select>
+                  onChange={(v) => setForm({ ...form, hukouCity: v, hukouCounty: '' })}
+                  className="w-full"
+                  options={[
+                    { value: '', label: '不填（不按户籍筛）' },
+                    { value: '山东', label: '山东省内通用' },
+                    ...SHANDONG_REGIONS.map((r) => ({ value: r.city, label: `山东 · ${r.city}` })),
+                    { value: '省外', label: '山东省外' },
+                  ]}
+                />
               </div>
 
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">户籍区县（可选）</label>
-                <select
+                <label className="font-medium text-[#334155] block mb-1 text-[12px]">户籍区县（可选）</label>
+                <SelectMenu
+                  size="sm"
                   value={form.hukouCounty || ''}
                   disabled={!selectedRegion}
-                  onChange={(e) => setForm({ ...form, hukouCounty: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 disabled:bg-slate-100"
-                >
-                  <option value="">不限具体区县</option>
-                  {(selectedRegion?.counties || []).map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v) => setForm({ ...form, hukouCounty: v })}
+                  className="w-full"
+                  options={[
+                    { value: '', label: '不限具体区县' },
+                    ...(selectedRegion?.counties || []).map((c) => ({ value: c, label: c })),
+                  ]}
+                />
               </div>
 
               <div>
-                <label className="font-semibold text-slate-700 block mb-1">性别 & 毕业院校</label>
+                <label className="font-medium text-[#334155] block mb-1 text-[12px]">性别与院校</label>
                 <div className="grid grid-cols-2 gap-1.5">
-                  <select
+                  <SelectMenu
+                    size="sm"
                     value={form.gender}
-                    onChange={(e) => setForm({ ...form, gender: e.target.value as '' | 'male' | 'female' })}
-                    className="rounded-lg border border-slate-200 bg-white px-2 py-2"
-                  >
-                    <option value="">性别不填</option>
-                    <option value="male">男</option>
-                    <option value="female">女</option>
-                  </select>
-                  <select
+                    onChange={(v) => setForm({ ...form, gender: v as '' | 'male' | 'female' })}
+                    options={[
+                      { value: '', label: '性别' },
+                      { value: 'male', label: '男' },
+                      { value: 'female', label: '女' },
+                    ]}
+                  />
+                  <SelectMenu
+                    size="sm"
                     value={form.universityTier || ''}
-                    onChange={(e) => setForm({ ...form, universityTier: e.target.value as UniversityTier })}
-                    className="rounded-lg border border-slate-200 bg-white px-2 py-2"
-                  >
-                    <option value="">院校不填</option>
-                    <option value="985">985高校</option>
-                    <option value="211">211高校</option>
-                    <option value="double_first_class">双一流</option>
-                    <option value="ordinary">普通高校</option>
-                  </select>
+                    onChange={(v) => setForm({ ...form, universityTier: v as UniversityTier })}
+                    align="right"
+                    options={[
+                      { value: '', label: '院校' },
+                      { value: '985', label: '985高校' },
+                      { value: '211', label: '211高校' },
+                      { value: 'double_first_class', label: '双一流' },
+                      { value: 'ordinary', label: '普通高校' },
+                    ]}
+                  />
                 </div>
               </div>
             </div>
 
-            {/* 专项定向身份解锁 */}
+            {/* 专项身份 */}
             <div className="space-y-1.5">
-              <div className="font-semibold text-slate-700">特殊加分/定向身份（具备才勾选，可解锁对应专项岗位）</div>
+              <div className="font-medium text-[#334155] text-[12px]">特殊加分 / 定向身份（具备才勾选）</div>
               <div className="flex flex-wrap gap-1.5">
                 {SPECIAL_ID_OPTIONS.map((opt) => {
                   const active = (form.specialIdentities || []).includes(opt.value);
@@ -650,10 +654,10 @@ export const ProfileFormBody: React.FC<Props> = ({
                       key={opt.value}
                       type="button"
                       onClick={() => toggleSpecialIdentity(opt.value)}
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition ${
+                      className={`px-2.5 py-1 rounded-lg border text-[12px] font-medium cursor-pointer transition-colors ${
                         active
-                          ? 'bg-emerald-600 border-emerald-600 text-white'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8]'
+                          : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F3F5F8]'
                       }`}
                     >
                       {active ? '✓ ' : ''}
@@ -666,8 +670,8 @@ export const ProfileFormBody: React.FC<Props> = ({
 
             {/* 资格证书 */}
             <div className="space-y-1.5">
-              <div className="font-semibold text-slate-700">
-                已持有的资格证书与英语等级（未勾选的证书不会盲目挡人，会在卡片用黄色提示你自查）
+              <div className="font-medium text-[#334155] text-[12px]">
+                已持有资格证书与英语等级（未勾选不会盲目挡人，会在卡片标黄提醒自查）
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {COMMON_CERTS.map((cert) => {
@@ -677,10 +681,10 @@ export const ProfileFormBody: React.FC<Props> = ({
                       key={cert}
                       type="button"
                       onClick={() => toggleCert(cert)}
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition ${
+                      className={`px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors ${
                         active
-                          ? 'bg-indigo-600 border-indigo-600 text-white'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8]'
+                          : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F3F5F8]'
                       }`}
                     >
                       {active ? '✓ ' : ''}
@@ -695,7 +699,7 @@ export const ProfileFormBody: React.FC<Props> = ({
                       key={cert}
                       type="button"
                       onClick={() => toggleCert(cert)}
-                      className="px-2.5 py-1 rounded-lg border bg-indigo-600 border-indigo-600 text-white text-[11px] font-medium cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg border bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8] text-[11.5px] font-medium cursor-pointer"
                     >
                       ✓ {cert} ×
                     </button>
@@ -711,13 +715,13 @@ export const ProfileFormBody: React.FC<Props> = ({
                       addCustomCert();
                     }
                   }}
-                  placeholder="还有其他证书？输入后点右侧添加（如：心理咨询师、特种设备作业证）"
-                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                  placeholder="输入其他证书名后回车或点添加（如：心理咨询师、特种设备作业证）"
+                  className="flex-1 h-8 rounded-lg border border-slate-200 bg-white px-3 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
                 />
                 <button
                   type="button"
                   onClick={addCustomCert}
-                  className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 font-semibold cursor-pointer"
+                  className="h-8 px-3 rounded-lg bg-[#F3F5F8] hover:bg-slate-200/80 text-[#0F172A] text-[12px] font-medium cursor-pointer"
                 >
                   添加
                 </button>
@@ -726,15 +730,15 @@ export const ProfileFormBody: React.FC<Props> = ({
 
             {/* 排除词 */}
             <div className="space-y-1.5">
-              <div className="font-semibold text-slate-700">不想看的岗位排除词（自动收进已过滤列表）</div>
+              <div className="font-medium text-[#334155] text-[12px]">不想看的岗位排除词</div>
               <input
                 value={excludeInput}
                 onChange={(e) => setExcludeInput(e.target.value)}
                 placeholder="用顿号隔开，例如：劳务派遣、辅警、护理"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                className="w-full h-8 rounded-lg border border-slate-200 bg-white px-3 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
               />
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-400">快捷点选：</span>
+                <span className="text-[11.5px] text-[#5B677A]">快捷点选：</span>
                 {COMMON_EXCLUDES.map((kw) => {
                   const active = excludeTokenSet.has(kw);
                   return (
@@ -742,10 +746,10 @@ export const ProfileFormBody: React.FC<Props> = ({
                       key={kw}
                       type="button"
                       onClick={() => toggleQuickExclude(kw)}
-                      className={`px-2 py-0.5 rounded-md border text-[11px] cursor-pointer ${
+                      className={`px-2 py-0.5 rounded-md border text-[11.5px] cursor-pointer transition-colors ${
                         active
-                          ? 'bg-rose-100 border-rose-300 text-rose-800 font-semibold'
-                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                          ? 'bg-rose-50 border-rose-200 text-rose-700 font-medium'
+                          : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F3F5F8]'
                       }`}
                     >
                       {active ? '✕ ' : '+ '}
@@ -760,14 +764,14 @@ export const ProfileFormBody: React.FC<Props> = ({
       </section>
 
       {/* 底部操作条 */}
-      <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+      <div className="pt-4 border-t border-slate-200/85 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           {showPauseAndReset && profile.enabled && (
             <button
               type="button"
               disabled={saving}
               onClick={() => void handleSubmit(false)}
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-medium cursor-pointer"
+              className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#F3F5F8] text-[#475569] text-[12px] font-medium cursor-pointer"
             >
               暂停条件筛选
             </button>
@@ -777,8 +781,7 @@ export const ProfileFormBody: React.FC<Props> = ({
               type="button"
               disabled={saving}
               onClick={() => void handleReset()}
-              className="px-2.5 py-2 rounded-xl hover:bg-slate-100 text-slate-500 text-xs flex items-center gap-1 cursor-pointer"
-              title="清空所有已填条件"
+              className="h-8 px-2.5 rounded-lg hover:bg-slate-100 text-[#5B677A] text-[12px] inline-flex items-center gap-1 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               清空重填
@@ -792,7 +795,7 @@ export const ProfileFormBody: React.FC<Props> = ({
               type="button"
               disabled={saving}
               onClick={secondaryAction.onClick}
-              className="px-4 py-2 rounded-xl text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+              className="h-9 px-4 rounded-lg text-[12.5px] text-[#475569] hover:bg-slate-100 font-medium cursor-pointer"
             >
               {secondaryAction.label}
             </button>
@@ -801,10 +804,10 @@ export const ProfileFormBody: React.FC<Props> = ({
             type="button"
             disabled={saving}
             onClick={() => void handleSubmit(true)}
-            className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
+            className="h-9 px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
           >
             <Save className="w-4 h-4" />
-            {submitLabel}
+            {saving ? '保存中...' : submitLabel}
           </button>
         </div>
       </div>

@@ -501,8 +501,12 @@ export interface UiPreferences {
   categories?: EmploymentCategory[];
   sortBy?: AnnouncementFilter['sortBy'];
   fitMode?: 'qualified' | 'all' | 'filtered';
+  refreshMode?: 'fast' | 'full';
   filterCollapsed?: boolean;
+  sidebarCollapsed?: boolean;
+  listPaneWidth?: number;
   windowBounds?: { x?: number; y?: number; width: number; height: number };
+  windowMaximized?: boolean;
   wechatChecked?: Record<string, { followed: boolean; lastCheckedAt?: string }>;
   customWechatItems?: WechatCheckItem[];
 }
@@ -619,6 +623,7 @@ export interface AnnouncementFilter {
   categories?: EmploymentCategory[];
   tab?: 'active' | 'urgent' | 'upcoming' | 'rolling' | 'needs_verify' | 'saved' | 'expired' | 'all';
   sortBy?: 'smart' | 'urgency' | 'newest' | 'headcount';
+  fitMode?: 'qualified' | 'all' | 'filtered';
   onlyUnread?: boolean;
   onlyTodayNew?: boolean;
   sessionMode?: 'main' | 'trial';
@@ -638,8 +643,10 @@ export interface DashboardStats {
   todayNewCount: number;
   unreadActiveCount?: number;
   bookmarkedCount: number;
+  savedTabCount?: number;
   appliedCount: number;
   trackedCount?: number;
+  activeTrackedCount?: number;
   savedPositionCount?: number;
   expiredCount: number;
   totalSources: number;
@@ -647,6 +654,11 @@ export interface DashboardStats {
   healthySources: number;
   warnSources?: number;
   errorSources?: number;
+  lastCrawlAt?: string | null;
+  lastCrawlMode?: 'fast' | 'full' | 'single' | null;
+  lastCrawlSuccessSources?: number | null;
+  lastCrawlTotalSources?: number | null;
+  lastCrawlNewFound?: number | null;
 }
 
 export interface GlobalFitStats {

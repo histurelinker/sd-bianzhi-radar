@@ -76,7 +76,23 @@ function appendBootstrapLog(userDataDir: string, message: string): void {
 
 if (hasSingleLock) {
   const shellAppPath = app.getAppPath();
-  const builtinAppVersion = app.getVersion();
+  const resolveBuiltinAppVersion = (): string => {
+    if (!app.isPackaged) {
+      try {
+        const pkgPath = path.join(shellAppPath, 'package.json');
+        if (fs.existsSync(pkgPath)) {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string };
+          if (pkg.version && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+            return pkg.version;
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    return app.getVersion();
+  };
+  const builtinAppVersion = resolveBuiltinAppVersion();
   const builtinRulesPath = resolveShellResourcePath('rules-bundle.json');
   const sqlWasmPath = resolveShellResourcePath('sql-wasm.wasm');
   const workerScriptPath = resolveShellResourcePath('workers', 'attachment-worker.mjs');

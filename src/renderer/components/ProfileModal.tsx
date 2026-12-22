@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MapPin, Sparkles, UserCheck, X } from 'lucide-react';
+import { MapPin, X } from 'lucide-react';
 import { CandidateProfile } from '@shared/types';
 import { SHANDONG_REGIONS } from '@shared/shandong-regions';
 import { ProfileFormBody } from './ProfileFormBody';
+import { BrandLogo } from './ui/BrandLogo';
 
 interface Props {
   open: boolean;
@@ -14,7 +15,7 @@ interface Props {
 }
 
 /**
- * 首次进入软件的个人条件 + 目标城市引导弹窗（保存后空库自动触发首轮极速抓取）
+ * 首次进入软件的个人条件 + 目标城市引导弹窗
  */
 export const ProfileModal: React.FC<Props> = ({
   open,
@@ -44,42 +45,43 @@ export const ProfileModal: React.FC<Props> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="定制个人报考条件"
+      className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onSkipOrClose();
       }}
     >
-      <div className="w-full max-w-2xl rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col max-h-[90vh] overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-gradient-to-r from-emerald-50/90 to-blue-50/80">
+      <div className="w-full max-w-2xl rounded-2xl bg-white shadow-modal border border-slate-200/90 flex flex-col max-h-[88vh] overflow-hidden animate-fade-in">
+        <div className="px-6 py-4 border-b border-slate-200/85 bg-[#FAFBFD] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs shrink-0">
-              <UserCheck className="w-5 h-5" />
-            </div>
+            <BrandLogo size={34} />
             <div>
-              <h2 className="text-base font-bold text-slate-900 flex items-center gap-1.5">
+              <h2 className="text-[15px] font-semibold text-[#0F172A]">
                 {isFirstTime ? '欢迎使用齐鲁编制雷达 · 30 秒定制你的考编雷达' : '填写我的报考条件'}
-                <Sparkles className="w-4 h-4 text-emerald-600" />
               </h2>
-              <p className="text-xs text-slate-600 mt-0.5">
-                挑好目标城市并填好学历、专业和年龄，软件只保留在你本机，帮亲友试算时也能一键切换。
+              <p className="text-[12px] text-[#5B677A] mt-0.5">
+                选定目标城市并填入学历专业，数据仅存本机，帮亲友查岗位可随时一键切换试算。
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onSkipOrClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:bg-white/80 hover:text-slate-700 cursor-pointer"
-            title="先跳过，稍后去「我的条件」里填"
+            className="p-1.5 rounded-lg text-[#5B677A] hover:bg-slate-200/70 hover:text-[#0F172A] cursor-pointer"
+            title="先跳过，稍后去「我的条件」填写"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {isFirstTime && (
-            <section className="rounded-xl bg-blue-50/70 border border-blue-200 p-3.5 space-y-2 text-xs">
-              <div className="font-bold text-blue-950 flex items-center gap-1.5">
-                <MapPin className="w-4 h-4 text-blue-600" />
-                先挑 1～3 个最想去的山东城市（点刷新时优先 20 秒出结果）
+            <section className="rounded-xl bg-[#F8F9FB] border border-slate-200/85 p-4 space-y-2.5 text-[12.5px]">
+              <div className="font-semibold text-[#0F172A] flex items-center gap-1.5">
+                <MapPin className="w-4 h-4 text-[#1D4ED8]" />
+                先挑 1～3 个最想去的山东地市（极速刷新优先 20 秒出结果）
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {SHANDONG_REGIONS.map((r) => {
@@ -89,12 +91,13 @@ export const ProfileModal: React.FC<Props> = ({
                       key={r.city}
                       type="button"
                       onClick={() => toggleCity(r.city)}
-                      className={`px-2.5 py-1 rounded-lg border font-medium transition cursor-pointer ${
+                      className={`h-7 px-2.5 rounded-lg border text-[12px] font-medium transition-colors cursor-pointer ${
                         active
-                          ? 'bg-blue-600 border-blue-600 text-white'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8] font-semibold'
+                          : 'bg-white border-slate-200 text-[#334155] hover:bg-[#F3F5F8]'
                       }`}
                     >
+                      {active ? '✓ ' : ''}
                       {r.city}
                     </button>
                   );

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -8,28 +9,58 @@ import {
   List,
 } from 'lucide-react';
 import { CalendarEventItem } from '@shared/types';
+import { CALENDAR_EVENT_TONE } from '../design/semantic';
+import { EmptyState } from './ui/EmptyState';
+import { PageHeader } from './ui/PageHeader';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { SemanticBadge } from './ui/SemanticBadge';
 
 interface Props {
+  refreshNonce: number;
   onOpenAnnouncement: (id: string) => void;
+  onJumpToBoard: () => void;
 }
-
-const EVENT_COLORS: Record<CalendarEventItem['eventType'], string> = {
-  reg_end: 'bg-rose-50 text-rose-800 border-rose-200',
-  pay_end: 'bg-amber-50 text-amber-800 border-amber-200',
-  admit_card: 'bg-indigo-50 text-indigo-800 border-indigo-200',
-  written_exam: 'bg-blue-50 text-blue-800 border-blue-200',
-  interview: 'bg-purple-50 text-purple-800 border-purple-200',
-};
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
 
-function formatYm(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+function toYmd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export const CalendarView: React.FC<Props> = ({ onOpenAnnouncement }) => {
+const SHORT_EVENT_PREFIX: Record<CalendarEventItem['eventType'], string> = {
+  reg_end: '报名',
+  pay_end: '缴费',
+  admit_card: '准考',
+  written_exam: '笔试',
+  interview: '面试',
+};
+
+function extractCompactUnit(title: string, city: string): string {
+  const cleaned = (title || '')
+    .replace(/^202\d年(?:度)?/, '')
+    .replace(/[“"『「][^”"』」]{2,14}[”"』」]/g, '')
+    .replace(/^关于/, '')
+    .replace(/(?:202\d年(?:度)?|下半年|上半年|公开招聘|校园招聘|招聘|选聘|引才|公告|简章).*$/, '')
+    .replace(/有限公司|集团有限公司|股份有限责任公司|股份有限公司/g, '')
+    .trim();
+  if (cleaned.length >= 2) return cleaned.slice(0, 7);
+  return city || '考务';
+}
+
+/**
+ * 商业级双栏考务日历（左 70% 精致月历网格 + 右 30% 当日/近期考务议程面板）：
+ * - 点击月历任意日期右侧即刻展示当日完整明细，彻底解决小格子里文字截断看不全的问题
+ * - 响应 refreshNonce，在详情抽屉改完笔试/缴费日期关闭后自动刷新并保留当前月份与选中日（P1-04）
+ */
+export const CalendarView: React.FC<Props> = ({
+  refreshNonce,
+  onOpenAnnouncement,
+  onJumpToBoard,
+}) => {
+  const todayYmd = useMemo(() => toYmd(new Date()), []);
   const [events, setEvents] = useState<CalendarEventItem[]>([]);
   const [viewMode, setViewMode] = useState<'month' | 'list'>('month');
+  const [selectedYmd, setSelectedYmd] = useState<string>(todayYmd);
   const [cursorDate, setCursorDate] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -37,7 +68,7 @@ export const CalendarView: React.FC<Props> = ({ onOpenAnnouncement }) => {
 
   useEffect(() => {
     void window.radarApi.getCalendarEvents().then(setEvents);
-  }, []);
+  }, [refreshNonce]);
 
   const conflictDays = useMemo(() => {
     const map = new Map<string, CalendarEventItem[]>();
@@ -65,7 +96,7 @@ export const CalendarView: React.FC<Props> = ({ onOpenAnnouncement }) => {
     const y = cursorDate.getFullYear();
     const m = cursorDate.getMonth();
     const first = new Date(y, m, 1);
-    const startOffset = (first.getDay() + 6) % 7; // 周一=0
+    const startOffset = (first.getDay() + 6) % 7;
     const daysInMonth = new Date(y, m + 1, 0).getDate();
     const cells: Array<{ ymd: string | null; day: number | null }> = [];
     for (let i = 0; i < startOffset; i++) cells.push({ ymd: null, day: null });
@@ -77,201 +108,309 @@ export const CalendarView: React.FC<Props> = ({ onOpenAnnouncement }) => {
     return cells;
   }, [cursorDate]);
 
-  const todayYmd = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+  const selectedDayEvents = useMemo(() => byDay.get(selectedYmd) || [], [byDay, selectedYmd]);
+  const upcomingEvents = useMemo(
+    () => events.filter((e) => e.dateYmd >= todayYmd).slice(0, 8),
+    [events, todayYmd]
+  );
 
   return (
-    <div className="max-w-6xl mx-auto p-6 space-y-5">
-      {/* 顶部横幅 */}
-      <div className="rounded-2xl bg-gradient-to-r from-indigo-600 to-blue-600 text-white p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-            <CalendarDays className="w-6 h-6" />
-          </div>
-          <div>
-            <h1 className="text-lg font-extrabold">报考日程日历</h1>
-            <p className="text-xs text-indigo-100 mt-0.5">
-              自动汇总你收藏与报考中的报名截止、缴费、打准考证与笔面试时间；若多场考试撞在同一天，会自动标红提醒！
-            </p>
-          </div>
-        </div>
+    <div className="flex-1 min-h-0 flex flex-col bg-[#F8F9FB] overflow-hidden">
+      <PageHeader
+        title="报考日程日历"
+        subtitle="自动汇总你收藏与报考中的报名截止、缴费、打印准考证及笔面试日期；多场考试撞期时自动标红预警。"
+        actions={
+          <SegmentedControl
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: 'month', label: '月历视图', icon: <CalendarDays className="w-3.5 h-3.5" /> },
+              { value: 'list', label: '时间轴', count: events.length, icon: <List className="w-3.5 h-3.5" /> },
+            ]}
+          />
+        }
+      />
 
-        <div className="inline-flex rounded-xl bg-white/15 p-1 text-xs font-bold">
-          <button
-            type="button"
-            onClick={() => setViewMode('month')}
-            className={`px-3 py-1.5 rounded-lg flex items-center gap-1 cursor-pointer ${
-              viewMode === 'month' ? 'bg-white text-indigo-700 shadow-xs' : 'text-white hover:bg-white/10'
-            }`}
-          >
-            <CalendarDays className="w-3.5 h-3.5" />
-            月历视图
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('list')}
-            className={`px-3 py-1.5 rounded-lg flex items-center gap-1 cursor-pointer ${
-              viewMode === 'list' ? 'bg-white text-indigo-700 shadow-xs' : 'text-white hover:bg-white/10'
-            }`}
-          >
-            <List className="w-3.5 h-3.5" />
-            时间轴 ({events.length})
-          </button>
-        </div>
-      </div>
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-6xl mx-auto p-6 space-y-5">
+          {/* 同日笔面试撞期预警 */}
+          {conflictDays.length > 0 && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200/90 p-4 space-y-1.5 text-[12.5px]">
+              <div className="font-semibold text-rose-800 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                发现 {conflictDays.length} 天存在笔试/面试撞期，请提前取舍
+              </div>
+              {conflictDays.map(([ymd, list]) => (
+                <div key={ymd} className="text-rose-900 pl-5 tabular-nums">
+                  <strong className="font-semibold mr-2">{ymd}：</strong>
+                  {list.map((e, i) => (
+                    <button
+                      key={e.id}
+                      type="button"
+                      onClick={() => onOpenAnnouncement(e.announcementId)}
+                      className="underline hover:text-rose-700 mr-1.5 cursor-pointer"
+                    >
+                      [{e.label}] {e.title.slice(0, 26)}
+                      {i < list.length - 1 ? ' / ' : ''}
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
 
-      {/* 笔试/面试同日撞期红警 */}
-      {conflictDays.length > 0 && (
-        <div className="rounded-2xl bg-rose-50 border border-rose-300 p-4 space-y-2 text-xs">
-          <div className="font-extrabold text-rose-800 flex items-center gap-1.5">
-            <AlertTriangle className="w-4 h-4 text-rose-600" />
-            发现 {conflictDays.length} 天存在笔试/面试撞期，请提前取舍！
-          </div>
-          {conflictDays.map(([ymd, list]) => (
-            <div key={ymd} className="text-rose-900">
-              <strong className="mr-2">{ymd}：</strong>
-              {list.map((e, i) => (
+          {events.length === 0 ? (
+            <EmptyState
+              icon={<Clock className="w-6 h-6" />}
+              title="当前日历还没有待办考务节点"
+              description="去「在报看板」收藏想报的公告，或在公告详情里补充缴费与笔试日期，这里会自动排好整月日程并在截止前通过托盘提醒。"
+              primaryAction={{
+                label: '去在报看板挑岗位',
+                onClick: onJumpToBoard,
+                trailingIcon: <ArrowRight className="w-3.5 h-3.5" />,
+              }}
+            />
+          ) : viewMode === 'month' ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              {/* 左 8 列：精致月历网格 */}
+              <div className="lg:col-span-8 rounded-xl bg-white border border-slate-200/85 overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <div className="px-5 py-3 border-b border-slate-200/80 flex items-center justify-between bg-[#FAFBFD]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() - 1, 1))
+                    }
+                    className="p-1.5 rounded-lg hover:bg-slate-200/70 text-[#334155] cursor-pointer"
+                    aria-label="上一月"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <div className="text-[14px] font-semibold text-[#0F172A] tabular-nums">
+                    {cursorDate.getFullYear()} 年 {cursorDate.getMonth() + 1} 月
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const now = new Date();
+                        setCursorDate(new Date(now.getFullYear(), now.getMonth(), 1));
+                        setSelectedYmd(todayYmd);
+                      }}
+                      className="h-7 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-[#F3F5F8] text-[12px] font-medium text-[#334155] cursor-pointer"
+                    >
+                      今天
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() + 1, 1))
+                      }
+                      className="p-1.5 rounded-lg hover:bg-slate-200/70 text-[#334155] cursor-pointer"
+                      aria-label="下一月"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-7 bg-[#F8F9FB] border-b border-slate-200/80 text-center text-[11.5px] font-semibold text-[#5B677A] py-2">
+                  {WEEKDAYS.map((w) => (
+                    <div key={w}>周{w}</div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-7 divide-x divide-y divide-slate-200/70">
+                  {calendarCells.map((cell, idx) => {
+                    const dayEvents = cell.ymd ? byDay.get(cell.ymd) || [] : [];
+                    const isToday = cell.ymd === todayYmd;
+                    const isSelected = cell.ymd === selectedYmd;
+                    const hasConf = dayEvents.some((e) => e.hasConflict);
+                    return (
+                      <div
+                        key={idx}
+                        role={cell.ymd ? 'button' : undefined}
+                        tabIndex={cell.ymd ? 0 : undefined}
+                        aria-label={cell.ymd ? `${cell.ymd}（${dayEvents.length} 项考务）` : undefined}
+                        onClick={() => {
+                          if (cell.ymd) setSelectedYmd(cell.ymd);
+                        }}
+                        onKeyDown={(e) => {
+                          if (cell.ymd && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setSelectedYmd(cell.ymd);
+                          }
+                        }}
+                        className={`min-h-[96px] p-1.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 ${
+                          !cell.ymd
+                            ? 'bg-[#FAFBFD]/80'
+                            : isSelected
+                            ? 'bg-[#EEF3FF]/75 cursor-pointer'
+                            : 'bg-white hover:bg-[#F8F9FB] cursor-pointer'
+                        }`}
+                      >
+                        {cell.day !== null && (
+                          <div className="flex items-center justify-between mb-1">
+                            <span
+                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[12px] font-semibold tabular-nums ${
+                                isToday
+                                  ? 'bg-[#1D4ED8] text-white'
+                                  : isSelected
+                                  ? 'text-[#1D4ED8]'
+                                  : 'text-[#334155]'
+                              }`}
+                            >
+                              {cell.day}
+                            </span>
+                            {hasConf && (
+                              <span className="px-1 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">
+                                撞期
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <div className="space-y-1">
+                          {dayEvents.slice(0, 2).map((ev) => {
+                            const tone = CALENDAR_EVENT_TONE[ev.eventType];
+                            return (
+                              <button
+                                key={ev.id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (cell.ymd) setSelectedYmd(cell.ymd);
+                                  onOpenAnnouncement(ev.announcementId);
+                                }}
+                                className={`w-full text-left px-1.5 py-[2px] rounded border text-[10.5px] leading-tight truncate cursor-pointer ${
+                                  ev.hasConflict
+                                    ? 'bg-rose-100 border-rose-300 text-rose-900 font-semibold'
+                                    : tone.pillClass
+                                }`}
+                                title={`${ev.label} · ${ev.dateTime} · ${ev.title}`}
+                              >
+                                {SHORT_EVENT_PREFIX[ev.eventType]}·{extractCompactUnit(ev.title, ev.city)}
+                              </button>
+                            );
+                          })}
+                          {dayEvents.length > 2 && (
+                            <div className="text-[10.5px] text-[#5B677A] pl-1 tabular-nums">
+                              +{dayEvents.length - 2} 项
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 右 4 列：当日详情 + 近期议程侧栏 */}
+              <div className="lg:col-span-4 space-y-4">
+                <div className="rounded-xl bg-white border border-slate-200/85 p-4 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                  <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                    <div className="text-[13.5px] font-semibold text-[#0F172A] tabular-nums">
+                      {selectedYmd} 日程
+                    </div>
+                    <span className="text-[11.5px] text-[#5B677A] tabular-nums">
+                      {selectedDayEvents.length} 项
+                    </span>
+                  </div>
+                  {selectedDayEvents.length === 0 ? (
+                    <div className="py-6 text-center text-[12px] text-[#5B677A]">
+                      该日暂无考务安排，点击月历中标有事件的日期查看明细。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {selectedDayEvents.map((ev) => (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          onClick={() => onOpenAnnouncement(ev.announcementId)}
+                          className="w-full text-left rounded-lg border border-slate-200/80 hover:border-[#1D4ED8]/40 bg-[#FAFBFD] hover:bg-[#EEF3FF]/40 p-3 space-y-1 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <SemanticBadge tone={CALENDAR_EVENT_TONE[ev.eventType]} text={ev.label} />
+                            <span className="text-[11.5px] font-mono text-[#5B677A] tabular-nums">
+                              {ev.dateTime.slice(11, 16) || '全天'}
+                            </span>
+                          </div>
+                          <div className="text-[12.5px] font-semibold text-[#0F172A] leading-snug">
+                            {ev.title}
+                          </div>
+                          <div className="text-[11.5px] text-[#5B677A]">
+                            {ev.city} · {ev.isManual ? '手动维护' : '自动识别'}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-white border border-slate-200/85 p-4 space-y-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                  <div className="text-[13px] font-semibold text-[#0F172A]">即将到来</div>
+                  {upcomingEvents.length === 0 ? (
+                    <div className="text-[12px] text-[#5B677A] py-2">暂无待到来的日程</div>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {upcomingEvents.map((ev) => (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedYmd(ev.dateYmd);
+                            onOpenAnnouncement(ev.announcementId);
+                          }}
+                          className="w-full text-left py-2 hover:text-[#1D4ED8] transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span className={`font-medium ${CALENDAR_EVENT_TONE[ev.eventType].textClass}`}>
+                                {ev.label} · {ev.city}
+                              </span>
+                              {ev.hasConflict && (
+                                <span className="px-1 py-[0.5px] rounded bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">
+                                  撞期
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-[#5B677A] font-mono tabular-nums shrink-0">{ev.dateYmd}</span>
+                          </div>
+                          <div className="text-[12.5px] text-[#0F172A] truncate mt-0.5">{ev.title}</div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              {events.map((ev) => (
                 <button
-                  key={e.id}
+                  key={ev.id}
                   type="button"
-                  onClick={() => onOpenAnnouncement(e.announcementId)}
-                  className="underline hover:text-rose-700 mr-2 cursor-pointer"
+                  onClick={() => onOpenAnnouncement(ev.announcementId)}
+                  className={`w-full text-left px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[#FAFBFD] transition-colors cursor-pointer ${
+                    ev.hasConflict ? 'bg-rose-50/45' : ''
+                  }`}
                 >
-                  [{e.label}] {e.title.slice(0, 24)}
-                  {i < list.length - 1 ? ' / ' : ''}
+                  <div className="flex items-center gap-3 min-w-0">
+                    <SemanticBadge tone={CALENDAR_EVENT_TONE[ev.eventType]} text={ev.label} />
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-[#0F172A] truncate">{ev.title}</div>
+                      <div className="text-[12px] text-[#5B677A] mt-0.5">
+                        {ev.city} · {ev.isManual ? '手动维护' : '自动识别'}
+                        {ev.hasConflict ? ' · 当日多场考试撞期' : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[13px] font-semibold font-mono text-[#0F172A] tabular-nums shrink-0">
+                    {ev.dateTime}
+                  </div>
                 </button>
               ))}
             </div>
-          ))}
+          )}
         </div>
-      )}
-
-      {events.length === 0 ? (
-        <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-12 text-center space-y-2">
-          <Clock className="w-8 h-8 text-slate-300 mx-auto" />
-          <div className="text-sm font-bold text-slate-700">当前日历还没有待办考务节点</div>
-          <p className="text-xs text-slate-500">
-            去「在报看板」收藏几篇想报的公告，或在详情页补充缴费/笔试时间，这里会自动排好整月日程并在电脑右下角按时提醒你。
-          </p>
-        </div>
-      ) : viewMode === 'month' ? (
-        <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-xs">
-          <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-            <button
-              type="button"
-              onClick={() => setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() - 1, 1))}
-              className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-700 cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <div className="text-sm font-extrabold text-slate-900">
-              {cursorDate.getFullYear()} 年 {cursorDate.getMonth() + 1} 月
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCursorDate(new Date(new Date().getFullYear(), new Date().getMonth(), 1))}
-                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
-              >
-                回本月
-              </button>
-              <button
-                type="button"
-                onClick={() => setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() + 1, 1))}
-                className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-700 cursor-pointer"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-7 bg-slate-50 border-b border-slate-200 text-center text-xs font-bold text-slate-500 py-2">
-            {WEEKDAYS.map((w) => (
-              <div key={w}>周{w}</div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-7 divide-x divide-y divide-slate-100">
-            {calendarCells.map((cell, idx) => {
-              const dayEvents = cell.ymd ? byDay.get(cell.ymd) || [] : [];
-              const isToday = cell.ymd === todayYmd;
-              return (
-                <div
-                  key={idx}
-                  className={`min-h-[104px] p-1.5 text-[11px] ${
-                    cell.ymd ? 'bg-white' : 'bg-slate-50/50'
-                  }`}
-                >
-                  {cell.day !== null && (
-                    <div className="flex items-center justify-between mb-1">
-                      <span
-                        className={`w-6 h-6 rounded-full flex items-center justify-center font-bold ${
-                          isToday ? 'bg-blue-600 text-white' : 'text-slate-700'
-                        }`}
-                      >
-                        {cell.day}
-                      </span>
-                      {dayEvents.some((e) => e.hasConflict) && (
-                        <span className="text-[10px] font-bold text-rose-600">撞期!</span>
-                      )}
-                    </div>
-                  )}
-                  <div className="space-y-1">
-                    {dayEvents.slice(0, 3).map((ev) => (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        onClick={() => onOpenAnnouncement(ev.announcementId)}
-                        className={`w-full text-left px-1.5 py-0.5 rounded border text-[10px] leading-tight truncate cursor-pointer ${
-                          ev.hasConflict
-                            ? 'bg-rose-100 border-rose-400 text-rose-900 font-bold'
-                            : EVENT_COLORS[ev.eventType]
-                        }`}
-                        title={`${ev.label} · ${ev.dateTime} · ${ev.title}`}
-                      >
-                        {ev.label}·{ev.city}
-                      </button>
-                    ))}
-                    {dayEvents.length > 3 && (
-                      <div className="text-[10px] text-slate-400 pl-1">+{dayEvents.length - 3} 项</div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {events.map((ev) => (
-            <button
-              key={ev.id}
-              type="button"
-              onClick={() => onOpenAnnouncement(ev.announcementId)}
-              className={`w-full text-left rounded-2xl bg-white border p-4 flex flex-wrap items-center justify-between gap-3 hover:border-blue-300 transition cursor-pointer ${
-                ev.hasConflict ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <span className={`px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${EVENT_COLORS[ev.eventType]}`}>
-                  {ev.label}
-                </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-bold text-slate-900 truncate">{ev.title}</div>
-                  <div className="text-xs text-slate-500 mt-0.5">
-                    {ev.city} {ev.isManual ? '· 手动维护' : '· 自动识别'}
-                    {ev.hasConflict ? ' · ⚠ 当日多场考试撞期' : ''}
-                  </div>
-                </div>
-              </div>
-              <div className="text-sm font-extrabold font-mono text-slate-800 shrink-0">
-                {ev.dateTime}
-              </div>
-            </button>
-          ))}
-        </div>
-      )}
-      <div className="text-[11px] text-slate-400 text-right">
-        当前月份：{formatYm(cursorDate)} ｜ 共汇总 {events.length} 个考务日程节点
       </div>
     </div>
   );

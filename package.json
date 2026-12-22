@@ -1,13 +1,16 @@
 {
   "name": "sd-bianzhi-radar",
   "productName": "齐鲁编制雷达",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "全山东在报公务员、事业编、控制总量备案制、人才引进及央国企招聘公告单机雷达（支持规则库、轻量代码包与底座三层热更新）",
   "main": "dist-electron/main/index.js",
   "author": "histurelinker",
   "license": "MIT",
   "scripts": {
     "dev": "vite",
+    "typecheck:renderer": "tsc --noEmit",
+    "typecheck:electron": "tsc -p tsconfig.electron.json --noEmit",
+    "typecheck": "npm run typecheck:renderer && npm run typecheck:electron",
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run build:renderer && npm run build:electron",

@@ -106,9 +106,15 @@ export interface RadarBridgeApi {
   startEnrich: (limit?: number) => Promise<EnrichProgress>;
   cancelEnrich: () => Promise<EnrichProgress>;
   getEnrichProgress: () => Promise<EnrichProgress>;
-  enrichSingle: (id: string) => Promise<Announcement | null>;
+  enrichSingle: (
+    id: string,
+    opts?: { sessionMode?: SessionMode; trialProfileId?: string }
+  ) => Promise<Announcement | null>;
   probeLocalOcr: (forceReprobe?: boolean) => Promise<OcrCapabilityInfo>;
-  runLocalOcr: (announcementId: string) => Promise<{
+  runLocalOcr: (
+    announcementId: string,
+    opts?: { sessionMode?: SessionMode; trialProfileId?: string }
+  ) => Promise<{
     ok: boolean;
     ocrText: string;
     capability: OcrCapabilityInfo;
@@ -220,9 +226,9 @@ const api: RadarBridgeApi = {
   startEnrich: (limit) => ipcRenderer.invoke('enrich:start', limit),
   cancelEnrich: () => ipcRenderer.invoke('enrich:cancel'),
   getEnrichProgress: () => ipcRenderer.invoke('enrich:progress'),
-  enrichSingle: (id) => ipcRenderer.invoke('enrich:single', id),
+  enrichSingle: (id, opts) => ipcRenderer.invoke('enrich:single', id, opts),
   probeLocalOcr: (forceReprobe = false) => ipcRenderer.invoke('ocr:probe', forceReprobe),
-  runLocalOcr: (announcementId) => ipcRenderer.invoke('ocr:run', announcementId),
+  runLocalOcr: (announcementId, opts) => ipcRenderer.invoke('ocr:run', announcementId, opts),
   reviewWithAI: (id, opts) => ipcRenderer.invoke('ai:review-eligibility', id, opts),
   testAiConnection: (params) => ipcRenderer.invoke('ai:test-connection', params),
 
