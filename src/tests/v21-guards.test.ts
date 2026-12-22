@@ -11,6 +11,7 @@ import {
   sanitizeAnnouncementForTrial,
 } from '../main/storage/db';
 import { RulesManager } from '../main/rules-manager';
+import { RollingLogger } from '../main/logger';
 import { DEFAULT_CANDIDATE_PROFILE } from '../shared/matcher';
 import { Announcement, CandidateProfile } from '../shared/types';
 
@@ -278,6 +279,20 @@ test('v2.1 最近更新时间回退 source_health、保存巡检元数据与默�
     assert.equal(db.getSettings().uiPreferences?.refreshMode, 'full');
   } finally {
     await db.flushAndCloseAsync();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2.1 RollingLogger 安全序列化普通对象不输出 [object Object]', () => {
+  const dir = makeTempDir('qilu-v21-logger-');
+  try {
+    const logger = new RollingLogger(dir, 'test.log');
+    logger.error('renderer.gone', { reason: 'killed', exitCode: 1 });
+    const lines = logger.readTailLines(5);
+    assert.equal(lines.length, 1);
+    assert.ok(!lines[0].includes('[object Object]'));
+    assert.ok(lines[0].includes('"reason":"killed"'));
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

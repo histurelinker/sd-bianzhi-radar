@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   Clock,
-  FileSpreadsheet,
   Loader2,
   RefreshCw,
   Search,
@@ -233,10 +232,6 @@ export const AppTitleBar: React.FC<Props> = ({
     crawlProgress.running && crawlProgress.totalSources > 0
       ? Math.min(100, Math.round((crawlProgress.completedSources / crawlProgress.totalSources) * 100))
       : 0;
-  const enrichPct =
-    enrichProgress.running && enrichProgress.total > 0
-      ? Math.min(100, Math.round((enrichProgress.completed / enrichProgress.total) * 100))
-      : 0;
 
   const lastUpdate = formatLastUpdate(lastCrawlAt, nowMs);
   const lastModeText =
@@ -272,7 +267,7 @@ export const AppTitleBar: React.FC<Props> = ({
 
   return (
     <header
-      className="h-10 bg-[#F3F5F8] border-b border-slate-200/85 flex items-center justify-between gap-3 pl-3 shrink-0 z-40 app-drag relative"
+      className="h-[40px] bg-[#F3F5F8] border-b border-slate-200/85 flex items-center justify-between gap-3 pl-3 shrink-0 z-40 app-drag relative"
       style={{ paddingRight: `${inset.rightPadding}px` }}
     >
       {/* 左侧品牌标识 */}
@@ -341,8 +336,8 @@ export const AppTitleBar: React.FC<Props> = ({
           </button>
         )}
 
-        {/* 上次更新时间轻提示（空闲时展示，悬浮看完整精确时间与巡检统计） */}
-        {!crawlProgress.running && !enrichProgress.running && (
+        {/* 上次更新时间轻提示（非主动抓取时始终可见，后台拆表不再遮盖刷新入口） */}
+        {!crawlProgress.running && (
           <button
             type="button"
             onClick={() => setRefreshMenuOpen((v) => !v)}
@@ -377,20 +372,6 @@ export const AppTitleBar: React.FC<Props> = ({
             >
               <Square className="w-2.5 h-2.5 fill-current" />
               停止
-            </button>
-          </div>
-        ) : enrichProgress.running ? (
-          <div className="h-7 pl-2.5 pr-1 rounded-lg bg-white border border-emerald-200 flex items-center gap-2 text-[12px] shadow-2xs">
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 animate-pulse shrink-0" />
-            <span className="text-[#0F172A] font-medium tabular-nums">
-              拆表 {enrichProgress.completed}/{enrichProgress.total} ({enrichPct}%)
-            </span>
-            <button
-              type="button"
-              onClick={onCancelEnrich}
-              className="h-5 px-1.5 rounded bg-slate-100 hover:bg-slate-200 text-[#475569] text-[11px] font-medium cursor-pointer"
-            >
-              暂停
             </button>
           </div>
         ) : (
@@ -433,7 +414,6 @@ export const AppTitleBar: React.FC<Props> = ({
       {/* Portal 挂载至 document.body，彻底脱离无边框 app-drag 容器，保证高 DPI 100% 稳定点击 */}
       {refreshMenuOpen &&
         !crawlProgress.running &&
-        !enrichProgress.running &&
         createPortal(
           <div
             ref={menuPortalRef}
@@ -546,16 +526,26 @@ export const AppTitleBar: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 setRefreshMenuOpen(false);
-                onStartEnrich();
+                if (enrichProgress.running) onCancelEnrich();
+                else onStartEnrich();
               }}
               className="w-full text-left px-3.5 py-2 hover:bg-[#F3F5F8] cursor-pointer transition-colors border-t border-slate-100"
             >
-              <div className="text-[12.5px] font-semibold text-[#0F172A] flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                后台自动拆解岗位表
+              <div className="text-[12.5px] font-semibold text-[#0F172A] flex items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                  {enrichProgress.running ? '暂停后台拆解岗位表' : '后台自动拆解岗位表'}
+                </span>
+                {enrichProgress.running && (
+                  <span className="px-1.5 py-[1px] rounded bg-emerald-50 text-emerald-700 text-[10.5px] font-medium tabular-nums">
+                    {enrichProgress.completed}/{enrichProgress.total}
+                  </span>
+                )}
               </div>
               <div className="text-[11.5px] text-[#5B677A] mt-0.5 pl-5">
-                批量解析未拆开的 Excel / Word / PDF
+                {enrichProgress.running
+                  ? '正在静默解析附件，直接点上方刷新也会自动暂停它'
+                  : '批量解析未拆开的 Excel / Word / PDF'}
               </div>
             </button>
           </div>,

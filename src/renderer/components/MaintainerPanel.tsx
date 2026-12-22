@@ -418,15 +418,15 @@ export const MaintainerPanel: React.FC<Props> = ({
           {/* 监控源列表 */}
           <div className="rounded-xl border border-slate-200/85 bg-white overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12.5px]">
+              <table className="w-full table-fixed text-left text-[12.5px]">
                 <thead className="bg-[#F3F5F8] border-b border-slate-200/85 text-[#475569] font-semibold">
                   <tr>
-                    <th className="px-4 py-2.5 w-16">启用</th>
-                    <th className="px-4 py-2.5">站点名称与网址</th>
-                    <th className="px-4 py-2.5">地区 / 层级</th>
-                    <th className="px-4 py-2.5">适配器</th>
-                    <th className="px-4 py-2.5">健康状态</th>
-                    <th className="px-4 py-2.5 text-right">操作</th>
+                    <th className="px-3 py-2.5 w-[60px]">启用</th>
+                    <th className="px-3 py-2.5 w-[34%]">站点名称与网址</th>
+                    <th className="px-3 py-2.5 w-[17%]">地区 / 层级</th>
+                    <th className="px-3 py-2.5 w-[13%]">适配器</th>
+                    <th className="px-3 py-2.5 w-[24%]">健康状态</th>
+                    <th className="px-3 py-2.5 w-[108px] text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/70">
@@ -441,9 +441,17 @@ export const MaintainerPanel: React.FC<Props> = ({
                         : st === 'error'
                         ? 'bg-rose-50 text-rose-700 border-rose-200'
                         : 'bg-slate-100 text-[#5B677A] border-slate-200';
+                    const statusText =
+                      st === 'ok'
+                        ? `正常 · ${h?.foundCount}条 (${h?.latencyMs}ms)`
+                        : st === 'warn'
+                        ? `连通 · 0条 (${h?.latencyMs}ms)`
+                        : st === 'error'
+                        ? `异常 · ${h?.errorMessage || '超时'}`
+                        : '未检测';
                     return (
                       <tr key={s.id} className="hover:bg-[#FAFBFD] transition-colors">
-                        <td className="px-4 py-2.5">
+                        <td className="px-3 py-2.5">
                           <Switch
                             size="sm"
                             checked={s.enabled}
@@ -451,26 +459,32 @@ export const MaintainerPanel: React.FC<Props> = ({
                             ariaLabel={`启用 ${s.name}`}
                           />
                         </td>
-                        <td className="px-4 py-2.5 max-w-sm">
-                          <div className="font-medium text-[#0F172A] truncate">{s.name}</div>
-                          <div className="text-[11.5px] text-[#5B677A] truncate font-mono">{s.url}</div>
+                        <td className="px-3 py-2.5">
+                          <div className="font-medium text-[#0F172A] truncate" title={s.name}>
+                            {s.name}
+                          </div>
+                          <div className="text-[11.5px] text-[#5B677A] truncate font-mono" title={s.url}>
+                            {s.url}
+                          </div>
                         </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap text-[#475569]">
+                        <td className="px-3 py-2.5 truncate text-[#475569]" title={`${s.city}${s.county ? `·${s.county}` : ''} / ${LAYER_LABELS[s.layer] || s.layer}`}>
                           {s.city}
                           {s.county ? `·${s.county}` : ''} / {LAYER_LABELS[s.layer] || s.layer}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-[11.5px] text-[#5B677A]">{s.adapter}</td>
-                        <td className="px-4 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className={`inline-block px-2 py-0.5 rounded-md border text-[11.5px] tabular-nums ${badgeClass}`}>
-                              {st === 'ok' && `正常 · ${h?.foundCount}条 (${h?.latencyMs}ms)`}
-                              {st === 'warn' && `连通 · 0条 (${h?.latencyMs}ms)`}
-                              {st === 'error' && `异常 · ${h?.errorMessage || '超时'}`}
-                              {st === 'idle' && '未检测'}
+                        <td className="px-3 py-2.5 font-mono text-[11.5px] text-[#5B677A] truncate" title={s.adapter}>
+                          {s.adapter}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span
+                              title={statusText}
+                              className={`inline-block max-w-full truncate px-2 py-0.5 rounded-md border text-[11.5px] tabular-nums ${badgeClass}`}
+                            >
+                              {statusText}
                             </span>
                             {(h?.consecutiveFailures || 0) >= 3 && (
                               <span
-                                className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-medium tabular-nums ${
+                                className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-medium tabular-nums shrink-0 ${
                                   (h?.consecutiveFailures || 0) >= 5
                                     ? 'bg-rose-100 text-rose-700'
                                     : 'bg-amber-100 text-amber-800'
@@ -481,7 +495,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                             )}
                           </div>
                         </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-0.5">
                           <button
                             type="button"
                             onClick={() => void onTestSingle(s.id)}
@@ -526,7 +540,7 @@ export const MaintainerPanel: React.FC<Props> = ({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
+          className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
         >
           <div className="w-full max-w-md rounded-2xl bg-white p-5 space-y-4 shadow-modal border border-slate-200/90">
             <h3 className="text-[15px] font-semibold text-[#0F172A]">

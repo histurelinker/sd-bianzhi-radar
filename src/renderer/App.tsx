@@ -699,6 +699,7 @@ export default function App() {
 
   const handleSwitchToMain = useCallback(() => {
     void noteStore.flushAll();
+    setLoadingList(true);
     setSessionMode('main');
     setActiveTrialId(null);
     setSelectedId(null);
@@ -707,9 +708,10 @@ export default function App() {
   }, [noteStore, showToast]);
 
   const handleSwitchToTrial = useCallback(
-    (presetId: string) => {
+    (presetId: string, labelOverride?: string) => {
       void noteStore.flushAll();
       const p = trialPresets.find((t) => t.id === presetId);
+      setLoadingList(true);
       setSessionMode('trial');
       setActiveTrialId(presetId);
       setTrialFilters({ ...DEFAULT_BOARD_FILTERS });
@@ -718,7 +720,7 @@ export default function App() {
       if (activeView === 'tracker' || activeView === 'calendar' || activeView === 'mine') {
         setActiveView('board');
       }
-      showToast(`已进入亲友试算模式：${p?.label || '临时档案'}`);
+      showToast(`已进入亲友试算模式：${labelOverride || p?.label || '亲友档案'}`);
     },
     [noteStore, trialPresets, activeView, showToast]
   );
@@ -902,6 +904,7 @@ export default function App() {
     <AnnouncementDetailPane
       mode={layout.detailMode}
       announcementId={selectedId}
+      refreshNonce={refreshNonce}
       profile={effectiveProfile}
       sessionMode={sessionMode}
       activeTrialId={activeTrialId}
@@ -1116,7 +1119,9 @@ export default function App() {
               items={bundle?.wechatDirectory || []}
               favoriteCities={settings.favoriteCities}
               uiPrefs={settings.uiPreferences}
+              sessionMode={sessionMode}
               onSaveUiPrefs={persistUiPrefs}
+              onTrialBlocked={(msg) => showToast(msg)}
             />
           )}
 

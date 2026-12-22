@@ -239,7 +239,7 @@ export const SettingsModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="软件设置"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
+      className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -522,6 +522,17 @@ export const SettingsModal: React.FC<Props> = ({
                     ariaLabel="开启 AI 复核助手"
                   />
                 </div>
+
+                {!form.aiEnabled && (
+                  <div className="rounded-xl bg-[#FAFBFD] border border-slate-200/85 p-4 space-y-2.5 text-[12px] text-[#475569]">
+                    <div className="font-semibold text-[#0F172A]">不开启也能 100% 免费使用全部核心功能</div>
+                    <ul className="space-y-1.5 list-disc pl-4 leading-relaxed">
+                      <li>全省 290 个官方站点抓取、教育部专业大类匹配、岗位表自动拆解和本机免费识图均离线运行，无需任何接口密钥。</li>
+                      <li>仅在遇到措辞特别复杂的公告（如特殊加分、定向条件或长篇补充说明）时，可按需开启本开关，在公告详情页一键请大模型辅助复核。</li>
+                      <li>支持 DeepSeek、通义千问、智谱、豆包、Kimi 等平台，你的访问密钥仅使用 Windows 系统安全库加密保存在本机。</li>
+                    </ul>
+                  </div>
+                )}
 
                 {form.aiEnabled && (
                   <div className="space-y-3.5 rounded-xl bg-[#FAFBFD] border border-slate-200/85 p-4">

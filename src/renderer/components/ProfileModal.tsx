@@ -48,7 +48,7 @@ export const ProfileModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="定制个人报考条件"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
+      className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onSkipOrClose();
       }}

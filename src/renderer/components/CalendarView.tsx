@@ -27,6 +27,26 @@ function toYmd(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+const SHORT_EVENT_PREFIX: Record<CalendarEventItem['eventType'], string> = {
+  reg_end: '报名',
+  pay_end: '缴费',
+  admit_card: '准考',
+  written_exam: '笔试',
+  interview: '面试',
+};
+
+function extractCompactUnit(title: string, city: string): string {
+  const cleaned = (title || '')
+    .replace(/^202\d年(?:度)?/, '')
+    .replace(/[“"『「][^”"』」]{2,14}[”"』」]/g, '')
+    .replace(/^关于/, '')
+    .replace(/(?:202\d年(?:度)?|下半年|上半年|公开招聘|校园招聘|招聘|选聘|引才|公告|简章).*$/, '')
+    .replace(/有限公司|集团有限公司|股份有限责任公司|股份有限公司/g, '')
+    .trim();
+  if (cleaned.length >= 2) return cleaned.slice(0, 7);
+  return city || '考务';
+}
+
 /**
  * 商业级双栏考务日历（左 70% 精致月历网格 + 右 30% 当日/近期考务议程面板）：
  * - 点击月历任意日期右侧即刻展示当日完整明细，彻底解决小格子里文字截断看不全的问题
@@ -143,7 +163,7 @@ export const CalendarView: React.FC<Props> = ({
             <EmptyState
               icon={<Clock className="w-6 h-6" />}
               title="当前日历还没有待办考务节点"
-              description="去「在报看板」收藏想报的公告，或在公告详情里补充缴费/笔试时间，这里会自动排好整月日程并在截止前通过系统托盘按时提醒你。"
+              description="去「在报看板」收藏想报的公告，或在公告详情里补充缴费与笔试日期，这里会自动排好整月日程并在截止前通过托盘提醒。"
               primaryAction={{
                 label: '去在报看板挑岗位',
                 onClick: onJumpToBoard,
@@ -208,10 +228,19 @@ export const CalendarView: React.FC<Props> = ({
                     return (
                       <div
                         key={idx}
+                        role={cell.ymd ? 'button' : undefined}
+                        tabIndex={cell.ymd ? 0 : undefined}
+                        aria-label={cell.ymd ? `${cell.ymd}（${dayEvents.length} 项考务）` : undefined}
                         onClick={() => {
                           if (cell.ymd) setSelectedYmd(cell.ymd);
                         }}
-                        className={`min-h-[96px] p-1.5 text-[11.5px] transition-colors ${
+                        onKeyDown={(e) => {
+                          if (cell.ymd && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setSelectedYmd(cell.ymd);
+                          }
+                        }}
+                        className={`min-h-[96px] p-1.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 ${
                           !cell.ymd
                             ? 'bg-[#FAFBFD]/80'
                             : isSelected
@@ -258,7 +287,7 @@ export const CalendarView: React.FC<Props> = ({
                                 }`}
                                 title={`${ev.label} · ${ev.dateTime} · ${ev.title}`}
                               >
-                                {ev.label}·{ev.city}
+                                {SHORT_EVENT_PREFIX[ev.eventType]}·{extractCompactUnit(ev.title, ev.city)}
                               </button>
                             );
                           })}
@@ -333,10 +362,17 @@ export const CalendarView: React.FC<Props> = ({
                           className="w-full text-left py-2 hover:text-[#1D4ED8] transition-colors cursor-pointer"
                         >
                           <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                            <span className={`font-medium ${CALENDAR_EVENT_TONE[ev.eventType].textClass}`}>
-                              {ev.label} · {ev.city}
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span className={`font-medium ${CALENDAR_EVENT_TONE[ev.eventType].textClass}`}>
+                                {ev.label} · {ev.city}
+                              </span>
+                              {ev.hasConflict && (
+                                <span className="px-1 py-[0.5px] rounded bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">
+                                  撞期
+                                </span>
+                              )}
                             </span>
-                            <span className="text-[#5B677A] font-mono tabular-nums">{ev.dateYmd}</span>
+                            <span className="text-[#5B677A] font-mono tabular-nums shrink-0">{ev.dateYmd}</span>
                           </div>
                           <div className="text-[12.5px] text-[#0F172A] truncate mt-0.5">{ev.title}</div>
                         </button>

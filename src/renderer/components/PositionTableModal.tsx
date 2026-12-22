@@ -45,6 +45,7 @@ export const PositionTableModal: React.FC<Props> = ({
   const [sortBy, setSortBy] = useState<'fit' | 'headcount' | 'row'>('fit');
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
 
   const isTrial = sessionMode === 'trial';
 
@@ -117,12 +118,12 @@ export const PositionTableModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="完整岗位明细表"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
+      className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[94vw] h-[90vh] rounded-2xl bg-white shadow-modal border border-slate-200/90 flex flex-col overflow-hidden animate-fade-in">
+      <div className="w-full max-w-[94vw] h-full max-h-[calc(100vh-72px)] rounded-2xl bg-white shadow-modal border border-slate-200/90 flex flex-col overflow-hidden animate-fade-in">
         {/* 顶栏 */}
         <div className="px-6 py-4 border-b border-slate-200/85 flex items-center justify-between gap-4 bg-[#FAFBFD]">
           <div className="min-w-0">
@@ -217,16 +218,16 @@ export const PositionTableModal: React.FC<Props> = ({
           <table className="w-full text-left border-collapse text-[12.5px] min-w-[1120px]">
             <thead className="sticky top-0 bg-[#F3F5F8] text-[#475569] font-semibold z-10 border-b border-slate-200/90">
               <tr>
-                <th className="py-2.5 px-3 w-[76px]">操作</th>
-                <th className="py-2.5 px-3 w-[52px] text-center">行号</th>
-                <th className="py-2.5 px-3 w-[112px]">资格结论</th>
-                <th className="py-2.5 px-3 w-[190px]">招聘单位</th>
-                <th className="py-2.5 px-3 w-[170px]">岗位名称 / 代码</th>
-                <th className="py-2.5 px-2 w-[62px] text-center">人数</th>
-                <th className="py-2.5 px-3 w-[124px]">学历 / 学位</th>
-                <th className="py-2.5 px-3 min-w-[230px]">专业要求</th>
-                <th className="py-2.5 px-3 w-[96px]">年龄</th>
-                <th className="py-2.5 px-3 min-w-[220px]">其他条件与判断依据</th>
+                <th className="py-2.5 px-3 w-[72px]">操作</th>
+                <th className="py-2.5 px-2 w-[48px] text-center">行号</th>
+                <th className="py-2.5 px-3 w-[104px]">资格结论</th>
+                <th className="py-2.5 px-3 w-[180px]">招聘单位</th>
+                <th className="py-2.5 px-3 w-[160px]">岗位名称 / 代码</th>
+                <th className="py-2.5 px-2 w-[56px] text-center">人数</th>
+                <th className="py-2.5 px-3 w-[112px]">学历 / 学位</th>
+                <th className="py-2.5 px-3 min-w-[280px]">专业要求</th>
+                <th className="py-2.5 px-2 w-[78px]">年龄</th>
+                <th className="py-2.5 px-3 min-w-[180px]">其他条件与判断依据</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/70">
@@ -293,12 +294,64 @@ export const PositionTableModal: React.FC<Props> = ({
                       <div>{p.education || '-'}</div>
                       {p.degree && <div className="text-[11.5px] text-[#5B677A] mt-0.5">{p.degree}</div>}
                     </td>
-                    <td className="py-2.5 px-3 text-[#0F172A] leading-relaxed">{p.major || '-'}</td>
-                    <td className="py-2.5 px-3 text-[#475569] tabular-nums">{p.age || '-'}</td>
+                    <td className="py-2.5 px-3 text-[#0F172A] leading-relaxed">
+                      {(() => {
+                        const rowKey = `${pKey}-${i}`;
+                        const isExp = expandedRows.has(rowKey);
+                        const majorTxt = p.major || '-';
+                        const isLong = majorTxt.length > 110;
+                        return (
+                          <div>
+                            <div className={!isExp && isLong ? 'line-clamp-3' : ''}>{majorTxt}</div>
+                            {isLong && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedRows((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(rowKey)) next.delete(rowKey);
+                                    else next.add(rowKey);
+                                    return next;
+                                  })
+                                }
+                                className="text-[11.5px] text-[#1D4ED8] hover:underline font-medium mt-1 cursor-pointer"
+                              >
+                                {isExp ? '收起' : '展开全文'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </td>
+                    <td className="py-2.5 px-2 text-[#475569] tabular-nums">{p.age || '-'}</td>
                     <td className="py-2.5 px-3 space-y-1">
-                      <div className="text-[#475569] leading-relaxed">
-                        {[p.gradStatus, p.political, p.workExp, p.gender, p.other].filter(Boolean).join('；') || '-'}
-                      </div>
+                      {(() => {
+                        const rowKey = `${pKey}-${i}-other`;
+                        const isExp = expandedRows.has(rowKey);
+                        const otherTxt = [p.gradStatus, p.political, p.workExp, p.gender, p.other].filter(Boolean).join('；') || '-';
+                        const isLong = otherTxt.length > 100;
+                        return (
+                          <div className="text-[#475569] leading-relaxed">
+                            <div className={!isExp && isLong ? 'line-clamp-3' : ''}>{otherTxt}</div>
+                            {isLong && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedRows((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(rowKey)) next.delete(rowKey);
+                                    else next.add(rowKey);
+                                    return next;
+                                  })
+                                }
+                                className="text-[11.5px] text-[#1D4ED8] hover:underline font-medium mt-0.5 cursor-pointer"
+                              >
+                                {isExp ? '收起' : '展开全文'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {r.softReminders && r.softReminders.length > 0 && (
                         <div className="text-[11.5px] text-amber-800 font-medium flex items-start gap-1">
                           <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />

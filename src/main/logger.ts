@@ -61,7 +61,18 @@ export class RollingLogger {
     if (tag === 'uncaughtException' || tag === 'unhandledRejection') {
       this.uncaughtCount += 1;
     }
-    const msg = detail instanceof Error ? detail.stack || detail.message : String(detail);
+    let msg = '';
+    if (detail instanceof Error) {
+      msg = detail.stack || detail.message;
+    } else if (typeof detail === 'object' && detail !== null) {
+      try {
+        msg = JSON.stringify(detail);
+      } catch {
+        msg = String(detail);
+      }
+    } else {
+      msg = String(detail);
+    }
     // 脱敏常见 API Key / Bearer Token 防止意外写入日志
     const sanitized = msg
       .replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1***REDACTED***')

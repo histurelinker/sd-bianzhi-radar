@@ -9,7 +9,7 @@ interface Props {
   presets: TrialProfilePreset[];
   activeTrialId: string | null;
   onClose: () => void;
-  onSelectPreset: (id: string) => void;
+  onSelectPreset: (id: string, label?: string) => void;
   onSavePreset: (preset: { id?: string; label: string; profile: CandidateProfile }) => Promise<TrialProfilePreset>;
   onDeletePreset: (id: string) => Promise<void>;
 }
@@ -52,7 +52,7 @@ export const TrialProfileModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="亲友临时试算管理"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
+      className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -136,7 +136,7 @@ export const TrialProfileModal: React.FC<Props> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              onSelectPreset(p.id);
+                              onSelectPreset(p.id, p.label);
                               onClose();
                             }}
                             className="h-7 px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
@@ -199,7 +199,7 @@ export const TrialProfileModal: React.FC<Props> = ({
                     profile: { ...nextProfile, enabled: true },
                   });
                   setEditingId(null);
-                  onSelectPreset(saved.id);
+                  onSelectPreset(saved.id, saved.label);
                   onClose();
                 }}
               />

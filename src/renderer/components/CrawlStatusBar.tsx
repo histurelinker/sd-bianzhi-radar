@@ -12,7 +12,7 @@ interface Props {
  * 顶部纤细进度细线 + 轻量状态提示条（避免粗暴大蓝条挤压主界面，仍保留完整实时反馈）
  */
 export const CrawlStatusBar: React.FC<Props> = React.memo(
-  ({ crawlProgress, enrichProgress }) => {
+  ({ crawlProgress, enrichProgress, onCancelEnrich }) => {
     if (!crawlProgress.running && !enrichProgress.running) return null;
 
     if (crawlProgress.running) {
@@ -73,11 +73,20 @@ export const CrawlStatusBar: React.FC<Props> = React.memo(
               <span className="text-[#5B677A] truncate">{enrichProgress.currentTitle}</span>
             )}
           </div>
-          {enrichProgress.parsedPositions > 0 && (
-            <span className="text-emerald-700 font-medium tabular-nums shrink-0">
-              已拆出 {enrichProgress.parsedPositions} 岗
-            </span>
-          )}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {enrichProgress.parsedPositions > 0 && (
+              <span className="text-emerald-700 font-medium tabular-nums">
+                已拆出 {enrichProgress.parsedPositions} 岗
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onCancelEnrich}
+              className="h-5 px-2 rounded bg-white hover:bg-emerald-100/70 border border-emerald-200/90 text-emerald-800 text-[11px] font-medium cursor-pointer transition-colors"
+            >
+              暂停拆表
+            </button>
+          </div>
         </div>
       </div>
     );

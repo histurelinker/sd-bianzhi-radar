@@ -35,10 +35,13 @@ const STAGE_GROUPS: Array<{ title: string; stages: ApplicationStage[] }> = [
   { title: '已结束 / 已放弃', stages: ['rejected', 'dropped'] },
 ];
 
-const ALL_STAGE_OPTIONS = (Object.keys(STAGE_TONE) as ApplicationStage[]).map((k) => ({
-  value: k,
-  label: STAGE_TONE[k].label,
-}));
+const ALL_STAGE_OPTIONS: Array<{ value: string; label: string }> = [
+  ...(Object.keys(STAGE_TONE) as ApplicationStage[]).map((k) => ({
+    value: k,
+    label: STAGE_TONE[k].label,
+  })),
+  { value: '__clear__', label: '移除报考进度' },
+];
 
 export const MyTrackerView: React.FC<Props> = ({
   refreshNonce,
@@ -81,7 +84,8 @@ export const MyTrackerView: React.FC<Props> = ({
     return { waitPay, active, plan, savedPos: savedPositions.length };
   }, [trackers, savedPositions]);
 
-  const handleChangeStage = async (annId: string, nextStage: ApplicationStage) => {
+  const handleChangeStage = async (annId: string, nextVal: string) => {
+    const nextStage: ApplicationStage | null = nextVal === '__clear__' ? null : (nextVal as ApplicationStage);
     await window.radarApi.upsertTracker(annId, { stage: nextStage }, 'main');
     await loadAll();
     onDataChanged();
@@ -220,9 +224,9 @@ export const MyTrackerView: React.FC<Props> = ({
                                 <SelectMenu
                                   size="xs"
                                   value={tr.stage}
-                                  onChange={(v) => void handleChangeStage(tr.announcementId, v as ApplicationStage)}
+                                  onChange={(v) => void handleChangeStage(tr.announcementId, v)}
                                   options={ALL_STAGE_OPTIONS}
-                                  className="w-36"
+                                  className="w-44"
                                   align="right"
                                 />
                                 <button

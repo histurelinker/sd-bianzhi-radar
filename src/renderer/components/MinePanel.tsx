@@ -119,21 +119,32 @@ export const MinePanel: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => onJumpToBoard('qualified')}
-                className="w-full text-left rounded-lg bg-[#FAFBFD] hover:bg-[#EEF3FF]/60 border border-slate-200/75 px-3.5 py-2.5 flex items-center justify-between transition-colors cursor-pointer"
+                className="w-full text-left rounded-lg bg-[#FAFBFD] hover:bg-[#EEF3FF]/60 border border-slate-200/75 px-3.5 py-3 space-y-2 transition-colors cursor-pointer"
               >
-                <div>
-                  <div className="text-[12px] text-[#5B677A] flex items-center gap-1.5">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="text-[#334155] font-medium flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>可报 / 待核原文</span>
-                  </div>
-                  <div className="text-[11px] text-[#5B677A] mt-0.5 tabular-nums">
-                    {active ? `已自动过滤 ${filteredTotal} 条不符` : '保存右侧条件后生效'}
-                  </div>
+                    <span>当前可重点关注</span>
+                  </span>
+                  <span className="text-[11px] text-[#5B677A] tabular-nums">
+                    {active ? `已滤除 ${filteredTotal} 条不符` : '保存条件后生效'}
+                  </span>
                 </div>
-                <div className="text-[18px] font-semibold tabular-nums">
-                  <span className="text-emerald-700">{active ? matchedTotal : '-'}</span>
-                  <span className="text-slate-300 mx-1 text-[13px]">/</span>
-                  <span className="text-amber-700 text-[15px]">{active ? pendingCount : '-'}</span>
+                <div className="grid grid-cols-2 gap-2 pt-0.5">
+                  <div className="rounded-md bg-white border border-emerald-200/70 px-2.5 py-1.5">
+                    <div className="text-[11px] text-[#5B677A]">明确可报</div>
+                    <div className="text-[17px] font-semibold text-emerald-700 tabular-nums mt-0.5">
+                      {active ? matchedTotal : '-'}
+                      {active && <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">条</span>}
+                    </div>
+                  </div>
+                  <div className="rounded-md bg-white border border-amber-200/70 px-2.5 py-1.5">
+                    <div className="text-[11px] text-[#5B677A]">待核原文</div>
+                    <div className="text-[17px] font-semibold text-amber-700 tabular-nums mt-0.5">
+                      {active ? pendingCount : '-'}
+                      {active && <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">条</span>}
+                    </div>
+                  </div>
                 </div>
               </button>
 
@@ -158,13 +169,18 @@ export const MinePanel: React.FC<Props> = ({
                   className="text-left rounded-lg bg-[#FAFBFD] hover:bg-[#EEF3FF]/60 border border-slate-200/75 p-3 transition-colors cursor-pointer"
                 >
                   <div className="text-[11.5px] text-[#5B677A] flex items-center justify-between">
-                    <span>报考 / 星标</span>
+                    <span>报考 / 星标岗</span>
                     <ClipboardList className="w-3.5 h-3.5 text-[#1D4ED8]" />
                   </div>
-                  <div className="text-[18px] font-semibold text-[#0F172A] mt-1 tabular-nums">
-                    {stats?.activeTrackedCount ?? stats?.trackedCount ?? 0}
-                    <span className="text-slate-300 mx-0.5 text-[13px]">/</span>
-                    <span className="text-[15px] text-[#1D4ED8]">{stats?.savedPositionCount ?? 0}</span>
+                  <div className="text-[13px] font-semibold text-[#0F172A] mt-1.5 tabular-nums flex items-baseline gap-2">
+                    <span>
+                      {stats?.activeTrackedCount ?? stats?.trackedCount ?? 0}
+                      <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">公告</span>
+                    </span>
+                    <span className="text-[#1D4ED8]">
+                      {stats?.savedPositionCount ?? 0}
+                      <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">岗</span>
+                    </span>
                   </div>
                 </button>
               </div>

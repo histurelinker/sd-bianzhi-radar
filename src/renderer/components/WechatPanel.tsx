@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Plus, Search, Trash2 } from 'lucide-react';
-import { UiPreferences, WechatCheckItem } from '@shared/types';
+import { SessionMode, UiPreferences, WechatCheckItem } from '@shared/types';
+import { formatDateYmd } from '@shared/constants';
 import { ALL_CITIES } from '@shared/shandong-regions';
 import { PageHeader } from './ui/PageHeader';
 import { SelectMenu } from './ui/SelectMenu';
@@ -10,14 +11,18 @@ interface Props {
   items: WechatCheckItem[];
   favoriteCities: string[];
   uiPrefs?: UiPreferences;
+  sessionMode?: SessionMode;
   onSaveUiPrefs: (patch: Partial<UiPreferences>) => void;
+  onTrialBlocked?: (msg: string) => void;
 }
 
 export const WechatPanel: React.FC<Props> = ({
   items,
   favoriteCities,
   uiPrefs,
+  sessionMode = 'main',
   onSaveUiPrefs,
+  onTrialBlocked,
 }) => {
   const [city, setCity] = useState('');
   const [kw, setKw] = useState('');
@@ -64,7 +69,11 @@ export const WechatPanel: React.FC<Props> = ({
     setCopiedId(item.id);
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => setCopiedId(null), 1800);
-    const today = new Date().toISOString().slice(0, 10);
+    if (sessionMode === 'trial') {
+      onTrialBlocked?.('已复制公众号名（当前在亲友试算模式，不改动本人查漏记录）');
+      return;
+    }
+    const today = formatDateYmd(new Date());
     onSaveUiPrefs({
       wechatChecked: {
         ...checkedMap,
@@ -74,19 +83,27 @@ export const WechatPanel: React.FC<Props> = ({
   };
 
   const setFollowed = (id: string, nextVal: boolean) => {
+    if (sessionMode === 'trial') {
+      onTrialBlocked?.('亲友试算模式下不修改本人公众号关注记录，点左下角切回「本人档案」即可修改');
+      return;
+    }
     const cur = checkedMap[id];
     onSaveUiPrefs({
       wechatChecked: {
         ...checkedMap,
         [id]: {
           followed: nextVal,
-          lastCheckedAt: cur?.lastCheckedAt || new Date().toISOString().slice(0, 10),
+          lastCheckedAt: cur?.lastCheckedAt || formatDateYmd(new Date()),
         },
       },
     });
   };
 
   const handleAddCustom = () => {
+    if (sessionMode === 'trial') {
+      onTrialBlocked?.('亲友试算模式下不可修改本人自定义公众号列表，请先切回「本人档案」');
+      return;
+    }
     if (!newName.trim()) return;
     const nextItem: WechatCheckItem = {
       id: `custom-wx-${Date.now()}`,
@@ -103,6 +120,10 @@ export const WechatPanel: React.FC<Props> = ({
   };
 
   const removeCustom = (id: string) => {
+    if (sessionMode === 'trial') {
+      onTrialBlocked?.('亲友试算模式下不可删除本人自定义公众号，请先切回「本人档案」');
+      return;
+    }
     onSaveUiPrefs({ customWechatItems: customItems.filter((c) => c.id !== id) });
   };
 

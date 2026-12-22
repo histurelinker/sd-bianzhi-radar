@@ -32,6 +32,7 @@ import {
   CandidateProfile,
   EligibilityStatus,
   ExamSchedule,
+  PositionMatchResult,
   PositionRow,
   SessionMode,
 } from '@shared/types';
@@ -53,6 +54,7 @@ import { DetailSkeleton } from './ui/Skeleton';
 interface Props {
   mode: 'inline' | 'drawer';
   announcementId: string | null;
+  refreshNonce?: number;
   profile: CandidateProfile;
   sessionMode: SessionMode;
   activeTrialId: string | null;
@@ -91,6 +93,64 @@ const STAGE_ORDER: ApplicationStage[] = [
   'dropped',
 ];
 
+function splitDateAndTime(raw?: string | null): { date: string; time: string } {
+  const s = (raw || '').trim();
+  if (!s) return { date: '', time: '' };
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/);
+  if (!m) return { date: '', time: '' };
+  return { date: m[1], time: m[2] || '' };
+}
+
+function combineDateAndTime(date: string, time: string): string {
+  const d = date.trim();
+  if (!d) return '';
+  const t = time.trim();
+  return t ? `${d} ${t}` : d;
+}
+
+const ScheduleDateField: React.FC<{
+  label: string;
+  value?: string | null;
+  withTime?: boolean;
+  onChange: (next: string) => void;
+}> = ({ label, value, withTime = false, onChange }) => {
+  const { date, time } = splitDateAndTime(value);
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-1">
+        <label className="text-[#5B677A]">{label}</label>
+        {value && (
+          <button
+            type="button"
+            onClick={() => onChange('')}
+            className="text-[11px] text-[#5B677A] hover:text-rose-600 cursor-pointer"
+          >
+            清空
+          </button>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <input
+          type="date"
+          value={date}
+          onChange={(e) => onChange(combineDateAndTime(e.target.value, withTime ? time : ''))}
+          className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-[#0F172A] tabular-nums focus:outline-none focus:border-[#1D4ED8]"
+        />
+        {withTime && (
+          <input
+            type="time"
+            value={time}
+            disabled={!date}
+            onChange={(e) => onChange(combineDateAndTime(date, e.target.value))}
+            title={date ? '可选填具体截止/开考时分' : '请先选择日期'}
+            className="w-[92px] h-8 rounded-lg border border-slate-200 bg-white disabled:bg-slate-50 disabled:text-slate-400 px-2 text-[12px] text-[#0F172A] tabular-nums focus:outline-none focus:border-[#1D4ED8]"
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+
 /**
  * 商业级公告详情与结构化岗位工作区（同时承担宽屏常驻右栏 inline + 窄屏/跨页抽屉 drawer）：
  * - P0-02：彻底移除加载自动写已读副作用，严格绑定请求序号与当前 announcementId 防快切串写
@@ -100,6 +160,7 @@ const STAGE_ORDER: ApplicationStage[] = [
 export const AnnouncementDetailPane: React.FC<Props> = ({
   mode,
   announcementId,
+  refreshNonce = 0,
   profile,
   sessionMode,
   activeTrialId,
@@ -140,6 +201,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
 
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [expandedPosKeys, setExpandedPosKeys] = useState<Set<string>>(() => new Set());
 
   const detailReqSeqRef = useRef(0);
   const activeAnnIdRef = useRef<string | null>(announcementId);
@@ -158,6 +220,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
     setAiError('');
     setOcrMessage('');
     setLoadError('');
+    setExpandedPosKeys(new Set());
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [announcementId, initialSearchKeyword]);
 
@@ -215,13 +278,54 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       });
   }, [announcementId, sessionMode, activeTrialId]);
 
+  // 静默同步：当左栏收藏/进度或后台拆表更新数据时，无闪烁刷新当前已打开的公告详情
+  const prevRefreshNonceRef = useRef(refreshNonce);
+  useEffect(() => {
+    if (refreshNonce === prevRefreshNonceRef.current) return;
+    prevRefreshNonceRef.current = refreshNonce;
+    if (!announcementId) return;
+    const seq = ++detailReqSeqRef.current;
+    window.radarApi
+      .getAnnouncementDetail(announcementId, {
+        sessionMode,
+        trialProfileId: activeTrialId || undefined,
+      })
+      .then((detail) => {
+        if (seq !== detailReqSeqRef.current || !detail) return;
+        setItem(detail);
+        if (detail.aiReview) setAiResult(detail.aiReview);
+      })
+      .catch(() => {
+        // ignore background silent sync error
+      });
+  }, [refreshNonce, announcementId, sessionMode, activeTrialId]);
+
   const evalRes = useMemo(() => {
     if (!item) return null;
     return evaluateAnnouncementFit(item, profile);
   }, [item, profile]);
 
+  const profileConfigured = useMemo(() => hasConfiguredProfile(profile), [profile]);
+
+  // 未填个人条件（或试算档案未设专业学历）时，自动回退展示全部原始岗位行，绝不出现“共 23 岗但全部 0”
+  const displayPositionResults = useMemo<PositionMatchResult[]>(() => {
+    if (evalRes && evalRes.positionResults.length > 0) return evalRes.positionResults;
+    const raw = item?.positions || [];
+    if (raw.length === 0) return [];
+    return raw.map((position) => ({
+      position,
+      fit: 'maybe',
+      eligibilityStatus: 'unset',
+      displayTier: 'pending',
+      passReasons: [],
+      uncertainReasons: [],
+      failReasons: [],
+      softReminders: [],
+    }));
+  }, [evalRes, item]);
+
   const posCounts = useMemo(() => {
-    const rows = evalRes?.positionResults || [];
+    const rows = displayPositionResults;
     let confirmed = 0;
     let likely = 0;
     let manual = 0;
@@ -234,16 +338,15 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       else if (es === 'low_fit' || es === 'ineligible') excluded++;
     }
     return { total: rows.length, confirmed, likely, manual, excluded };
-  }, [evalRes]);
+  }, [displayPositionResults]);
 
   const filteredPreviewRows = useMemo(() => {
-    if (!evalRes) return [];
     const tokens = posSearch
       .trim()
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean);
-    return evalRes.positionResults.filter((r) => {
+    return displayPositionResults.filter((r) => {
       const es: EligibilityStatus = r.eligibilityStatus || 'unset';
       if (posEligTab === 'confirmed_eligible' && es !== 'confirmed_eligible') return false;
       if (posEligTab === 'likely_eligible_check' && es !== 'likely_eligible_check') return false;
@@ -255,7 +358,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       }
       return true;
     });
-  }, [evalRes, posSearch, posEligTab]);
+  }, [displayPositionResults, posSearch, posEligTab]);
 
   if (mode === 'drawer' && !announcementId) return null;
 
@@ -771,43 +874,29 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                     <div className="font-semibold text-[#0F172A]">
                       手动录入或修正考务节点（自动同步至「报考日历」并开启桌面提醒）
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="text-[#5B677A] block mb-1">缴费截止（如 2026-05-12 17:00）</label>
-                        <input
-                          value={schedDraft.payEndAt || ''}
-                          onChange={(e) => setSchedDraft({ ...schedDraft, payEndAt: e.target.value })}
-                          placeholder="YYYY-MM-DD HH:mm"
-                          className="w-full h-8 rounded-lg border border-slate-200 px-2.5 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[#5B677A] block mb-1">打印准考证日（如 2026-05-20）</label>
-                        <input
-                          value={schedDraft.admitCardStartAt || ''}
-                          onChange={(e) => setSchedDraft({ ...schedDraft, admitCardStartAt: e.target.value })}
-                          placeholder="YYYY-MM-DD"
-                          className="w-full h-8 rounded-lg border border-slate-200 px-2.5 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[#5B677A] block mb-1">笔试时间（如 2026-05-24 09:00）</label>
-                        <input
-                          value={schedDraft.writtenExamAt || ''}
-                          onChange={(e) => setSchedDraft({ ...schedDraft, writtenExamAt: e.target.value })}
-                          placeholder="YYYY-MM-DD HH:mm"
-                          className="w-full h-8 rounded-lg border border-slate-200 px-2.5 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[#5B677A] block mb-1">面试时间（如 2026-06-15）</label>
-                        <input
-                          value={schedDraft.interviewAt || ''}
-                          onChange={(e) => setSchedDraft({ ...schedDraft, interviewAt: e.target.value })}
-                          placeholder="YYYY-MM-DD"
-                          className="w-full h-8 rounded-lg border border-slate-200 px-2.5 text-[12px] focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <ScheduleDateField
+                        label="缴费截止（日期 + 可选时分）"
+                        value={schedDraft.payEndAt}
+                        withTime
+                        onChange={(v) => setSchedDraft({ ...schedDraft, payEndAt: v })}
+                      />
+                      <ScheduleDateField
+                        label="打印准考证日"
+                        value={schedDraft.admitCardStartAt}
+                        onChange={(v) => setSchedDraft({ ...schedDraft, admitCardStartAt: v })}
+                      />
+                      <ScheduleDateField
+                        label="笔试时间（日期 + 可选时分）"
+                        value={schedDraft.writtenExamAt}
+                        withTime
+                        onChange={(v) => setSchedDraft({ ...schedDraft, writtenExamAt: v })}
+                      />
+                      <ScheduleDateField
+                        label="面试日期"
+                        value={schedDraft.interviewAt}
+                        onChange={(v) => setSchedDraft({ ...schedDraft, interviewAt: v })}
+                      />
                       <div className="sm:col-span-2">
                         <label className="text-[#5B677A] block mb-1">报名账号提示（仅写提示，请勿存银行卡）</label>
                         <input
@@ -877,20 +966,26 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
 
               {(item.positions?.length || 0) > 0 ? (
                 <>
-                  {/* 岗位表过滤条（按真实 eligibilityStatus 分档 P1-08） */}
+                  {/* 岗位表过滤条（按真实 eligibilityStatus 分档 P1-08；未配条件时仅展示原始岗位数提示） */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <SegmentedControl
-                      size="xs"
-                      value={posEligTab}
-                      onChange={setPosEligTab}
-                      options={[
-                        { value: 'all', label: '全部', count: posCounts.total },
-                        { value: 'confirmed_eligible', label: '高度匹配', count: posCounts.confirmed, accent: 'emerald' },
-                        { value: 'likely_eligible_check', label: '需自查', count: posCounts.likely, accent: 'amber' },
-                        { value: 'needs_manual_review', label: '核原文', count: posCounts.manual },
-                        { value: 'excluded', label: '偏低/不符', count: posCounts.excluded, accent: 'rose' },
-                      ]}
-                    />
+                    {profileConfigured ? (
+                      <SegmentedControl
+                        size="xs"
+                        value={posEligTab}
+                        onChange={setPosEligTab}
+                        options={[
+                          { value: 'all', label: '全部', count: posCounts.total },
+                          { value: 'confirmed_eligible', label: '高度匹配', count: posCounts.confirmed, accent: 'emerald' },
+                          { value: 'likely_eligible_check', label: '需自查', count: posCounts.likely, accent: 'amber' },
+                          { value: 'needs_manual_review', label: '核原文', count: posCounts.manual },
+                          { value: 'excluded', label: '偏低/不符', count: posCounts.excluded, accent: 'rose' },
+                        ]}
+                      />
+                    ) : (
+                      <div className="text-[12px] text-[#5B677A] bg-[#F3F5F8] px-2.5 py-1 rounded-lg tabular-nums">
+                        展示全部 {posCounts.total} 个原始岗位（填写学历与专业后自动按资格分档）
+                      </div>
+                    )}
 
                     <div className="relative w-full sm:w-56">
                       <Search className="w-3.5 h-3.5 text-[#5B677A] absolute left-2.5 top-2 pointer-events-none" />
@@ -993,32 +1088,57 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                               </div>
                             </div>
 
-                            {/* 岗卡下行：舒展可读的门槛与专业要求 */}
-                            <div className="pl-7 space-y-1 text-[12px] leading-relaxed">
-                              {p.major && (
-                                <div className="text-[#0F172A]">
-                                  <span className="text-[#5B677A] mr-1.5">专业要求：</span>
-                                  <span>{p.major}</span>
+                            {/* 岗卡下行：舒展可读的门槛与专业要求（超长国企职责默认折叠至 3 行可点击展开） */}
+                            {(() => {
+                              const rowExpandKey = `${pKey}-${idx}`;
+                              const isExpanded = expandedPosKeys.has(rowExpandKey);
+                              const majorLong = (p.major || '').length > 130;
+                              const specsLong = extraSpecs.length > 130;
+                              const hasLongText = majorLong || specsLong;
+                              return (
+                                <div className="pl-7 space-y-1 text-[12px] leading-relaxed">
+                                  {p.major && (
+                                    <div className={`text-[#0F172A] ${!isExpanded && majorLong ? 'line-clamp-3' : ''}`}>
+                                      <span className="text-[#5B677A] mr-1.5">专业要求：</span>
+                                      <span>{p.major}</span>
+                                    </div>
+                                  )}
+                                  {extraSpecs && (
+                                    <div className={`text-[#475569] ${!isExpanded && specsLong ? 'line-clamp-3' : ''}`}>
+                                      <span className="text-[#5B677A] mr-1.5">门槛条件：</span>
+                                      <span>{extraSpecs}</span>
+                                    </div>
+                                  )}
+                                  {hasLongText && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedPosKeys((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(rowExpandKey)) next.delete(rowExpandKey);
+                                          else next.add(rowExpandKey);
+                                          return next;
+                                        })
+                                      }
+                                      className="text-[11.5px] text-[#1D4ED8] hover:underline font-medium cursor-pointer"
+                                    >
+                                      {isExpanded ? '收起详情' : '展开全部条件'}
+                                    </button>
+                                  )}
+                                  {r.softReminders && r.softReminders.length > 0 && (
+                                    <div className="text-amber-800 flex items-start gap-1 pt-0.5">
+                                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                                      <span>需自查：{r.softReminders.map((s) => s.label).join('；')}</span>
+                                    </div>
+                                  )}
+                                  {r.failReasons.length > 0 && (
+                                    <div className="text-rose-700 pt-0.5">
+                                      ✕ 不符原因：{r.failReasons.join('；')}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                              {extraSpecs && (
-                                <div className="text-[#475569]">
-                                  <span className="text-[#5B677A] mr-1.5">门槛条件：</span>
-                                  <span>{extraSpecs}</span>
-                                </div>
-                              )}
-                              {r.softReminders && r.softReminders.length > 0 && (
-                                <div className="text-amber-800 flex items-start gap-1 pt-0.5">
-                                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                                  <span>需自查：{r.softReminders.map((s) => s.label).join('；')}</span>
-                                </div>
-                              )}
-                              {r.failReasons.length > 0 && (
-                                <div className="text-rose-700 pt-0.5">
-                                  ✕ 不符原因：{r.failReasons.join('；')}
-                                </div>
-                              )}
-                            </div>
+                              );
+                            })()}
                           </div>
                         );
                       })}
@@ -1226,7 +1346,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
         </section>
       ) : (
         <div
-          className="fixed inset-0 z-40 bg-[#0F172A]/30 backdrop-blur-[1px] flex justify-end"
+          className="fixed inset-x-0 top-[40px] bottom-0 z-40 bg-[#0F172A]/30 backdrop-blur-[1px] flex justify-end"
           onClick={(e) => {
             if (e.target === e.currentTarget) onClose();
           }}
@@ -1238,12 +1358,12 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       )}
 
       {/* 大屏全量岗位表（按需挂载，关闭时不跑任何过滤计算 P1-06） */}
-      {tableModalOpen && item && evalRes && (
+      {tableModalOpen && item && displayPositionResults.length > 0 && (
         <div data-detail-overlay="true">
           <PositionTableModal
             open={tableModalOpen}
             announcement={item}
-            positionResults={evalRes.positionResults}
+            positionResults={displayPositionResults}
             savedPositionKeys={savedPositionKeys}
             sessionMode={sessionMode}
             initialKeyword={posSearch}
@@ -1264,7 +1384,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       {lightboxUrl && (
         <div
           data-detail-overlay="true"
-          className="fixed inset-0 z-50 bg-[#0F172A]/88 flex flex-col"
+          className="fixed inset-x-0 top-[40px] bottom-0 z-50 bg-[#0F172A]/88 flex flex-col"
           onClick={(e) => {
             if (e.target === e.currentTarget) setLightboxUrl(null);
           }}
