@@ -1046,7 +1046,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
     // 后台岗位表自动拆解、本地免费 OCR 与 AI 复核
     ipcMain.handle('enrich:start', async (_, limit?: number) => {
-      void crawler.enrichPendingAnnouncements({ limit: limit ?? 150 });
+      void crawler.enrichPendingAnnouncements({ limit: limit ?? 150 }).catch((err) => logger.error('enrich.run', err));
       return crawler.getEnrichProgress();
     });
     ipcMain.handle('enrich:cancel', () => {
@@ -1117,7 +1117,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     ipcMain.handle(
       'crawl:start',
       async (_, opts: { mode: 'full' | 'fast' | 'single'; singleSourceId?: string; onlyCity?: string; ignoreBackoff?: boolean }) => {
-        void crawler.run(opts);
+        void crawler.run(opts).catch((err) => logger.error('crawl.run', err));
         return crawler.getProgress();
       }
     );

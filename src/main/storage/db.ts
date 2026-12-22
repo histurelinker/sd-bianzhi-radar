@@ -2479,6 +2479,18 @@ export class RadarDatabase {
     const warnSources = healthRows.filter((h) => h.status === 'warn').length;
     const errorSources = healthRows.filter((h) => h.status === 'error').length;
 
+    let latestHealthRunAt: string | null = null;
+    for (const h of healthRows) {
+      if (h.lastRunAt && (!latestHealthRunAt || h.lastRunAt > latestHealthRunAt)) {
+        latestHealthRunAt = h.lastRunAt;
+      }
+    }
+    const lastMeta = this.getLastCrawlMeta();
+    const lastCrawlAt =
+      lastMeta?.finishedAt && (!latestHealthRunAt || lastMeta.finishedAt >= latestHealthRunAt)
+        ? lastMeta.finishedAt
+        : latestHealthRunAt;
+
     return {
       totalActive: urgentCount + openCount + upcomingCount + rollingCount + needsVerifyCount,
       urgentCount,
@@ -2500,7 +2512,60 @@ export class RadarDatabase {
       healthySources,
       warnSources,
       errorSources,
+      lastCrawlAt,
+      lastCrawlMode: lastMeta?.mode ?? null,
+      lastCrawlSuccessSources: lastMeta?.successSources ?? null,
+      lastCrawlTotalSources: lastMeta?.totalSources ?? null,
+      lastCrawlNewFound: lastMeta?.newFound ?? null,
     };
+  }
+
+  // ===================== 最近一次刷新记录 =====================
+
+  getLastCrawlMeta(): {
+    finishedAt: string;
+    mode: 'fast' | 'full' | 'single';
+    completedSources: number;
+    successSources: number;
+    totalSources: number;
+    newFound: number;
+  } | null {
+    const raw = this.getKvRaw('last_crawl_meta');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as {
+        finishedAt?: string;
+        mode?: 'fast' | 'full' | 'single';
+        completedSources?: number;
+        successSources?: number;
+        totalSources?: number;
+        newFound?: number;
+      };
+      if (!parsed || typeof parsed.finishedAt !== 'string' || !parsed.finishedAt) return null;
+      return {
+        finishedAt: parsed.finishedAt,
+        mode: parsed.mode === 'fast' || parsed.mode === 'full' || parsed.mode === 'single' ? parsed.mode : 'fast',
+        completedSources: Number(parsed.completedSources || 0),
+        successSources: Number(parsed.successSources || 0),
+        totalSources: Number(parsed.totalSources || 0),
+        newFound: Number(parsed.newFound || 0),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  saveLastCrawlMeta(meta: {
+    finishedAt: string;
+    mode: 'fast' | 'full' | 'single';
+    completedSources: number;
+    successSources: number;
+    totalSources: number;
+    newFound: number;
+  }): number {
+    if (this.closed || !this.db || !this.acceptingWrites) return this.mutationRevision;
+    this.setKvRaw('last_crawl_meta', JSON.stringify(meta));
+    return this.markMutated('normal', false);
   }
 
   // ===================== 站点健康 =====================

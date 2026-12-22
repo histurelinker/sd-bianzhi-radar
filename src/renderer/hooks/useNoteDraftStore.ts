@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SessionMode } from '@shared/types';
 
 export type NoteSaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'readonly';
@@ -140,11 +140,14 @@ export function useNoteDraftStore(
     };
   }, [flushAll]);
 
-  return {
-    getDraft,
-    updateDraft,
-    flushNote,
-    flushAll,
-    retryNote: commitId,
-  };
+  return useMemo(
+    () => ({
+      getDraft,
+      updateDraft,
+      flushNote,
+      flushAll,
+      retryNote: commitId,
+    }),
+    [getDraft, updateDraft, flushNote, flushAll, commitId]
+  );
 }

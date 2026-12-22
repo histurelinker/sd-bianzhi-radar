@@ -213,6 +213,7 @@ interface FollowupCandidate {
 
 export class CrawlEngine {
   private cancelled = false;
+  private startingCrawl = false;
   private enrichCancelled = false;
   private enrichPromise: Promise<EnrichProgress> | null = null;
   private aiQueueRunning = false;
@@ -307,87 +308,24 @@ export class CrawlEngine {
    * - 长尾连续失败 >=5 次且 24h 内已试过的 priority=3 源自动退避。
    */
   async run(options: CrawlRunOptions = { mode: 'full' }): Promise<CrawlProgress> {
-    if (this.progress.running) return this.getProgress();
-
-    // 互斥协调：若后台拆表正在跑，先暂停并等它退出当前批次再开爬
-    if (this.enrichPromise) {
-      this.cancelEnrich();
-      try {
-        await this.enrichPromise;
-      } catch {
-        // ignore
-      }
-    }
-
+    if (this.progress.running || this.startingCrawl) return this.getProgress();
+    this.startingCrawl = true;
     this.cancelled = false;
     this.discoveredFollowups = [];
 
-    const settings = this.getSettings();
-    const mainProfile = this.db.getCandidateProfile();
-    const profileActive = hasConfiguredProfile(mainProfile);
-    const allSources = this.getSources();
-    let enabled = allSources.filter((s) => s.enabled);
-
-    if (options.mode === 'single' && options.singleSourceId) {
-      enabled = allSources.filter((s) => s.id === options.singleSourceId);
-    } else if (options.onlyCity) {
-      enabled = enabled.filter((s) => s.city === options.onlyCity || s.city === '省直');
-    }
-
-    // 检查是否有活跃“已报名/待考”记录，开启时顺带捕捉同城/同源考务后续通知（O02）
-    const activeTrackers = this.db
-      .listApplicationTrackers()
-      .filter((t) =>
-        ['applied_review', 'wait_payment', 'paid_exam', 'written_done', 'interview'].includes(t.stage)
-      );
-    const captureFollowups = activeTrackers.length > 0;
-
-    // 长尾死源 24h 自动退避（仅跳过 priority=3 且连续失败>=5 的源；单源维护测验不退避）
-    if (options.mode !== 'single' && !options.ignoreBackoff) {
-      const healthMap = new Map(this.db.getAllSourceHealth().map((h) => [h.sourceId, h]));
-      const nowMs = Date.now();
-      enabled = enabled.filter((s) => {
-        if (s.priority < 3) return true;
-        const h = healthMap.get(s.id);
-        if (!h || h.consecutiveFailures < 5 || !h.lastRunAt) return true;
-        const elapsedH = (nowMs - new Date(h.lastRunAt).getTime()) / 3_600_000;
-        return elapsedH >= 24;
-      });
-    }
-
-    const favSet = new Set(settings.favoriteCities || []);
-    const tier1: SourceConfig[] = [];
-    const tier2: SourceConfig[] = [];
-    const tier3: SourceConfig[] = [];
-
-    for (const s of enabled) {
-      if (s.layer === 'provincial' || favSet.has(s.city)) {
-        tier1.push(s);
-      } else if (s.priority <= 2 || s.layer !== 'county') {
-        tier2.push(s);
-      } else {
-        tier3.push(s);
-      }
-    }
-
-    const allPhases: { key: 'tier1' | 'tier2' | 'tier3'; label: string; items: SourceConfig[] }[] = [
-      { key: 'tier1', label: '第 1 梯队：省级母源与重点关注城市', items: tier1 },
-      { key: 'tier2', label: '第 2 梯队：全省 16 市、高校、医院与央国企', items: tier2 },
-      { key: 'tier3', label: '第 3 梯队：全省 136 区县长尾全覆盖巡检', items: tier3 },
-    ];
-    const phases: { key: 'tier1' | 'tier2' | 'tier3'; label: string; items: SourceConfig[] }[] =
+    const startingLabel =
       options.mode === 'fast'
-        ? [{ key: 'tier1', label: '极速刷新（省级母源与重点关注城市）', items: tier1.length ? tier1 : enabled.slice(0, 45) }]
-        : allPhases.filter((p) => p.items.length > 0);
+        ? '正在启动极速刷新...'
+        : options.mode === 'single'
+        ? '正在核查单站...'
+        : '正在启动全省 290 站全量巡检...';
 
-    const totalSources = phases.reduce((acc, p) => acc + p.items.length, 0);
-    const concurrency = Math.max(4, Math.min(24, settings.concurrency || 12));
-
+    // 立即发出 running=true，确保用户在后台拆表暂停等待期也能秒级看到反馈（告别点刷新无反应假象）
     this.emitProgress({
       running: true,
-      phase: phases[0]?.key || 'tier1',
-      phaseLabel: phases[0]?.label || '准备刷新',
-      totalSources,
+      phase: 'tier1',
+      phaseLabel: this.enrichPromise ? '正在暂停后台拆表并切换至刷新...' : startingLabel,
+      totalSources: 0,
       completedSources: 0,
       successSources: 0,
       failedSources: 0,
@@ -398,60 +336,182 @@ export class CrawlEngine {
       startedAt: new Date().toISOString(),
     });
 
-    this.db.recalculateAllStatuses();
-    const knownUrls = this.db.getKnownUrlIndex();
-    const ambiguousForAi: string[] = [];
-
-    for (const ph of phases) {
-      if (this.cancelled) break;
-      this.emitProgress({ phase: ph.key, phaseLabel: ph.label });
-
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(concurrency, ph.items.length) }, async () => {
-        while (!this.cancelled) {
-          const idx = cursor++;
-          if (idx >= ph.items.length) break;
-          const src = ph.items[idx];
-          this.emitProgress({ currentSourceName: src.name });
-          await this.processSingleSource(
-            src,
-            settings,
-            knownUrls,
-            captureFollowups,
-            profileActive ? mainProfile : null,
-            ambiguousForAi
-          );
+    try {
+      // 互斥协调：若后台拆表正在跑，先暂停并等它退出当前批次再开爬
+      if (this.enrichPromise) {
+        this.cancelEnrich();
+        try {
+          await this.enrichPromise;
+        } catch {
+          // ignore
         }
+      }
+
+      if (this.cancelled) {
+        this.emitProgress({
+          running: false,
+          phase: 'cancelled',
+          phaseLabel: '已手动停止',
+          currentSourceName: '',
+        });
+        return this.getProgress();
+      }
+
+      const settings = this.getSettings();
+      const mainProfile = this.db.getCandidateProfile();
+      const profileActive = hasConfiguredProfile(mainProfile);
+      const allSources = this.getSources();
+      let enabled = allSources.filter((s) => s.enabled);
+
+      if (options.mode === 'single' && options.singleSourceId) {
+        enabled = allSources.filter((s) => s.id === options.singleSourceId);
+      } else if (options.onlyCity) {
+        enabled = enabled.filter((s) => s.city === options.onlyCity || s.city === '省直');
+      }
+
+      // 检查是否有活跃“已报名/待考”记录，开启时顺带捕捉同城/同源考务后续通知（O02）
+      const activeTrackers = this.db
+        .listApplicationTrackers()
+        .filter((t) =>
+          ['applied_review', 'wait_payment', 'paid_exam', 'written_done', 'interview'].includes(t.stage)
+        );
+      const captureFollowups = activeTrackers.length > 0;
+
+      // 长尾死源 24h 自动退避（仅跳过 priority=3 且连续失败>=5 的源；单源维护测验不退避）
+      if (options.mode !== 'single' && !options.ignoreBackoff) {
+        const healthMap = new Map(this.db.getAllSourceHealth().map((h) => [h.sourceId, h]));
+        const nowMs = Date.now();
+        enabled = enabled.filter((s) => {
+          if (s.priority < 3) return true;
+          const h = healthMap.get(s.id);
+          if (!h || h.consecutiveFailures < 5 || !h.lastRunAt) return true;
+          const elapsedH = (nowMs - new Date(h.lastRunAt).getTime()) / 3_600_000;
+          return elapsedH >= 24;
+        });
+      }
+
+      const favSet = new Set(settings.favoriteCities || []);
+      const tier1: SourceConfig[] = [];
+      const tier2: SourceConfig[] = [];
+      const tier3: SourceConfig[] = [];
+
+      for (const s of enabled) {
+        if (s.layer === 'provincial' || favSet.has(s.city)) {
+          tier1.push(s);
+        } else if (s.priority <= 2 || s.layer !== 'county') {
+          tier2.push(s);
+        } else {
+          tier3.push(s);
+        }
+      }
+
+      const allPhases: { key: 'tier1' | 'tier2' | 'tier3'; label: string; items: SourceConfig[] }[] = [
+        { key: 'tier1', label: '第 1 梯队：省级母源与重点关注城市', items: tier1 },
+        { key: 'tier2', label: '第 2 梯队：全省 16 市、高校、医院与央国企', items: tier2 },
+        { key: 'tier3', label: '第 3 梯队：全省 136 区县长尾全覆盖巡检', items: tier3 },
+      ];
+      const phases: { key: 'tier1' | 'tier2' | 'tier3'; label: string; items: SourceConfig[] }[] =
+        options.mode === 'fast'
+          ? [{ key: 'tier1', label: '极速刷新（省级母源与重点关注城市）', items: tier1.length ? tier1 : enabled.slice(0, 45) }]
+          : allPhases.filter((p) => p.items.length > 0);
+
+      const totalSources = phases.reduce((acc, p) => acc + p.items.length, 0);
+      const concurrency = Math.max(4, Math.min(24, settings.concurrency || 12));
+
+      this.emitProgress({
+        running: true,
+        phase: phases[0]?.key || 'tier1',
+        phaseLabel: phases[0]?.label || '准备刷新',
+        totalSources,
+        completedSources: 0,
+        successSources: 0,
+        failedSources: 0,
+        newFound: 0,
+        activeFound: 0,
+        matchedNewFound: 0,
+        currentSourceName: '',
+        startedAt: this.progress.startedAt || new Date().toISOString(),
       });
 
-      await Promise.all(workers);
-      this.db.saveToDisk();
+      this.db.recalculateAllStatuses();
+      const knownUrls = this.db.getKnownUrlIndex();
+      const ambiguousForAi: string[] = [];
+
+      for (const ph of phases) {
+        if (this.cancelled) break;
+        this.emitProgress({ phase: ph.key, phaseLabel: ph.label });
+
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(concurrency, ph.items.length) }, async () => {
+          while (!this.cancelled) {
+            const idx = cursor++;
+            if (idx >= ph.items.length) break;
+            const src = ph.items[idx];
+            this.emitProgress({ currentSourceName: src.name });
+            await this.processSingleSource(
+              src,
+              settings,
+              knownUrls,
+              captureFollowups,
+              profileActive ? mainProfile : null,
+              ambiguousForAi
+            );
+          }
+        });
+
+        await Promise.all(workers);
+        this.db.saveToDisk();
+        this.onBatchUpdated();
+      }
+
+      this.linkSupplementNotices();
+      this.db.recalculateAllStatuses();
+      if (!this.cancelled || this.progress.completedSources > 0) {
+        this.db.saveLastCrawlMeta({
+          finishedAt: new Date().toISOString(),
+          mode: options.mode,
+          completedSources: this.progress.completedSources,
+          successSources: this.progress.successSources,
+          totalSources: this.progress.totalSources,
+          newFound: this.progress.newFound,
+        });
+      }
+      await this.db.waitForPersisted();
       this.onBatchUpdated();
+
+      this.emitProgress({
+        running: false,
+        phase: this.cancelled ? 'cancelled' : 'done',
+        phaseLabel: this.cancelled
+          ? '已手动停止'
+          : options.mode === 'fast'
+          ? '极速刷新完成'
+          : '全量巡检完成',
+        currentSourceName: '',
+      });
+
+      // 后台低速异步处理疑难 AI 截止时间增强（不阻塞爬虫，单次最多 20 篇、并发 2）
+      if (!this.cancelled && settings.aiEnabled && ambiguousForAi.length > 0) {
+        void this.runBackgroundAiRefinement(ambiguousForAi.slice(0, 20));
+      }
+
+      // 第 2 阶段：首屏出炉后后台静默拆解在报公告的 Excel/Word/PDF/ZIP 岗位表
+      if (!this.cancelled && !options.skipBackgroundEnrich) {
+        void this.enrichPendingAnnouncements({ limit: 80 });
+      }
+
+      return this.getProgress();
+    } catch (err) {
+      this.emitProgress({
+        running: false,
+        phase: 'done',
+        phaseLabel: '刷新中断',
+        currentSourceName: '',
+      });
+      throw err;
+    } finally {
+      this.startingCrawl = false;
     }
-
-    this.linkSupplementNotices();
-    this.db.recalculateAllStatuses();
-    await this.db.waitForPersisted();
-    this.onBatchUpdated();
-
-    this.emitProgress({
-      running: false,
-      phase: this.cancelled ? 'cancelled' : 'done',
-      phaseLabel: this.cancelled ? '已手动停止' : '全量巡检完成',
-      currentSourceName: '',
-    });
-
-    // 后台低速异步处理疑难 AI 截止时间增强（不阻塞爬虫，单次最多 20 篇、并发 2）
-    if (!this.cancelled && settings.aiEnabled && ambiguousForAi.length > 0) {
-      void this.runBackgroundAiRefinement(ambiguousForAi.slice(0, 20));
-    }
-
-    // 第 2 阶段：首屏出炉后后台静默拆解在报公告的 Excel/Word/PDF/ZIP 岗位表
-    if (!this.cancelled && !options.skipBackgroundEnrich) {
-      void this.enrichPendingAnnouncements({ limit: 80 });
-    }
-
-    return this.getProgress();
   }
 
   private async processSingleSource(

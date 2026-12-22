@@ -501,6 +501,7 @@ export interface UiPreferences {
   categories?: EmploymentCategory[];
   sortBy?: AnnouncementFilter['sortBy'];
   fitMode?: 'qualified' | 'all' | 'filtered';
+  refreshMode?: 'fast' | 'full';
   filterCollapsed?: boolean;
   sidebarCollapsed?: boolean;
   listPaneWidth?: number;
@@ -653,6 +654,11 @@ export interface DashboardStats {
   healthySources: number;
   warnSources?: number;
   errorSources?: number;
+  lastCrawlAt?: string | null;
+  lastCrawlMode?: 'fast' | 'full' | 'single' | null;
+  lastCrawlSuccessSources?: number | null;
+  lastCrawlTotalSources?: number | null;
+  lastCrawlNewFound?: number | null;
 }
 
 export interface GlobalFitStats {

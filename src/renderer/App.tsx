@@ -29,7 +29,7 @@ import {
 import { DEFAULT_SETTINGS, formatDateYmd } from '@shared/constants';
 import { DEFAULT_CANDIDATE_PROFILE, hasConfiguredProfile } from '@shared/matcher';
 import type { AppMetaInfo } from '../preload/index';
-import { AppTitleBar } from './components/AppTitleBar';
+import { AppTitleBar, RefreshMode } from './components/AppTitleBar';
 import { AppSidebar, MainView, SmartViewKey } from './components/AppSidebar';
 import { CrawlStatusBar } from './components/CrawlStatusBar';
 import { FitFilterMode } from './components/BoardFilterBar';
@@ -130,6 +130,7 @@ export default function App() {
 
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgress>(IDLE_CRAWL);
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgress>(IDLE_ENRICH);
+  const [refreshMode, setRefreshMode] = useState<RefreshMode>('fast');
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [trialModalOpen, setTrialModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -317,6 +318,9 @@ export default function App() {
         sidebarCollapsed: prefs.sidebarCollapsed,
         listPaneWidth: prefs.listPaneWidth,
       });
+      if (prefs.refreshMode === 'fast' || prefs.refreshMode === 'full') {
+        setRefreshMode(prefs.refreshMode);
+      }
       prefsHydratedRef.current = true;
       setBootReady(true);
 
@@ -393,7 +397,7 @@ export default function App() {
       offUpdateAvail();
       offUpdateProg();
     };
-  }, [noteStore]);
+  }, [noteStore.flushNote]);
 
   useEffect(() => {
     if (activeView === 'maintainer') void refreshMaintainerData();
@@ -804,6 +808,55 @@ export default function App() {
     );
   }, [updateFilters]);
 
+  const handleChangeRefreshMode = useCallback(
+    (mode: RefreshMode) => {
+      setRefreshMode(mode);
+      persistUiPrefs({ refreshMode: mode });
+    },
+    [persistUiPrefs]
+  );
+
+  const handleStartCrawl = useCallback(
+    async (mode: RefreshMode) => {
+      try {
+        setCrawlProgress((prev) =>
+          prev.running
+            ? prev
+            : {
+                ...prev,
+                running: true,
+                phase: 'tier1',
+                phaseLabel: mode === 'fast' ? '正在启动极速刷新...' : '正在启动全省全量巡检...',
+                totalSources: 0,
+                completedSources: 0,
+                startedAt: new Date().toISOString(),
+              }
+        );
+        const prog = await window.radarApi.startCrawl({ mode });
+        if (prog) setCrawlProgress(prog);
+        showToast(mode === 'fast' ? '已启动极速刷新（扫描省直与重点地市）' : '已启动全省全量巡检');
+      } catch (e) {
+        setCrawlProgress(IDLE_CRAWL);
+        showToast(`启动刷新失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+      }
+    },
+    [showToast]
+  );
+
+  const handleStartEnrich = useCallback(async () => {
+    try {
+      const prog = await window.radarApi.startEnrich(40);
+      if (prog) setEnrichProgress(prog);
+      if (prog?.running) {
+        showToast(`已在后台启动岗位表拆解（待拆 ${prog.total} 篇）`);
+      } else {
+        showToast('当前在报公告均已拆解完成，暂无待拆岗位表');
+      }
+    } catch (e) {
+      showToast(`启动拆表失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+    }
+  }, [showToast]);
+
   const handleExportExcel = useCallback(async () => {
     try {
       const onlyQual = profileActive && filters.fitMode === 'qualified' && currentFilter.tab !== 'saved';
@@ -882,19 +935,25 @@ export default function App() {
         appVersion={appVersion}
         keyword={filters.keyword}
         searchInputRef={searchInputRef}
+        refreshMode={refreshMode}
         crawlProgress={crawlProgress}
         enrichProgress={enrichProgress}
+        lastCrawlAt={stats?.lastCrawlAt}
+        lastCrawlMode={stats?.lastCrawlMode}
+        lastCrawlSuccessSources={stats?.lastCrawlSuccessSources}
+        lastCrawlTotalSources={stats?.lastCrawlTotalSources}
+        lastCrawlNewFound={stats?.lastCrawlNewFound}
+        totalSources={stats?.totalSources}
+        nowMs={nowMs}
         hasPendingUpdate={hasPendingUpdate}
         onChangeKeyword={(kw) => updateFilters({ keyword: kw })}
         onSearchSubmit={() => {
           if (activeView !== 'board') setActiveView('board');
         }}
-        onStartCrawl={(mode) => void window.radarApi.startCrawl({ mode })}
+        onChangeRefreshMode={handleChangeRefreshMode}
+        onStartCrawl={(mode) => void handleStartCrawl(mode)}
         onCancelCrawl={() => void window.radarApi.cancelCrawl()}
-        onStartEnrich={() => {
-          void window.radarApi.startEnrich(40);
-          showToast('已在后台启动职位表自动拆解');
-        }}
+        onStartEnrich={() => void handleStartEnrich()}
         onCancelEnrich={() => void window.radarApi.cancelEnrich()}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
         onClickLogo={() => handleChangeView('board')}
@@ -1024,11 +1083,8 @@ export default function App() {
                 }
               }}
               onExportExcel={() => void handleExportExcel()}
-              onStartEnrich={() => {
-                void window.radarApi.startEnrich(40);
-                showToast('已在后台启动职位表自动拆解');
-              }}
-              onStartFastCrawl={() => void window.radarApi.startCrawl({ mode: 'fast' })}
+              onStartEnrich={() => void handleStartEnrich()}
+              onStartFastCrawl={() => void handleStartCrawl('fast')}
               onGoMine={() => handleChangeView('mine')}
               onSelectAnnouncement={handleUserSelectAnnouncement}
               onToggleBookmark={(id, next) => void handleToggleBookmark(id, next)}

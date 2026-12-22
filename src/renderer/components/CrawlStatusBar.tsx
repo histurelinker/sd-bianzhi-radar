@@ -41,9 +41,11 @@ export const CrawlStatusBar: React.FC<Props> = React.memo(
                   新发现 {crawlProgress.newFound} 条
                 </span>
               )}
-              <span className="text-[#5B677A]">
-                {crawlProgress.completedSources}/{crawlProgress.totalSources}
-              </span>
+              {crawlProgress.totalSources > 0 && (
+                <span className="text-[#5B677A]">
+                  {crawlProgress.completedSources}/{crawlProgress.totalSources}
+                </span>
+              )}
             </div>
           </div>
         </div>

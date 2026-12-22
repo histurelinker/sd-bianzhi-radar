@@ -234,3 +234,50 @@ test('v2.1 P2-03：RulesManager 支持运行时热切换维护者轨道', () => 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('v2.1 最近更新时间回退 source_health、保存巡检元数据与默认刷新模式记忆', async () => {
+  const dir = makeTempDir('qilu-v21-lastcrawl-');
+  const dbPath = path.join(dir, 'radar.db');
+  const db = new RadarDatabase(dbPath, SQL_WASM);
+  await db.init();
+  try {
+    assert.equal(db.getStats([]).lastCrawlAt, null);
+
+    // 兼容历史库：未存 last_crawl_meta 时自动回退取 source_health 最大 lastRunAt
+    db.upsertSourceHealth({
+      sourceId: 'prov-1',
+      lastRunAt: '2026-12-19T13:54:02.127Z',
+      lastOkAt: '2026-12-19T13:54:02.127Z',
+      status: 'ok',
+      httpStatus: 200,
+      latencyMs: 320,
+      foundCount: 12,
+      activeCount: 5,
+      errorMessage: null,
+      consecutiveFailures: 0,
+    });
+    assert.equal(db.getStats([]).lastCrawlAt, '2026-12-19T13:54:02.127Z');
+
+    // 保存新一次全量巡检元数据后，stats 展示最新时间与方式
+    db.saveLastCrawlMeta({
+      finishedAt: '2026-12-22T07:30:00.000Z',
+      mode: 'full',
+      completedSources: 290,
+      successSources: 278,
+      totalSources: 290,
+      newFound: 6,
+    });
+    const st = db.getStats([]);
+    assert.equal(st.lastCrawlAt, '2026-12-22T07:30:00.000Z');
+    assert.equal(st.lastCrawlMode, 'full');
+    assert.equal(st.lastCrawlSuccessSources, 278);
+    assert.equal(st.lastCrawlNewFound, 6);
+
+    // 记住刷新模式偏好
+    db.saveUiPreferences({ refreshMode: 'full' });
+    assert.equal(db.getSettings().uiPreferences?.refreshMode, 'full');
+  } finally {
+    await db.flushAndCloseAsync();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
