@@ -1,6 +1,6 @@
 {
   "manifestVersion": 2,
-  "sequence": 1,
+  "sequence": 2,
   "version": "2026.12.20.1",
   "updatedAt": "2026-12-19T16:19:32.510Z",
   "changelog": "v2.0.0 规则大升级：修复德州平原/菏泽郓城/临沂人民医院 3 处外省错误源与山建大 404；为 32 个老旧高校/医院/银行站配置白名单 TLS 兼容；收紧国企全国站山东过滤；内置 2027 年法定节假日调休日历。",
@@ -14,6 +14,6 @@
     "algorithm": "ed25519",
     "keyId": "qilu-root-2026-v1",
     "purpose": "rules_manifest",
-    "signature": "z2aweTCEDLOCyvpjHn1imI9g5gEGza1yOVQi3mbALpXRDpGxdjrZfwCSJi+fDod5ylENR3h/AoxNYGRY1bkbBg=="
+    "signature": "nA6vYXe/6FDZLTzR52nLeV3xZER1sa1IEAgDQAZO4GzjuR//YS3SpbBA0t+lQSE6xfXFSx5towthx3U1qyB7BQ=="
   }
 }

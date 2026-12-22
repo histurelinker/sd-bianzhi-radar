@@ -1,22 +1,22 @@
 {
   "manifestVersion": 2,
-  "sequence": 1,
-  "version": "2.0.0",
-  "publishedAt": "2026-12-19T17:00:38.342Z",
-  "changelog": "v2.0.0 家庭考编全周期管家大升级：新增我的报考进度与单行岗位收藏、考务日历与笔面试冲突预警、亲友临时试算隔离模式、系统托盘定时提醒、长图高清预览与 Windows 本地免费识图、官方教育部专业大类防误杀匹配 2.0、修复 3 处外省错配网址并内置 2027 节假日，底座升级至 Electron 45 + Ed25519 数字签名防篡改更新与防丢数串行落盘。",
-  "installerFileName": "QiluBianzhiRadar-Setup-2.0.0-x64.exe",
-  "installerVersion": "2.0.0",
-  "sha256": "f81ae53d3523dadb6cc3dd3ab103d6dae3e7fd47674fcd945497fd3920456f23",
-  "sizeBytes": 118070179,
-  "releaseTag": "v2.0.0",
+  "sequence": 2,
+  "version": "2.1.0",
+  "publishedAt": "2026-12-22T16:50:41.251Z",
+  "changelog": "v2.1.0 商业级桌面 UI 全面焕新：升级 Windows 11 无边框一体化顶栏、可折叠侧栏与宽屏双栏/专注阅读看板；常驻展示上次更新时间并支持记住刷新模式；岗位明细表结构化卡片与长文折叠告别挤字；考务日程升级可视化日期时间选择器、报考日历撞期标红更清晰；同步修复未设条件岗位表空白、亲友试算强隔离、防误标已读、防丢备注、维护者操作列防截断及全部 17 项实测细节优化，并换装全新高清图标。",
+  "installerFileName": "QiluBianzhiRadar-Setup-2.1.0-x64.exe",
+  "installerVersion": "2.1.0",
+  "sha256": "77f79b5433b3f54b173b6e4f33ceee6eaf66f7b95501902ccb154804425c164d",
+  "sizeBytes": 118655541,
+  "releaseTag": "v2.1.0",
   "runtimeCompat": 2,
   "hotPatch": {
-    "version": "2.0.0",
+    "version": "2.1.0",
     "runtimeCompat": 2,
-    "fileName": "QiluBianzhiRadar-Patch-2.0.0.json.gz",
-    "releaseTag": "v2.0.0",
-    "sha256": "d6dd61df6dd6891afc6ac8ca363799b5b82a1c72492abd8de106941c0b63c160",
-    "sizeBytes": 390222,
+    "fileName": "QiluBianzhiRadar-Patch-2.1.0.json.gz",
+    "releaseTag": "v2.1.0",
+    "sha256": "b9a85007e5804e1b5b927688d52d4bcdc8c661ecb4cd2e3a38e600a4a85bb2ba",
+    "sizeBytes": 410645,
     "rulesVersion": "2026.12.20.1"
   },
   "rolloutAll": true,
@@ -25,6 +25,6 @@
     "algorithm": "ed25519",
     "keyId": "qilu-root-2026-v1",
     "purpose": "app_manifest",
-    "signature": "hBVx2U71puQDzF7yYdlALG1OxXIBlDAuLmh0LznbU5ozpS4DFVffsyp+5UHh/dS3vnhfJNd6eBQSllsHXkBrCw=="
+    "signature": "JV8TDqLj8wGmpQEzO5GvcFFzOWIjYmsHEs0vUAR/NGUc9GSlEtLR9D8yceNNCnON1QaNg6cvftgMZgsAtNRPAg=="
   }
 }
