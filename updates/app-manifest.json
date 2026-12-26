@@ -1,22 +1,22 @@
 {
   "manifestVersion": 2,
-  "sequence": 2,
-  "version": "2.1.0",
-  "publishedAt": "2026-12-22T16:50:41.251Z",
-  "changelog": "v2.1.0 商业级桌面 UI 全面焕新：升级 Windows 11 无边框一体化顶栏、可折叠侧栏与宽屏双栏/专注阅读看板；常驻展示上次更新时间并支持记住刷新模式；岗位明细表结构化卡片与长文折叠告别挤字；考务日程升级可视化日期时间选择器、报考日历撞期标红更清晰；同步修复未设条件岗位表空白、亲友试算强隔离、防误标已读、防丢备注、维护者操作列防截断及全部 17 项实测细节优化，并换装全新高清图标。",
-  "installerFileName": "QiluBianzhiRadar-Setup-2.1.0-x64.exe",
-  "installerVersion": "2.1.0",
-  "sha256": "77f79b5433b3f54b173b6e4f33ceee6eaf66f7b95501902ccb154804425c164d",
-  "sizeBytes": 118655541,
-  "releaseTag": "v2.1.0",
+  "sequence": 3,
+  "version": "2.1.1",
+  "publishedAt": "2026-12-26T15:34:00.328Z",
+  "changelog": "v2.1.1 稳定性与精准度全面升级：优化跨年报名与考务时间识别，修复专业括号限定、学历年龄放宽及区县户籍匹配误差；升级 PDF/Word 岗位表离线拆解与长图识图稳定性，修复窄屏抽屉切换与个人备忘保存偶发异常；优化阶段化考务提醒逻辑并进一步提升连接安全性与安装包体积。",
+  "installerFileName": "QiluBianzhiRadar-Setup-2.1.1-x64.exe",
+  "installerVersion": "2.1.1",
+  "sha256": "6ec4cb056c722e3a0ad48102ab25581a097cb2b1cb9ee2aa899228aa0e6e0d4c",
+  "sizeBytes": 116775162,
+  "releaseTag": "v2.1.1",
   "runtimeCompat": 2,
   "hotPatch": {
-    "version": "2.1.0",
+    "version": "2.1.1",
     "runtimeCompat": 2,
-    "fileName": "QiluBianzhiRadar-Patch-2.1.0.json.gz",
-    "releaseTag": "v2.1.0",
-    "sha256": "b9a85007e5804e1b5b927688d52d4bcdc8c661ecb4cd2e3a38e600a4a85bb2ba",
-    "sizeBytes": 410645,
+    "fileName": "QiluBianzhiRadar-Patch-2.1.1.json.gz",
+    "releaseTag": "v2.1.1",
+    "sha256": "aa446d6fee6b62bb6c6b78b005f1bc73cb0063bec266783246a12bad07dd8fff",
+    "sizeBytes": 444628,
     "rulesVersion": "2026.12.20.1"
   },
   "rolloutAll": true,
@@ -25,6 +25,6 @@
     "algorithm": "ed25519",
     "keyId": "qilu-root-2026-v1",
     "purpose": "app_manifest",
-    "signature": "JV8TDqLj8wGmpQEzO5GvcFFzOWIjYmsHEs0vUAR/NGUc9GSlEtLR9D8yceNNCnON1QaNg6cvftgMZgsAtNRPAg=="
+    "signature": "ZSs6tgll34SyYzWBMQm5gPnLmARr5wi8Y+waUtOCSn8Zo3ovXg7XkuJrYZonItCcmhqDg+aQacJgyiJ0BKk9AA=="
   }
 }
