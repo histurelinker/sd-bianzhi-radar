@@ -55,6 +55,20 @@ export function formatDateYmd(date: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+/**
+ * 判断时间字符串（ISO UTC / 本地时间 / 纯 YYYY-MM-DD）是否属于本机时区的“今日”
+ */
+export function isTimestampLocalToday(raw?: string | null, now: Date = new Date()): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s) return false;
+  const today = formatDateYmd(now);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s === today;
+  const ms = parseLocalDateTimeMs(s);
+  if (ms === null) return s.startsWith(today);
+  return formatDateYmd(new Date(ms)) === today;
+}
+
 export const APPLICATION_STAGE_META: Record<
   ApplicationStage,
   { label: string; shortLabel: string; color: string; badgeClass: string; group: 'plan' | 'active' | 'done' }
@@ -166,23 +180,48 @@ export const ELIGIBILITY_META: Record<
   },
 };
 
+function isValidCalendarDate(y: number, mo: number, d: number): boolean {
+  if (!Number.isInteger(y) || !Number.isInteger(mo) || !Number.isInteger(d)) return false;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const check = new Date(y, mo - 1, d);
+  return check.getFullYear() === y && check.getMonth() === mo - 1 && check.getDate() === d;
+}
+
 /**
- * 统一解析本地/中国标准时间（兼容 YYYY-MM-DD、YYYY-MM-DD HH:mm、YYYY-MM-DD HH:mm:ss 及 ISO 串，绝不产生 NaN）
+ * 统一解析本地/中国标准时间（兼容 YYYY-MM-DD、YYYY-MM-DD HH:mm[:ss]、24:00 及带 Z/±HH:MM 偏移的 ISO 串；拒绝 2026-02-30 等非法公历日）
  */
-export function parseLocalDateTimeMs(raw?: string | null): number | null {
+export function parseLocalDateTimeMs(
+  raw?: string | null,
+  defaultTime: { hour: number; minute: number; second?: number } = { hour: 23, minute: 59, second: 59 }
+): number | null {
   if (!raw || typeof raw !== 'string') return null;
   const s = raw.trim();
   if (!s) return null;
 
   // YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    const [y, m, d] = s.split('-').map(Number);
-    const dt = new Date(y, m - 1, d, 23, 59, 59, 0);
+  const dOnly = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dOnly) {
+    const y = Number(dOnly[1]);
+    const mo = Number(dOnly[2]);
+    const d = Number(dOnly[3]);
+    if (!isValidCalendarDate(y, mo, d)) return null;
+    const dt = new Date(y, mo - 1, d, defaultTime.hour, defaultTime.minute, defaultTime.second ?? 0, 0);
     return Number.isNaN(dt.getTime()) ? null : dt.getTime();
   }
 
-  // YYYY-MM-DD HH:mm[:ss] 或带 T
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/);
+  // 带显式时区偏移的 ISO 8601（如 2026-12-20T09:00:00.000Z 或 +08:00）：校验公历日合法后保留时区偏移精确解析
+  const isoTz = s.match(/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})$/i);
+  if (isoTz) {
+    const y = Number(isoTz[1]);
+    const mo = Number(isoTz[2]);
+    const d = Number(isoTz[3]);
+    if (!isValidCalendarDate(y, mo, d)) return null;
+    const parsed = Date.parse(s);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  // 无时区本地日期时间：YYYY-MM-DD HH:mm[:ss] 或 YYYY-MM-DDTHH:mm[:ss]
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?$/);
   if (m) {
     const y = Number(m[1]);
     const mo = Number(m[2]);
@@ -190,11 +229,13 @@ export function parseLocalDateTimeMs(raw?: string | null): number | null {
     const hh = Number(m[4]);
     const mm = Number(m[5]);
     const ss = Number(m[6] || 0);
+    if (!isValidCalendarDate(y, mo, d)) return null;
     // 24:00 精确表达次日 00:00:00 边界（M06）
     if (hh === 24 && mm === 0 && ss === 0) {
       const dt = new Date(y, mo - 1, d + 1, 0, 0, 0, 0);
       return Number.isNaN(dt.getTime()) ? null : dt.getTime();
     }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
     const dt = new Date(y, mo - 1, d, hh, mm, ss, 0);
     return Number.isNaN(dt.getTime()) ? null : dt.getTime();
   }
@@ -204,9 +245,9 @@ export function parseLocalDateTimeMs(raw?: string | null): number | null {
 }
 
 /**
- * 为岗位行生成跨重新解析稳定的业务指纹（优先采用官方岗位代码，辅以单位/岗位/专业/来源，避免 rowIndex 漂移，H10）
+ * 兼容旧版无代码岗位指纹（用于星标岗位迁移/命中回退）
  */
-export function buildPositionKey(pos: Partial<PositionRow>): string {
+export function buildLegacyPositionKey(pos: Partial<PositionRow>): string {
   const code = String(pos.positionCode || '')
     .trim()
     .toUpperCase()
@@ -227,4 +268,46 @@ export function buildPositionKey(pos: Partial<PositionRow>): string {
     .slice(0, 20);
   const base = code ? `code:${code}|${unit}|${postName}` : `row:${unit}|${postName}|${edu}|${majorHead}`;
   return fnv1aHex(base);
+}
+
+/**
+ * 为岗位行生成跨重新解析稳定的业务指纹（优先采用官方岗位代码；无代码行完整纳入学历/专业/应届/性别/政治/年龄防兄弟岗碰撞）
+ */
+export function buildPositionKey(pos: Partial<PositionRow>): string {
+  const code = String(pos.positionCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+  const unit = String(pos.unit || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const postName = String(pos.postName || '')
+    .trim()
+    .replace(/\s+/g, '');
+  if (code) {
+    return fnv1aHex(`code:${code}|${unit}|${postName}`);
+  }
+  const majorFull = String(pos.major || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const edu = String(pos.education || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const grad = String(pos.gradStatus || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const gender = String(pos.gender || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const pol = String(pos.political || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const age = String(pos.age || '')
+    .trim()
+    .replace(/\s+/g, '');
+  const hasExtra = Boolean(grad || gender || pol || age || majorFull.length > 48 || edu.length > 20);
+  if (!hasExtra) {
+    return fnv1aHex(`row:${unit}|${postName}|${edu}|${majorFull}`);
+  }
+  return fnv1aHex(`row2:${unit}|${postName}|${edu}|${majorFull}|${grad}|${gender}|${pol}|${age}`);
 }

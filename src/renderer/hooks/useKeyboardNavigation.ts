@@ -40,9 +40,10 @@ export function useKeyboardNavigation({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
 
-      // Ctrl/Cmd + F 或 Ctrl/Cmd + K 聚焦全局搜索
+      // Ctrl/Cmd + F 或 Ctrl/Cmd + K 聚焦全局搜索（若存在弹窗或全屏岗位表/灯箱浮层则不劫持）
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'k')) {
-        if (!hasAnyModalOpen) {
+        const hasOverlay = Boolean(document.querySelector('[data-detail-overlay="true"]'));
+        if (!hasAnyModalOpen && !hasOverlay) {
           e.preventDefault();
           onFocusSearch();
         }

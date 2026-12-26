@@ -13,7 +13,9 @@ import { pathToFileURL } from 'node:url';
 
 const MAX_ZIP_ENTRIES = 20;
 const MAX_ZIP_SINGLE_BYTES = 8 * 1024 * 1024;
-const MAX_ZIP_TOTAL_BYTES = 18 * 1024 * 1024;
+// 14MB 原始字节经 base64 膨胀约 18.7MB，严格低于 worker-client 的 32MB stdout 上限
+const MAX_ZIP_TOTAL_BYTES = 14 * 1024 * 1024;
+const MAX_ZIP_STREAMED_BYTES = 40 * 1024 * 1024;
 const MAX_EXCEL_SHEETS = 20;
 const MAX_EXCEL_ROWS_PER_SHEET = 2600;
 const MAX_EXCEL_COLS = 60;
@@ -122,7 +124,174 @@ async function parseExcel(buf, sourceName, req) {
   return { ok: true, kind: 'excel', sheets, truncated };
 }
 
+function ensurePdfDomPolyfills() {
+  if (typeof globalThis.DOMMatrix === 'undefined') {
+    // 面向 pdfjs-dist getTextContent() 的轻量纯 JS 2D 仿射 DOMMatrix 实现（打包后排除 @napi-rs/canvas 仍 100% 可用）
+    class SimpleDOMMatrix {
+      constructor(init) {
+        this.a = 1;
+        this.b = 0;
+        this.c = 0;
+        this.d = 1;
+        this.e = 0;
+        this.f = 0;
+        if (Array.isArray(init) || ArrayBuffer.isView(init)) {
+          const arr = Array.from(init);
+          if (arr.length >= 16) {
+            this.a = Number(arr[0]) || 0;
+            this.b = Number(arr[1]) || 0;
+            this.c = Number(arr[4]) || 0;
+            this.d = Number(arr[5]) || 0;
+            this.e = Number(arr[12]) || 0;
+            this.f = Number(arr[13]) || 0;
+          } else if (arr.length >= 6) {
+            this.a = Number(arr[0]) || 0;
+            this.b = Number(arr[1]) || 0;
+            this.c = Number(arr[2]) || 0;
+            this.d = Number(arr[3]) || 0;
+            this.e = Number(arr[4]) || 0;
+            this.f = Number(arr[5]) || 0;
+          }
+        } else if (init && typeof init === 'object') {
+          this.a = Number(init.a ?? init.m11 ?? 1);
+          this.b = Number(init.b ?? init.m12 ?? 0);
+          this.c = Number(init.c ?? init.m21 ?? 0);
+          this.d = Number(init.d ?? init.m22 ?? 1);
+          this.e = Number(init.e ?? init.m41 ?? 0);
+          this.f = Number(init.f ?? init.m42 ?? 0);
+        }
+      }
+      get m11() { return this.a; } set m11(v) { this.a = v; }
+      get m12() { return this.b; } set m12(v) { this.b = v; }
+      get m13() { return 0; }
+      get m14() { return 0; }
+      get m21() { return this.c; } set m21(v) { this.c = v; }
+      get m22() { return this.d; } set m22(v) { this.d = v; }
+      get m23() { return 0; }
+      get m24() { return 0; }
+      get m31() { return 0; }
+      get m32() { return 0; }
+      get m33() { return 1; }
+      get m34() { return 0; }
+      get m41() { return this.e; } set m41(v) { this.e = v; }
+      get m42() { return this.f; } set m42(v) { this.f = v; }
+      get m43() { return 0; }
+      get m44() { return 1; }
+      get is2D() { return true; }
+      get isIdentity() {
+        return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1 && this.e === 0 && this.f === 0;
+      }
+      clone() {
+        return new SimpleDOMMatrix([this.a, this.b, this.c, this.d, this.e, this.f]);
+      }
+      multiplySelf(other) {
+        const o = other instanceof SimpleDOMMatrix ? other : new SimpleDOMMatrix(other);
+        const a = this.a * o.a + this.c * o.b;
+        const b = this.b * o.a + this.d * o.b;
+        const c = this.a * o.c + this.c * o.d;
+        const d = this.b * o.c + this.d * o.d;
+        const e = this.a * o.e + this.c * o.f + this.e;
+        const f = this.b * o.e + this.d * o.f + this.f;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+      preMultiplySelf(other) {
+        const o = other instanceof SimpleDOMMatrix ? other : new SimpleDOMMatrix(other);
+        const a = o.a * this.a + o.c * this.b;
+        const b = o.b * this.a + o.d * this.b;
+        const c = o.a * this.c + o.c * this.d;
+        const d = o.b * this.c + o.d * this.d;
+        const e = o.a * this.e + o.c * this.f + o.e;
+        const f = o.b * this.e + o.d * this.f + o.f;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+      multiply(other) {
+        return this.clone().multiplySelf(other);
+      }
+      translateSelf(tx = 0, ty = 0) {
+        return this.multiplySelf([1, 0, 0, 1, tx, ty]);
+      }
+      translate(tx = 0, ty = 0) {
+        return this.clone().translateSelf(tx, ty);
+      }
+      scaleSelf(sx = 1, sy = sx) {
+        return this.multiplySelf([sx, 0, 0, sy, 0, 0]);
+      }
+      scale(sx = 1, sy = sx) {
+        return this.clone().scaleSelf(sx, sy);
+      }
+      rotateSelf(angleDeg = 0) {
+        const rad = (angleDeg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        return this.multiplySelf([cos, sin, -sin, cos, 0, 0]);
+      }
+      rotate(angleDeg = 0) {
+        return this.clone().rotateSelf(angleDeg);
+      }
+      invertSelf() {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) {
+          this.a = NaN; this.b = NaN; this.c = NaN; this.d = NaN; this.e = NaN; this.f = NaN;
+          return this;
+        }
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+      inverse() {
+        return this.clone().invertSelf();
+      }
+      transformPoint(pt = {}) {
+        const x = Number(pt.x || 0);
+        const y = Number(pt.y || 0);
+        return {
+          x: this.a * x + this.c * y + this.e,
+          y: this.b * x + this.d * y + this.f,
+          z: Number(pt.z || 0),
+          w: Number(pt.w ?? 1),
+        };
+      }
+      static fromMatrix(other) {
+        return new SimpleDOMMatrix(other);
+      }
+      static fromFloat32Array(arr) {
+        return new SimpleDOMMatrix(arr);
+      }
+      static fromFloat64Array(arr) {
+        return new SimpleDOMMatrix(arr);
+      }
+    }
+    globalThis.DOMMatrix = SimpleDOMMatrix;
+  }
+  if (typeof globalThis.Path2D === 'undefined') {
+    globalThis.Path2D = class SimplePath2D {};
+  }
+  if (typeof globalThis.ImageData === 'undefined') {
+    globalThis.ImageData = class SimpleImageData {
+      constructor(dataOrWidth, widthOrHeight, maybeHeight) {
+        if (typeof dataOrWidth === 'number') {
+          this.width = dataOrWidth;
+          this.height = widthOrHeight;
+          this.data = new Uint8ClampedArray(this.width * this.height * 4);
+        } else {
+          this.data = dataOrWidth;
+          this.width = widthOrHeight;
+          this.height = maybeHeight ?? Math.floor(dataOrWidth.length / (4 * widthOrHeight));
+        }
+      }
+    };
+  }
+}
+
 async function parsePdf(buf, sourceName, req) {
+  ensurePdfDomPolyfills();
   const pdfjsMjs =
     (req.pdfjsMjsPath && fs.existsSync(req.pdfjsMjsPath) ? req.pdfjsMjsPath : null) ||
     loadFromBase(req.baseNodeModules, 'pdfjs-dist/legacy/build/pdf.mjs') ||
@@ -178,8 +347,8 @@ async function parsePdf(buf, sourceName, req) {
 
       if (items.length === 0) continue;
 
-      // 按 Y 坐标降序（PDF 原点在左下角），同一行容差 Y <= 4.5pt 聚类
-      items.sort((a, b) => (Math.abs(b.y - a.y) > 4.5 ? b.y - a.y : a.x - b.x));
+      // 按 Y 坐标严格传递降序（PDF 原点在左下角），行内再按 X 升序排序（避免非传递比较器导致跨行错乱 R2-B4）
+      items.sort((a, b) => b.y - a.y);
       const yRows = [];
       for (const item of items) {
         const lastRow = yRows[yRows.length - 1];
@@ -233,6 +402,94 @@ async function parsePdf(buf, sourceName, req) {
   };
 }
 
+function extractDocxResult(docXml, sourceName, cheerio) {
+  if (!docXml) {
+    return { ok: true, kind: 'docx', sourceName, matrices: [], textLines: [] };
+  }
+  const $ = cheerio.load(docXml, { xmlMode: true });
+  const matrices = [];
+  $('w\\:tbl').each((_, tbl) => {
+    const matrix = [];
+    // 记录每一列的纵向合并状态（w:vMerge）以正确向下填充跨行单元格
+    const prevRowVals = [];
+    $(tbl)
+      .children('w\\:tr')
+      .each((__, tr) => {
+        const row = [];
+        let colIdx = 0;
+        $(tr)
+          .children('w\\:tc')
+          .each((___, tc) => {
+            const $tc = $(tc);
+            const $tcPr = $tc.children('w\\:tcPr').first();
+            const spanAttr = $tcPr.children('w\\:gridSpan').attr('w:val');
+            const gridSpan = Math.max(1, Math.min(20, Number(spanAttr) || 1));
+            const $vMerge = $tcPr.children('w\\:vMerge');
+            const isVMergeContinue = $vMerge.length > 0 && ($vMerge.attr('w:val') || '') !== 'restart';
+
+            // 仅读取当前单元格直接子段落（不把嵌套子表格混入外层单元格），格内多段落用空格分隔
+            const paraTexts = $tc
+              .children('w\\:p')
+              .map((____, p) =>
+                $(p)
+                  .find('w\\:t')
+                  .map((_____, t) => $(t).text())
+                  .get()
+                  .join('')
+              )
+              .get()
+              .map(cleanCell)
+              .filter(Boolean);
+            let cellText = cleanCell(paraTexts.join(' '));
+            if (!cellText && isVMergeContinue && prevRowVals[colIdx]) {
+              cellText = prevRowVals[colIdx];
+            }
+            for (let k = 0; k < gridSpan; k += 1) {
+              row.push(cellText);
+              prevRowVals[colIdx + k] = cellText;
+            }
+            colIdx += gridSpan;
+          });
+        if (row.some(Boolean)) matrix.push(row);
+      });
+    if (matrix.length >= 2) matrices.push(matrix);
+  });
+
+  // 仅提取表格外段落，防止重复抽取挤掉末尾门槛说明
+  const textLines = [];
+  $('w\\:body > w\\:p').each((_, p) => {
+    const line = cleanCell(
+      $(p)
+        .find('w\\:t')
+        .map((__, t) => $(t).text())
+        .get()
+        .join('')
+    );
+    if (line.length >= 4) textLines.push(line);
+  });
+  if (textLines.length < 5) {
+    $('w\\:p').each((_, p) => {
+      if ($(p).parents('w\\:tbl').length > 0) return;
+      const line = cleanCell(
+        $(p)
+          .find('w\\:t')
+          .map((__, t) => $(t).text())
+          .get()
+          .join('')
+      );
+      if (line.length >= 4) textLines.push(line);
+    });
+  }
+
+  return {
+    ok: true,
+    kind: 'docx',
+    sourceName,
+    matrices,
+    textLines: textLines.slice(0, 500),
+  };
+}
+
 function parseDocx(buf, sourceName, req) {
   const nodeRequire = createRequire(import.meta.url);
   const yauzl = nodeRequire(loadFromBase(req.baseNodeModules, 'yauzl/index.js') || 'yauzl');
@@ -244,110 +501,81 @@ function parseDocx(buf, sourceName, req) {
         reject(err || new Error('docx 打开失败'));
         return;
       }
-      let docXml = null;
+      // 关键修复：yauzl.fromBuffer 的 BufferSlicer 永不触发 'close'，必须在 stream 'end' / zipfile 'end' 直接结算！
+      let settled = false;
+      const finishResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        try {
+          zipfile.close();
+        } catch {
+          // ignore
+        }
+        resolve(val);
+      };
+      const finishReject = (e) => {
+        if (settled) return;
+        settled = true;
+        try {
+          zipfile.close();
+        } catch {
+          // ignore
+        }
+        reject(e);
+      };
+
       zipfile.readEntry();
       zipfile.on('entry', (entry) => {
+        if (settled) return;
         if (entry.fileName === 'word/document.xml') {
           zipfile.openReadStream(entry, (sErr, stream) => {
             if (sErr || !stream) {
-              zipfile.close();
-              reject(sErr || new Error('document.xml 读取失败'));
+              finishReject(sErr || new Error('document.xml 读取失败'));
               return;
             }
             const chunks = [];
             let size = 0;
             stream.on('data', (c) => {
+              if (settled) return;
               size += c.length;
-              if (size <= 12 * 1024 * 1024) chunks.push(c);
+              if (size > 12 * 1024 * 1024) {
+                stream.destroy();
+                finishReject(new Error('docx document.xml 超过安全体积上限 (12MB)'));
+                return;
+              }
+              chunks.push(c);
             });
             stream.on('end', () => {
-              docXml = Buffer.concat(chunks).toString('utf-8');
-              zipfile.close();
+              if (settled) return;
+              try {
+                const docXml = Buffer.concat(chunks).toString('utf-8');
+                finishResolve(extractDocxResult(docXml, sourceName, cheerio));
+              } catch (parseErr) {
+                finishReject(parseErr);
+              }
             });
-            stream.on('error', () => zipfile.close());
+            stream.on('error', (streamErr) => finishReject(streamErr));
           });
         } else {
           zipfile.readEntry();
         }
       });
-      zipfile.on('close', () => {
-        if (!docXml) {
-          resolve({ ok: true, kind: 'docx', matrices: [], textLines: [] });
-          return;
-        }
-        const $ = cheerio.load(docXml, { xmlMode: true });
-        const matrices = [];
-        $('w\\:tbl').each((_, tbl) => {
-          const matrix = [];
-          $(tbl)
-            .find('w\\:tr')
-            .each((__, tr) => {
-              const row = [];
-              $(tr)
-                .find('w\\:tc')
-                .each((___, tc) => {
-                  // 格内多段落用空格分隔防粘连
-                  const paraTexts = $(tc)
-                    .find('w\\:p')
-                    .map((____, p) =>
-                      $(p)
-                        .find('w\\:t')
-                        .map((_____, t) => $(t).text())
-                        .get()
-                        .join('')
-                    )
-                    .get()
-                    .map(cleanCell)
-                    .filter(Boolean);
-                  row.push(cleanCell(paraTexts.join(' ')));
-                });
-              if (row.some(Boolean)) matrix.push(row);
-            });
-          if (matrix.length >= 2) matrices.push(matrix);
-        });
-
-        // 仅提取表格外段落，防止重复抽取挤掉末尾门槛说明
-        const textLines = [];
-        $('w\\:body > w\\:p').each((_, p) => {
-          const line = cleanCell(
-            $(p)
-              .find('w\\:t')
-              .map((__, t) => $(t).text())
-              .get()
-              .join('')
-          );
-          if (line.length >= 4) textLines.push(line);
-        });
-        if (textLines.length < 5) {
-          $('w\\:p').each((_, p) => {
-            if ($(p).parents('w\\:tbl').length > 0) return;
-            const line = cleanCell(
-              $(p)
-                .find('w\\:t')
-                .map((__, t) => $(t).text())
-                .get()
-                .join('')
-            );
-            if (line.length >= 4) textLines.push(line);
-          });
-        }
-
-        resolve({
-          ok: true,
-          kind: 'docx',
-          sourceName,
-          matrices,
-          textLines: textLines.slice(0, 500),
-        });
+      zipfile.on('end', () => {
+        finishResolve({ ok: true, kind: 'docx', sourceName, matrices: [], textLines: [] });
       });
-      zipfile.on('error', reject);
+      zipfile.on('error', (zErr) => finishReject(zErr));
     });
   });
 }
 
 async function parseDoc(buf, sourceName, req) {
   const nodeRequire = createRequire(import.meta.url);
-  const WordExtractor = nodeRequire(loadFromBase(req.baseNodeModules, 'word-extractor/index.js') || 'word-extractor');
+  // word-extractor 的入口为 lib/word.js（无 index.js）
+  const WordExtractor = nodeRequire(
+    loadFromBase(req.baseNodeModules, 'word-extractor/lib/word.js') ||
+      loadFromBase(req.baseNodeModules, 'word-extractor/index.js') ||
+      'word-extractor'
+  );
   const extractor = new WordExtractor();
   const doc = await extractor.extract(buf);
   const body = doc.getBody() || '';
@@ -381,11 +609,23 @@ function extractZipEntries(buf, req) {
         return;
       }
       const files = [];
-      let totalBytes = 0;
-      let count = 0;
+      let acceptedBytes = 0;
+      let streamedBytes = 0;
+      let settled = false;
+      const finishResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const finishReject = (e) => {
+        if (settled) return;
+        settled = true;
+        reject(e);
+      };
 
       zipfile.readEntry();
       zipfile.on('entry', (entry) => {
+        if (settled) return;
         const rawName = decodeZipFileName(entry, iconv).replace(/\\/g, '/');
         if (rawName.endsWith('/') || rawName.includes('..') || rawName.startsWith('__MACOSX/')) {
           zipfile.readEntry();
@@ -396,8 +636,11 @@ function extractZipEntries(buf, req) {
           zipfile.readEntry();
           return;
         }
-        count += 1;
-        if (count > MAX_ZIP_ENTRIES || entry.uncompressedSize > MAX_ZIP_SINGLE_BYTES) {
+        if (files.length >= MAX_ZIP_ENTRIES) {
+          finishResolve({ ok: true, kind: 'zip', files });
+          return;
+        }
+        if (entry.uncompressedSize > MAX_ZIP_SINGLE_BYTES) {
           zipfile.readEntry();
           return;
         }
@@ -409,31 +652,49 @@ function extractZipEntries(buf, req) {
           const chunks = [];
           let curBytes = 0;
           let overflow = false;
+          let advanced = false;
+          const advanceNext = () => {
+            if (advanced || settled) return;
+            advanced = true;
+            if (acceptedBytes >= MAX_ZIP_TOTAL_BYTES || streamedBytes >= MAX_ZIP_STREAMED_BYTES || files.length >= MAX_ZIP_ENTRIES) {
+              finishResolve({ ok: true, kind: 'zip', files });
+              return;
+            }
+            zipfile.readEntry();
+          };
           stream.on('data', (c) => {
+            if (overflow || settled) return;
             curBytes += c.length;
-            totalBytes += c.length;
-            if (curBytes > MAX_ZIP_SINGLE_BYTES || totalBytes > MAX_ZIP_TOTAL_BYTES) {
+            streamedBytes += c.length;
+            if (
+              curBytes > MAX_ZIP_SINGLE_BYTES ||
+              acceptedBytes + curBytes > MAX_ZIP_TOTAL_BYTES ||
+              streamedBytes > MAX_ZIP_STREAMED_BYTES
+            ) {
               overflow = true;
               stream.destroy();
+              advanceNext();
               return;
             }
             chunks.push(c);
           });
           stream.on('end', () => {
-            if (!overflow) {
+            if (!overflow && acceptedBytes + curBytes <= MAX_ZIP_TOTAL_BYTES) {
+              acceptedBytes += curBytes;
               files.push({
                 name: path.basename(rawName),
                 ext: ext.slice(1),
                 base64: Buffer.concat(chunks).toString('base64'),
               });
             }
-            zipfile.readEntry();
+            advanceNext();
           });
-          stream.on('error', () => zipfile.readEntry());
+          stream.on('close', () => advanceNext());
+          stream.on('error', () => advanceNext());
         });
       });
-      zipfile.on('end', () => resolve({ ok: true, kind: 'zip', files }));
-      zipfile.on('error', reject);
+      zipfile.on('end', () => finishResolve({ ok: true, kind: 'zip', files }));
+      zipfile.on('error', finishReject);
     });
   });
 }

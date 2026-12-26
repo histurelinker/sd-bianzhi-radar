@@ -4,7 +4,6 @@ import { CrawlProgress, EnrichProgress } from '@shared/types';
 interface Props {
   crawlProgress: CrawlProgress;
   enrichProgress: EnrichProgress;
-  onCancelCrawl: () => void;
   onCancelEnrich: () => void;
 }
 

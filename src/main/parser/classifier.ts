@@ -47,7 +47,7 @@ const FIXED_INSTITUTION_CITY: Array<{ re: RegExp; city: string; county?: string 
 const AMBIGUOUS_COUNTY_SHORTS = new Set([
   '市中', '河东', '泰山', '惠民', '东港', '福山', '高密', '平原',
   '东平', '河口', '天桥', '牡丹', '市南', '市北', '钢城', '山亭',
-  '莱山', '东昌', '德城', '陵城', '滨城', '岚山', '临港',
+  '莱山', '东昌', '德城', '陵城', '滨城', '岚山', '临港', '东营',
 ]);
 
 // 正文防误归因噪音词（剥离后再做地市扫描）
@@ -265,19 +265,21 @@ export function inferCityAndCounty(
         if (c === '市中区' && sourceCity !== reg.city && !cleanTitle.includes(reg.city)) continue;
         return { city: reg.city, county: c };
       }
-      if (shortC.length >= 2 && !AMBIGUOUS_COUNTY_SHORTS.has(shortC) && cleanTitle.includes(shortC)) {
+      if (shortC.length >= 2 && shortC !== reg.city && !AMBIGUOUS_COUNTY_SHORTS.has(shortC) && cleanTitle.includes(shortC)) {
         return { city: reg.city, county: c };
       }
     }
   }
 
-  // 4. 标题匹配地市
+  // 4. 标题匹配地市（市属/市直/全市公告不从正文通讯地址误推断到单一区县 R2-B9）
+  const isMunicipalWideTitle = /(?:市属|市直|全市|市.{0,6}(?:局|委|办|政府|院|中心))/.test(cleanTitle);
   if (sourceCity && sourceCity !== '省直') {
-    // 尝试从正文匹配该市下辖带完整后缀的区县
-    const reg = SHANDONG_REGIONS.find((r) => r.city === sourceCity);
-    if (reg) {
-      for (const c of reg.counties) {
-        if (cleanBody.includes(c)) return { city: sourceCity, county: c };
+    if (!isMunicipalWideTitle) {
+      const reg = SHANDONG_REGIONS.find((r) => r.city === sourceCity);
+      if (reg) {
+        for (const c of reg.counties) {
+          if (cleanBody.includes(c)) return { city: sourceCity, county: c };
+        }
       }
     }
     return { city: sourceCity, county: sourceCounty || '' };
@@ -286,7 +288,7 @@ export function inferCityAndCounty(
   for (const reg of SHANDONG_REGIONS) {
     if (cleanTitle.includes(reg.city)) {
       for (const c of reg.counties) {
-        if (cleanTitle.includes(c) || cleanBody.includes(c)) {
+        if (cleanTitle.includes(c) || (!isMunicipalWideTitle && cleanBody.includes(c))) {
           return { city: reg.city, county: c };
         }
       }

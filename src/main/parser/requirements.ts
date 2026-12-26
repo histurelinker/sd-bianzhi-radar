@@ -108,6 +108,7 @@ function matchShortMajorSafely(scanText: string, major: string): boolean {
   }
   // 2 字专业必须处于专业列举语境中，并避开固定干扰词
   const safeCleaned = scanText
+    .replace(/(?:宪法和法律|宪法、法律|国家法律|法律法规|法律规定|法律责任|法律意识|法律顾问|法律援助|社会保险|养老保险|医疗保险|失业保险|工伤保险|生育保险|教育部门|教育系统|教育工作|教育教学|农业农村|农业技术|林业局|体育局|建筑施工|设计院)/g, '')
     .replace(/(?:英语[四六]级|大学英语|英语水平|英语能力|英语口语|英语成绩)/g, '')
     .replace(/(?:宪法学|民商法学|刑法学|行政法学|经济法学|诉讼法学|国际法学|政法学院|司法学|方法学|无法学)/g, '')
     .replace(/(?:中药学|动物药学|临床药学|海洋药学|医药学)/g, '')
@@ -248,15 +249,29 @@ export function extractAnnouncementRequirements(
     scopeMap.minEducation = 'partial_position_hint';
   }
 
+  // 先剥离“不含非全日制/不接受非全日制”等反向排除子句，避免反判 requireFullTime 为 false
+  const condForFullTimeNeg = condText
+    .replace(/(?:不含|不包括|不接受|不招|拒绝)[^，。；;\n]{0,8}非全日制/g, '')
+    .replace(/非全日制[^，。；;\n]{0,8}(?:不得|不可|不能|除外)/g, '');
+  const explicitlyExcludesPartTime =
+    /(?:不含|不包括|不接受|不招|拒绝)[^，。；;\n]{0,8}非全日制|非全日制[^，。；;\n]{0,8}(?:不得|不可|不能|除外)/.test(condText);
   const requireFullTime =
-    /(?:具有|须为|要求|限).{0,10}全日制(?:普通)?(?:高校|高等|大学|本科|研究生|学历)/.test(condText) &&
-    !/(非全日制|不限全日制|同等对待|同等享受|部分岗位要求全日制)/.test(condText);
+    (explicitlyExcludesPartTime ||
+      /(?:具有|须为|要求|限).{0,10}全日制(?:普通)?(?:高校|高等|大学|本科|研究生|学历)/.test(condText)) &&
+    !/(非全日制|不限全日制|同等对待|同等享受|部分岗位要求全日制)/.test(condForFullTimeNeg);
   if (requireFullTime) scopeMap.requireFullTime = 'announcement_universal';
 
+  // R2-A5：按子句拆分判定学位硬门槛，跳过放宽/免笔试/补贴/部分岗位/未按期等修饰句，绝不把“取得博士学位者放宽至45岁”误判为全局必须有学位
+  const degreeClauses = condText.split(/[。；;\n]+/).map((s) => s.trim()).filter(Boolean);
   const requireDegree =
-    /(?:须取得|应取得|须具有|应具有|具备|要求)[^。；;\n]{0,12}(?:相应学位|对应学位|学士及以上学位|硕士及以上学位|博士学位|学历及(?:相应)?学位)/.test(
-      condText
-    ) && !/(?:不要求学位|无学位要求|部分岗位要求学位)/.test(condText);
+    !/(?:不要求学位|无学位要求|部分岗位要求学位)/.test(condText) &&
+    degreeClauses.some(
+      (clause) =>
+        !/(?:放宽|优先|免笔试|直接面试|补贴|安家费|部分岗位|未按期|暂未|尚未|不得|不能)/.test(clause) &&
+        /(?:须取得|应取得|并取得|要求取得|须具有|应具有|具备|要求)[^。；;\n]{0,14}(?:相应学位|对应学位|学士(?:及以上|以上)?学位|硕士(?:及以上|以上)?学位|博士(?:及以上|以上)?学位|学历及(?:相应)?学位)/.test(
+          clause
+        )
+    );
   if (requireDegree) scopeMap.requireDegree = 'announcement_universal';
 
   const educationText = minEducation
@@ -667,12 +682,15 @@ export function extractAnnouncementRequirements(
         ''
       );
     const majorLines = conditionLines.filter((l) => /专业|学科|类/.test(l) && l.length < 280);
-    const scanText = stripEduMetaNoise(majorLines.length > 0 ? majorLines.join(' ') : majorProbe);
+    const hasExplicitMajorContext = majorLines.length > 0;
+    const scanText = stripEduMetaNoise(hasExplicitMajorContext ? majorLines.join(' ') : majorProbe);
+    const GENERIC_TWO_CHAR_MAJORS = new Set(['法律', '保险', '教育', '农业', '林业', '体育', '建筑', '设计']);
     for (const entry of MAJOR_TAXONOMY) {
       if (scanText.includes(entry.category) && !majorsMentioned.includes(entry.category)) {
         majorsMentioned.push(entry.category);
       }
       for (const m of entry.majors) {
+        if (!hasExplicitMajorContext && m.length <= 2 && GENERIC_TWO_CHAR_MAJORS.has(m)) continue;
         if (!majorsMentioned.includes(m) && matchShortMajorSafely(scanText, m)) {
           majorsMentioned.push(m);
         }
@@ -680,7 +698,8 @@ export function extractAnnouncementRequirements(
     }
     const hasReferTable = /(?:详见|见|按|参照).{0,10}(?:岗位表|职位表|附件|汇总表|需求表|计划表|目录)/.test(condText);
     const hasEtcTruncation = /(?:等专业|等相关专业|等学科)/.test(scanText);
-    majorsExtractionComplete = majorsMentioned.length > 0 && !hasReferTable && !hasEtcTruncation;
+    // 仅有明确专业条件行时才允许标记 majorsExtractionComplete=true（防止正文兜底扫描误硬拒）
+    majorsExtractionComplete = hasExplicitMajorContext && majorsMentioned.length > 0 && !hasReferTable && !hasEtcTruncation;
   } else {
     majorsExtractionComplete = true;
   }

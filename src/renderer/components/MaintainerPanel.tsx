@@ -92,6 +92,20 @@ export const MaintainerPanel: React.FC<Props> = ({
     }
   }, [appVersion]);
 
+  useEffect(() => {
+    if (!editing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.querySelector('[data-popover-open="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setEditing(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [editing]);
+
   const [notice, setNotice] = useState('');
 
   const healthMap = useMemo(() => {
@@ -106,15 +120,18 @@ export const MaintainerPanel: React.FC<Props> = ({
     let ok = 0;
     let warn = 0;
     let err = 0;
+    let enabledErr = 0;
     let idle = 0;
     for (const s of sources) {
       const st = healthMap.get(s.id)?.status || 'idle';
       if (st === 'ok') ok++;
       else if (st === 'warn') warn++;
-      else if (st === 'error') err++;
-      else idle++;
+      else if (st === 'error') {
+        err++;
+        if (s.enabled) enabledErr++;
+      } else idle++;
     }
-    return { ok, warn, err, idle };
+    return { ok, warn, err, enabledErr, idle };
   }, [sources, healthMap]);
 
   const filtered = sources.filter((s) => {
@@ -141,9 +158,13 @@ export const MaintainerPanel: React.FC<Props> = ({
       name: editing.name.trim(),
       url: editing.url.trim(),
     };
-    await onUpsertSource(toSave);
-    setEditing(null);
-    setNotice(`已保存「${toSave.name}」，可点击上方按钮推送规则热更新。`);
+    try {
+      await onUpsertSource(toSave);
+      setEditing(null);
+      setNotice(`已保存「${toSave.name}」，可点击上方按钮推送规则热更新。`);
+    } catch (e) {
+      setNotice(`保存站点失败：${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const handlePublish = async () => {
@@ -205,7 +226,11 @@ export const MaintainerPanel: React.FC<Props> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void onExportLocal()}
+              onClick={() =>
+                void onExportLocal().catch((e) =>
+                  setNotice(`导出规则包失败：${e instanceof Error ? e.message : String(e)}`)
+                )
+              }
               className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#F3F5F8] text-[#334155] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-[#5B677A]" />
@@ -213,7 +238,11 @@ export const MaintainerPanel: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              onClick={() => void onImportLocal()}
+              onClick={() =>
+                void onImportLocal().catch((e) =>
+                  setNotice(`导入规则包失败：${e instanceof Error ? e.message : String(e)}`)
+                )
+              }
               className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#F3F5F8] text-[#334155] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 text-[#5B677A]" />
@@ -385,7 +414,7 @@ export const MaintainerPanel: React.FC<Props> = ({
               ]}
             />
 
-            {summary.err > 0 && (
+            {summary.enabledErr > 0 && (
               <button
                 type="button"
                 disabled={retestingFailed}
@@ -395,7 +424,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                   );
                   if (!failedSources.length) return;
                   setRetestingFailed(true);
-                  setNotice(`开始逐个重测 ${failedSources.length} 个异常源...`);
+                  setNotice(`开始逐个重测 ${failedSources.length} 个已启用的异常源...`);
                   try {
                     for (let i = 0; i < failedSources.length; i++) {
                       const s = failedSources[i];
@@ -403,6 +432,8 @@ export const MaintainerPanel: React.FC<Props> = ({
                       await onTestSingle(s.id);
                     }
                     setNotice(`已完成 ${failedSources.length} 个异常源的批量重测。`);
+                  } catch (e) {
+                    setNotice(`批量重测中断：${e instanceof Error ? e.message : String(e)}`);
                   } finally {
                     setRetestingFailed(false);
                   }
@@ -410,7 +441,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                 className="h-8 px-3 rounded-lg bg-amber-50 hover:bg-amber-100 disabled:opacity-50 border border-amber-200 text-amber-900 text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${retestingFailed ? 'animate-spin' : ''}`} />
-                {retestingFailed ? '批量重测中...' : `一键重测异常源 (${summary.err})`}
+                {retestingFailed ? '批量重测中...' : `一键重测异常源 (${summary.enabledErr})`}
               </button>
             )}
           </div>
@@ -455,7 +486,11 @@ export const MaintainerPanel: React.FC<Props> = ({
                           <Switch
                             size="sm"
                             checked={s.enabled}
-                            onChange={(v) => void onUpsertSource({ ...s, enabled: v })}
+                            onChange={(v) =>
+                              void onUpsertSource({ ...s, enabled: v }).catch((e) =>
+                                setNotice(`切换站点状态失败：${e instanceof Error ? e.message : String(e)}`)
+                              )
+                            }
                             ariaLabel={`启用 ${s.name}`}
                           />
                         </td>
@@ -498,9 +533,14 @@ export const MaintainerPanel: React.FC<Props> = ({
                         <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-0.5">
                           <button
                             type="button"
-                            onClick={() => void onTestSingle(s.id)}
+                            onClick={() =>
+                              void Promise.resolve(onTestSingle(s.id)).catch((e) =>
+                                setNotice(`单站测活失败：${e instanceof Error ? e.message : String(e)}`)
+                              )
+                            }
                             className="p-1.5 rounded-lg hover:bg-[#EEF3FF] text-[#1D4ED8] cursor-pointer"
                             title="立即单站测活"
+                            aria-label={`立即单站测活 ${s.name}`}
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
                           </button>
@@ -509,6 +549,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                             onClick={() => setEditing({ ...s })}
                             className="p-1.5 rounded-lg hover:bg-slate-100 text-[#475569] cursor-pointer"
                             title="编辑规则"
+                            aria-label={`编辑规则 ${s.name}`}
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
@@ -516,11 +557,14 @@ export const MaintainerPanel: React.FC<Props> = ({
                             type="button"
                             onClick={() => {
                               if (window.confirm(`确定删除招聘网站「${s.name}」吗？`)) {
-                                void onDeleteSource(s.id);
+                                void onDeleteSource(s.id).catch((e) =>
+                                  setNotice(`删除站点失败：${e instanceof Error ? e.message : String(e)}`)
+                                );
                               }
                             }}
                             className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600 cursor-pointer"
                             title="删除站点"
+                            aria-label={`删除站点 ${s.name}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -540,6 +584,11 @@ export const MaintainerPanel: React.FC<Props> = ({
         <div
           role="dialog"
           aria-modal="true"
+          aria-label={editing.id ? '编辑招聘网站规则' : '新增招聘网站'}
+          data-detail-overlay="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditing(null);
+          }}
           className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
         >
           <div className="w-full max-w-md rounded-2xl bg-white p-5 space-y-4 shadow-modal border border-slate-200/90">

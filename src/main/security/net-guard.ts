@@ -45,17 +45,77 @@ export function isPrivateOrReservedIpv4(ip: string): boolean {
   return false;
 }
 
+function expandIpv6ToHextets(ip: string): number[] | null {
+  const cleaned = ip.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!cleaned) return null;
+  let work = cleaned;
+  // 处理末尾内嵌 IPv4 点分十进制（如 ::ffff:127.0.0.1）
+  const lastColon = work.lastIndexOf(':');
+  if (lastColon >= 0 && work.slice(lastColon + 1).includes('.')) {
+    const v4 = work.slice(lastColon + 1);
+    const octets = v4.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = work.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+  const fullParts = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (fullParts.length !== 8) return null;
+  const hextets: number[] = [];
+  for (const seg of fullParts) {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    hextets.push(parseInt(seg, 16));
+  }
+  return hextets;
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+}
+
 /**
- * 判断 IPv6 地址是否属于环回/内网/链路本地
+ * 判断 IPv6 地址是否属于环回/未指定/内网/链路本地/组播/内嵌私网 IPv4（兼容 WHATWG hex 规范化形式 ::ffff:7f00:1）
  */
 export function isPrivateOrReservedIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
-  if (/^fe[89ab]/i.test(lower)) return true; // Link-local fe80::/10
-  // IPv4-mapped IPv6 (::ffff:127.0.0.1)
-  const v4Mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (v4Mapped) return isPrivateOrReservedIpv4(v4Mapped[1]);
+  const h = expandIpv6ToHextets(ip);
+  if (!h) return true;
+  const allZeroPrefix6 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  // ::/128 (unspecified) & ::1/128 (loopback) & ::/96 (deprecated IPv4-compatible, e.g. ::127.0.0.1)
+  if (allZeroPrefix6) {
+    if (h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+    return isPrivateOrReservedIpv4(hextetsToIpv4(h[6], h[7]));
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6, e.g. ::ffff:7f00:1 / ::ffff:169.254.169.254)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return isPrivateOrReservedIpv4(hextetsToIpv4(h[6], h[7]));
+  }
+  // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64 well-known / local-use)
+  if (h[0] === 0x0064 && h[1] === 0xff9b) {
+    if (h[2] === 0x0001) return true;
+    if (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return isPrivateOrReservedIpv4(hextetsToIpv4(h[6], h[7]));
+    }
+  }
+  // 2002::/16 (6to4 carrying embedded IPv4 in h[1..2])
+  if (h[0] === 0x2002) {
+    return isPrivateOrReservedIpv4(hextetsToIpv4(h[1], h[2]));
+  }
+  // fc00::/7 (Unique Local Address)
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (Link-Local) & fec0::/10 (Site-Local)
+  if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xffc0) === 0xfec0) return true;
+  // ff00::/8 (Multicast)
+  if ((h[0] & 0xff00) === 0xff00) return true;
+  // 100::/64 (Discard-Only)
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
   return false;
 }
 
@@ -63,7 +123,7 @@ export function isPrivateOrReservedIpv6(ip: string): boolean {
  * 判断主机名/IP 是否指向本机或内网（用于拦截爬虫/附件/SPA SSRF）
  */
 export function isPrivateOrLocalHostname(hostname: string): boolean {
-  const h = (hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const h = (hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
   if (
     h === 'localhost' ||
@@ -130,14 +190,17 @@ export function assertPathInsideRoot(rootDir: string, targetPath: string): strin
   if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(rootPrefix)) {
     throw new Error(`路径越界拦截：${targetPath}`);
   }
-  // 检查目标及已存在祖先目录不是 symlink/junction
+  // 检查目标及已存在祖先目录不是 symlink/junction（用 lstatSync 防悬空软链绕过 existsSync）
   let cur = resolvedTarget;
   while (cur.length >= resolvedRoot.length) {
-    if (fs.existsSync(cur)) {
+    try {
       const st = fs.lstatSync(cur);
       if (st.isSymbolicLink()) {
         throw new Error(`安全策略拒绝符号链接/目录联接：${cur}`);
       }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') throw e;
     }
     if (cur === resolvedRoot) break;
     const parent = path.dirname(cur);

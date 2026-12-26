@@ -4,6 +4,17 @@ import path from 'node:path';
 
 export type LogLevel = 'INFO' | 'WARN' | 'ERROR';
 
+export function sanitizeLogText(msg: string): string {
+  return String(msg || '')
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1***REDACTED***')
+    .replace(/(sk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9\-_]{4})[A-Za-z0-9\-_]{10,}/g, '$1***REDACTED***')
+    .replace(/(github_pat_[A-Za-z0-9_]{4})[A-Za-z0-9_]{10,}/g, '$1***REDACTED***')
+    .replace(/(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{10,}/g, '$1***REDACTED***')
+    .replace(/(AIza[A-Za-z0-9\-_]{4})[A-Za-z0-9\-_]{16,}/g, '$1***REDACTED***')
+    .replace(/([a-z][a-z0-9+\-.]*:\/\/[^:@/\s]+:)[^@/\s]+(@)/gi, '$1***REDACTED***$2')
+    .replace(/([?&](?:api_?key|access_?token|token|secret)=)[^&\s]+/gi, '$1***REDACTED***');
+}
+
 const MAX_LOG_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_ROTATED_FILES = 3;
 
@@ -73,11 +84,8 @@ export class RollingLogger {
     } else {
       msg = String(detail);
     }
-    // 脱敏常见 API Key / Bearer Token 防止意外写入日志
-    const sanitized = msg
-      .replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1***REDACTED***')
-      .replace(/(sk-[A-Za-z0-9]{6})[A-Za-z0-9\-_]{10,}/g, '$1***REDACTED***')
-      .replace(/(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{10,}/g, '$1***REDACTED***');
+    // 脱敏常见 API Key / Bearer Token / URL 凭据防止意外写入日志
+    const sanitized = sanitizeLogText(msg);
     try {
       fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
       this.rotateIfNeeded();
@@ -132,7 +140,12 @@ export class RollingLogger {
     try {
       const bootLog = path.join(this.userDataDir, 'hot-app', 'bootstrap.log');
       if (fs.existsSync(bootLog)) {
-        bootstrapTail = fs.readFileSync(bootLog, 'utf-8').split(/\r?\n/).filter(Boolean).slice(-80);
+        bootstrapTail = fs
+          .readFileSync(bootLog, 'utf-8')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .slice(-80)
+          .map((line) => sanitizeLogText(line));
       }
     } catch {
       // ignore
@@ -154,12 +167,21 @@ export class RollingLogger {
         isHotLoaded: extra.isHotLoaded,
         rulesVersion: extra.rulesVersion,
       },
-      hotAppState: extra.hotAppState,
+      hotAppState:
+        extra.hotAppState && typeof extra.hotAppState === 'object'
+          ? (() => {
+              const hs = extra.hotAppState as Record<string, unknown>;
+              return {
+                ...hs,
+                lastError: typeof hs.lastError === 'string' ? sanitizeLogText(hs.lastError) : hs.lastError,
+              };
+            })()
+          : extra.hotAppState,
       dbStats: extra.dbStats,
       sourceHealthSummary: extra.sourceHealthSummary,
       ocrCapability: extra.ocrCapability || null,
       uncaughtCount: this.uncaughtCount,
-      recentRuntimeLogs: this.readTailLines(200),
+      recentRuntimeLogs: this.readTailLines(200).map(sanitizeLogText),
       recentBootstrapLogs: bootstrapTail,
     };
   }

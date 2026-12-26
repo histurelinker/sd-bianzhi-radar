@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, UserCheck, Users, X } from 'lucide-react';
 import { CandidateProfile, TrialProfilePreset } from '@shared/types';
 import { DEFAULT_CANDIDATE_PROFILE, EDU_LABEL } from '@shared/matcher';
@@ -29,6 +29,13 @@ export const TrialProfileModal: React.FC<Props> = ({
   const [editingId, setEditingId] = useState<string | 'new' | null>(null);
   const [label, setLabel] = useState('');
   const [formSeq, setFormSeq] = useState(0);
+
+  useEffect(() => {
+    if (!open) {
+      setEditingId(null);
+      setLabel('');
+    }
+  }, [open]);
 
   if (!open) return null;
 
@@ -73,6 +80,7 @@ export const TrialProfileModal: React.FC<Props> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭亲友试算管理"
             className="p-1.5 rounded-lg text-[#5B677A] hover:bg-slate-200/70 hover:text-[#0F172A] cursor-pointer"
           >
             <X className="w-4 h-4" />

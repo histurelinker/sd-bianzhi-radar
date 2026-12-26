@@ -145,6 +145,14 @@ export function normalizeMajorToken(s: string): string {
   const upper = preCleaned.toUpperCase();
   if (MAJOR_ALIAS_MAP[upper]) return MAJOR_ALIAS_MAP[upper];
 
+  // 先识别剥离括号/代码后的英文简称别名（如 "MBA（125100）" -> "MBA" -> "工商管理"）
+  const noParenUpper = preCleaned
+    .replace(/[（(][^)）]{0,28}[)）]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/(?:专业|硕士|方向)+$/g, '')
+    .toUpperCase();
+  if (MAJOR_ALIAS_MAP[noParenUpper]) return MAJOR_ALIAS_MAP[noParenUpper];
+
   const stripped = preCleaned
     .replace(/[（(][^)）]{0,28}[)）]/g, '')
     .replace(/[A-Za-z0-9.\-_]+/g, '')
@@ -153,6 +161,7 @@ export function normalizeMajorToken(s: string): string {
     .replace(/(?:等专业|等学科|专业|方向|及以上|以上|均可|等)+$/g, '')
     .trim();
 
+  if (MAJOR_ALIAS_MAP[stripped]) return MAJOR_ALIAS_MAP[stripped];
   return stripped;
 }
 
@@ -160,8 +169,27 @@ function normalizeForLookup(name: string): string {
   return name.replace(/[（(][^)）]*[)）]/g, '').replace(/\s+/g, '').trim();
 }
 
+// 统计在本科/研究生目录间重号的 6 位专业代码（如 030103 同时是本科监狱学与硕士宪法学），匹配时须校验同行文字防串台
+const COLLIDING_SIX_DIGIT_CODES = (() => {
+  const namesByCode = new Map<string, Set<string>>();
+  for (const entry of MAJOR_TAXONOMY) {
+    for (const item of entry.majorItems || []) {
+      if (item.code.length === 6 && !item.code.endsWith('00')) {
+        const set = namesByCode.get(item.code) || new Set<string>();
+        set.add(normalizeForLookup(item.name));
+        namesByCode.set(item.code, set);
+      }
+    }
+  }
+  const dup = new Set<string>();
+  for (const [code, names] of namesByCode.entries()) {
+    if (names.size > 1) dup.add(code);
+  }
+  return dup;
+})();
+
 /**
- * 保护复合专名（如“计算机科学与技术”“汉语言文学”）后按连接词拆分专业列表（修复“汉语言文学和新闻学”粘连）
+ * 保护复合专名（如“计算机科学与技术”“汉语言文学”）后按连接词及多字换行空格拆分专业列表
  */
 export function splitMajorClauseTokens(text: string): string[] {
   if (!text) return [];
@@ -177,7 +205,9 @@ export function splitMajorClauseTokens(text: string): string[] {
   }
 
   const parts = working
-    .split(/[、,，;；。\n\r/|]+|以及|或者|或|(?<=[\u4e00-\u9fa5_])(?:与|及|和)(?=[\u4e00-\u9fa5_])/)
+    .split(
+      /[、,，;；。\n\r/|]+|以及|或者|或|(?<=[\u4e00-\u9fa5_])(?:与|及|和)(?=[\u4e00-\u9fa5_])|(?<=[\u4e00-\u9fa5]{2}|[0-9\u4e00-\u9fa5][)）]|__)\s+(?=[\u4e00-\u9fa5]{2}|__CMP\d+__|[A-Za-z]?\d{4,6})/
+    )
     .map((part) => {
       let restored = part;
       for (let i = 0; i < placeholders.length; i += 1) {
@@ -250,10 +280,10 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
     if (specKey) specSet.add(specKey);
 
     const inputCodes = extractMajorCodes(input);
+    const matchedSixDigitInputCodes = new Set<string>();
     for (const c of inputCodes) {
       if (c.length === 6) {
         exactCodeSet.add(c);
-        categoryCodeSet.add(c.slice(0, 4));
       } else if (c.length === 4) {
         categoryCodeSet.add(c);
       }
@@ -286,15 +316,22 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
       for (const item of entry.majorItems || []) {
         const mn = normalizeForLookup(item.name);
         const aliasTarget = MAJOR_ALIAS_MAP[norm] || norm;
-        const codeHit =
-          inputCodes.some((ic) => ic === item.code || (ic.length === 6 && item.code === ic));
         const nameHit = Boolean(norm && (mn === norm || mn === aliasTarget));
+        const rawCodeHit = inputCodes.some((ic) => ic === item.code || (ic.length === 6 && item.code === ic));
+        // 若为本硕重号 6 位代码（如 040201 体育教育 vs 基础心理学）且用户同时填写了中文名，中文名不一致时绝不跨类误认
+        const codeHit =
+          rawCodeHit &&
+          !(COLLIDING_SIX_DIGIT_CODES.has(item.code) && norm.length >= 2 && !nameHit);
         if (nameHit || codeHit) {
           hitMajor = true;
+          if (codeHit && item.code.length === 6) matchedSixDigitInputCodes.add(item.code);
           if (item.code.length === 6 && !item.code.endsWith('00')) {
             exactCodeSet.add(item.code);
-            categoryCodeSet.add(item.code.slice(0, 4));
-          } else if (item.code.length >= 4) {
+            // 仅当 4 位前缀与所属大类代码一致时加入 categoryCodeSet，防止研究生代码 040201 跨类污染本科 0402 体育学类
+            if (item.code.slice(0, 4) === entry.code) {
+              categoryCodeSet.add(item.code.slice(0, 4));
+            }
+          } else if (item.code.length >= 4 && item.code.slice(0, 4) === entry.code) {
             categoryCodeSet.add(item.code.slice(0, 4));
           }
         }
@@ -318,6 +355,13 @@ export function expandUserMajors(rawMajors: string[]): ExpandedMajorProfile {
           disciplineSet.add(da);
         }
         displaySet.add(`${entry.category}（${entry.discipline}）`);
+      }
+    }
+
+    // 仅当 6 位输入代码未命中内置目录任何条目时，才保守兜底取其前 4 位类码
+    for (const c of inputCodes) {
+      if (c.length === 6 && !matchedSixDigitInputCodes.has(c)) {
+        categoryCodeSet.add(c.slice(0, 4));
       }
     }
   }
@@ -414,15 +458,17 @@ function matchesExclusionSegment(excludedSeg: string, expanded: ExpandedMajorPro
       return `代码 ${ec} 类`;
     }
   }
-  // 2) 带方向括号的精准排除（如 不含法律(非法学) / 不含学科教学(语文)）
-  const exclSpecs = splitMajorClauseTokens(excludedSeg)
+  // 2) 带方向括号的精准排除（如 不含法律(非法学) / 不含学科教学(语文)）——含方向键的词仅按方向键精确比对，绝不退化匹配裸词“法律”误伤法律(法学)
+  const rawExclParts = splitMajorClauseTokens(excludedSeg);
+  const exclSpecs = rawExclParts
     .map((t) => extractSpecializationKey(t))
     .filter((x): x is string => Boolean(x));
   for (const sp of expanded.exactSpecs) {
     if (exclSpecs.includes(sp)) return sp;
   }
-  // 3) 具体专业名或大类名排除（如 不含软件工程 / 不含计算机类）
-  const exclTokens = splitMajorClauseTokens(excludedSeg)
+  // 3) 具体专业名或大类名排除（跳过已带细分方向键的条目，防“不含法律(非法学)”误杀“法律(法学)”）
+  const exclTokens = rawExclParts
+    .filter((t) => !extractSpecializationKey(t))
     .map((t) => normalizeMajorToken(t))
     .filter((t) => t.length >= 2);
   for (const et of exclTokens) {
@@ -456,12 +502,33 @@ export function matchMajorRequirement(
     };
   }
 
-  // 1. 平衡括号扫描：区分 `不含/除外`（排除条款）与 `仅限/限`（收窄子集）
+  // 1. 平衡括号扫描：区分 `不含/除外`（排除条款）与 `仅限/限`（仅收窄紧邻前置大类，不误抹掉并列兄弟专业与非专业限定词如“限全日制/限普通高等教育全日制本科”）
+  const NON_MAJOR_LIMITER_RE =
+    /^(?:普通高等教育|国民教育|国家承认|高等院校|高校|全日制|非全日制|应届|应届生|应届毕业生|往届|男性|女性|男|女|中共党员|党员|团员|本科|硕士|博士|大专|专科|研究生|学历|学位|第一学历|户籍|生源|山东|本省|本市|本县|具有|取得|持有|年龄|以上|以下|定向|退役|基层|工作经历|资格|证书|执业|英语|四级|六级|双一流|985|211|省属|市属|部属|公办|民办)/;
+  const looksLikeMajorOrCode = (s: string): boolean => {
+    if (extractMajorCodes(s).length > 0) return true;
+    const tokens = splitMajorClauseTokens(s);
+    for (const rawTok of tokens) {
+      const norm = normalizeMajorToken(rawTok);
+      if (!norm || norm.length < 2) continue;
+      if (NON_MAJOR_LIMITER_RE.test(norm)) continue;
+      if (norm.endsWith('类') || /(?:工程|技术|科学|医学|护理|教育|管理|经济|金融|法律|法学|会计|审计|设计|文学|语言|软件|网络|信息|数学|物理|化学|生物|地理|历史|政治|体育|音乐|美术|新闻|传播|心理|哲学|农学|林学|建筑|土木|机械|电气|电子|通信|自动化|材料|环境|能源|化工|药学|口腔|中医|临床|统计|财政|税务|工商|行政|公共|社会|档案|图书|旅游|物流|电商|测绘|地质|矿业|水利|交通|航空|航天|兵器|核|公安|安全|食品|纺织|轻工|海洋|水产|动物|植物|草业|园艺|艺术|戏剧|影视|舞蹈|播音|方向)$/.test(norm)) {
+        return true;
+      }
+      for (const entry of MAJOR_TAXONOMY) {
+        if (entry.category === norm || entry.categoryAliases.includes(norm) || entry.majors.includes(norm)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   const parenGroups = extractTopLevelParenGroups(clean);
-  const narrowedClauses: string[] = [];
   let effectiveClean = clean;
 
-  for (const grp of parenGroups) {
+  // 从右向左处理，确保替换索引不漂移
+  for (let gi = parenGroups.length - 1; gi >= 0; gi -= 1) {
+    const grp = parenGroups[gi];
     const inner = grp.inner.trim();
     if (/^(?:不含|不包括|除去|不含以下|仅限非)/.test(inner) || /(?:除外|不招)$/.test(inner)) {
       const seg = inner
@@ -476,18 +543,34 @@ export function matchMajorRequirement(
           reason: `岗位明确排除「${hitExcl}」`,
         };
       }
-      effectiveClean = effectiveClean.replace(grp.full, ' ');
+      effectiveClean = effectiveClean.slice(0, grp.start) + ' ' + effectiveClean.slice(grp.end);
     } else if (/^(?:仅限|限|只限|限招)[：:\s]*/.test(inner) && !/方向[：:]?不限/.test(inner)) {
       const innerList = inner.replace(/^(?:仅限|限|只限|限招)[：:\s]*/, '').trim();
-      if (innerList.length >= 2) {
-        narrowedClauses.push(innerList);
-        effectiveClean = effectiveClean.replace(grp.full, ' ');
+      if (NON_MAJOR_LIMITER_RE.test(innerList) || !looksLikeMajorOrCode(innerList)) {
+        // 非专业约束括号（如 “法学类（限普通高等教育全日制本科）”）：剥离括号本身，保留外层专业大类！
+        effectiveClean = effectiveClean.slice(0, grp.start) + ' ' + effectiveClean.slice(grp.end);
+      } else if (innerList.length >= 2) {
+        // 仅用收窄后的子专业替换紧邻该括号之前的单个并列专业项，保留同列其他兄弟专业（兼容 或/和/与/及/空白 且保护复合专名）
+        const before = effectiveClean.slice(0, grp.start);
+        let maskedBefore = before;
+        for (const compound of COMPOUND_CONNECTOR_MAJORS) {
+          if (maskedBefore.includes(compound)) {
+            maskedBefore = maskedBefore.split(compound).join('x'.repeat(compound.length));
+          }
+        }
+        let lastSepIdx = -1;
+        const sepRe = /[、，,；;/|或和与及\s]/g;
+        let sm: RegExpExecArray | null;
+        while ((sm = sepRe.exec(maskedBefore)) !== null) {
+          lastSepIdx = sm.index;
+        }
+        const keptPrefix = lastSepIdx >= 0 ? before.slice(0, lastSepIdx + 1) : '';
+        effectiveClean = keptPrefix + innerList + effectiveClean.slice(grp.end);
       }
     }
   }
 
-  // 若外层被括号收窄（如 “计算机类（仅限软件工程、网络工程）”），只评估收窄后的目标列表！
-  const evalText = narrowedClauses.length > 0 ? narrowedClauses.join('、') : effectiveClean.trim();
+  const evalText = effectiveClean.trim();
 
   // 2. 严格区分带方向的专业（如 法律(非法学) vs 法律(法学)、学科教学(语文) vs 学科教学(数学)）
   if (expanded.lawNonLawOnly && /法律[（(]法学[)）]/.test(evalText) && !/法律[（(]非法学[)）]|法学类|法律硕士|法律(?![（(])/.test(evalText)) {
@@ -553,10 +636,17 @@ export function matchMajorRequirement(
     .map((t) => normalizeMajorToken(t))
     .filter((t) => t.length >= 2);
 
-  // 4.1 精确 6 位国标专业代码匹配（如岗位明确写 080902 或 085404）
+  // 4.1 精确 6 位国标专业代码匹配（对本硕重号代码需校验同行中文名不冲突，防止本科监狱学 030103 误中硕士宪法学 030103）
   const reqCodes = extractMajorCodes(evalText);
   for (const rc of reqCodes) {
     if (rc.length === 6 && expanded.exactCodes.includes(rc)) {
+      if (COLLIDING_SIX_DIGIT_CODES.has(rc)) {
+        const segWithCode = rawSegments.find((seg) => seg.includes(rc));
+        const segNorm = segWithCode ? normalizeMajorToken(segWithCode) : '';
+        if (segNorm.length >= 2 && !expanded.exactTerms.includes(segNorm)) {
+          continue;
+        }
+      }
       return { status: 'match', kind: 'exact', reason: `国标专业代码精准匹配（${rc}）` };
     }
   }
@@ -583,6 +673,17 @@ export function matchMajorRequirement(
   // 5. 专业大类匹配（仅当岗位写明 “XX类 / XX专业类 / XX及相关专业” 或 4 位专业类代码，严禁裸专业名互穿！P0-1）
   for (const rc of reqCodes) {
     if (rc.length === 4 && expanded.categoryCodes.includes(rc)) {
+      // 若岗位段同时写明了中文类别名（如“0402 体育学类”），确认中文类别名未与用户归属大类冲突（防本硕 4 位重号误中）
+      const segWithCode = rawSegments.find((seg) => seg.includes(rc));
+      const segNorm = segWithCode ? normalizeMajorToken(segWithCode) : '';
+      if (
+        segNorm.length >= 3 &&
+        segNorm.endsWith('类') &&
+        expanded.categoryTerms.length > 0 &&
+        !expanded.categoryTerms.includes(segNorm)
+      ) {
+        continue;
+      }
       return { status: 'match', kind: 'category', reason: `符合专业类代码（${rc}）` };
     }
   }

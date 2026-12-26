@@ -1,9 +1,14 @@
-!macro preInit
-  ; 仅在首次安装（注册表尚无已选路径）且存在 D 盘时，默认建议安装到 D:\齐鲁编制雷达；
-  ; 不在 preInit 提前写注册表（避免用户取消安装后残留脏注册表项），仅设置默认建议目录。
-  ReadRegStr $0 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
-  StrCmp $0 "" 0 doneDefaultDir
-    IfFileExists "D:\*.*" 0 doneDefaultDir
-      StrCpy $INSTDIR "D:\齐鲁编制雷达"
-  doneDefaultDir:
+!macro customInit
+  ; 配合 allowElevation: false（纯当前用户安装，跳过会覆盖 $INSTDIR 的 InstallMode 页）：
+  ; 仅当首次安装且不存在既有的 HKCU/HKLM 安装且未显式传入 /D= 且存在 D 盘时，默认建议安装到 D:\sd-bianzhi-radar
+  ${ifNot} ${isUpdated}
+    ${if} $hasPerUserInstallation != "1"
+    ${andIf} $hasPerMachineInstallation != "1"
+      !insertmacro GetDParameter $1
+      StrCmp $1 "" 0 doneDefaultDir
+        IfFileExists "D:\NUL" 0 doneDefaultDir
+          StrCpy $INSTDIR "D:\sd-bianzhi-radar"
+      doneDefaultDir:
+    ${endIf}
+  ${endIf}
 !macroend

@@ -179,9 +179,14 @@ function downloadHttpsBufferNode(
   timeoutMs: number,
   maxBytes: number,
   onProgress?: (loaded: number, total: number) => void,
-  redirectDepth = 0
+  redirectDepth = 0,
+  signal?: AbortSignal
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('请求已取消'));
+      return;
+    }
     let parsed: URL;
     try {
       parsed = assertPublicHttpUrl(urlStr, true);
@@ -189,6 +194,15 @@ function downloadHttpsBufferNode(
       reject(e);
       return;
     }
+
+    let settled = false;
+    let onAbort: (() => void) | null = null;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
 
     const req = https.request(
       parsed,
@@ -207,30 +221,32 @@ function downloadHttpsBufferNode(
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
           if (redirectDepth >= MAX_REDIRECT_HOPS) {
-            reject(new Error('更新重定向次数过多'));
+            done(() => reject(new Error('更新重定向次数过多')));
             return;
           }
           try {
             const next = new URL(res.headers.location, urlStr).toString();
             assertPublicHttpUrl(next, true);
-            downloadHttpsBufferNode(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
-              resolve,
-              reject
-            );
+            done(() => {
+              downloadHttpsBufferNode(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1, signal).then(
+                resolve,
+                reject
+              );
+            });
           } catch (e) {
-            reject(e);
+            done(() => reject(e));
           }
           return;
         }
         if (status < 200 || status >= 300) {
           res.resume();
-          reject(new Error(`HTTP ${status}`));
+          done(() => reject(new Error(`HTTP ${status}`)));
           return;
         }
         const total = Number(res.headers['content-length'] || 0);
         if (total > maxBytes) {
           req.destroy();
-          reject(new Error(`更新文件体积超限 (${total} > ${maxBytes})`));
+          done(() => reject(new Error(`更新文件体积超限 (${total} > ${maxBytes})`)));
           return;
         }
         const chunks: Buffer[] = [];
@@ -244,12 +260,19 @@ function downloadHttpsBufferNode(
           chunks.push(chunk);
           onProgress?.(loaded, total);
         });
-        res.on('end', () => resolve(Buffer.concat(chunks)));
-        res.on('error', reject);
+        res.on('end', () => done(() => resolve(Buffer.concat(chunks))));
+        res.on('error', (err) => done(() => reject(err)));
       }
     );
+    if (signal) {
+      onAbort = () => {
+        req.destroy(new Error('请求已取消'));
+        done(() => reject(new Error('请求已取消')));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     req.on('timeout', () => req.destroy(new Error(`下载超时 (${timeoutMs}ms)`)));
-    req.on('error', reject);
+    req.on('error', (err) => done(() => reject(err)));
     req.end();
   });
 }
@@ -263,8 +286,12 @@ function downloadHttpsBufferElectron(
   timeoutMs: number,
   maxBytes: number,
   onProgress?: (loaded: number, total: number) => void,
-  redirectDepth = 0
+  redirectDepth = 0,
+  signal?: AbortSignal
 ): Promise<Buffer> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('请求已取消'));
+  }
   assertPublicHttpUrl(urlStr, true);
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const electronMod = (() => {
@@ -285,14 +312,27 @@ function downloadHttpsBufferElectron(
 
   return new Promise<Buffer>((resolve, reject) => {
     let settled = false;
+    let onAbort: (() => void) | null = null;
     const done = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort);
       fn();
     };
 
     const req = electronMod.net!.request!({ method: 'GET', url: urlStr, redirect: 'manual' });
+    if (signal) {
+      onAbort = () => {
+        try {
+          req.abort();
+        } catch {
+          // ignore
+        }
+        done(() => reject(new Error('请求已取消')));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
       try {
         req.abort();
@@ -319,7 +359,7 @@ function downloadHttpsBufferElectron(
         const next = new URL(redirectUrl, urlStr).toString();
         assertPublicHttpUrl(next, true);
         done(() => {
-          downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+          downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1, signal).then(
             resolve,
             reject
           );
@@ -340,7 +380,7 @@ function downloadHttpsBufferElectron(
             const next = new URL(loc, urlStr).toString();
             assertPublicHttpUrl(next, true);
             done(() => {
-              downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+              downloadHttpsBufferElectron(next, timeoutMs, maxBytes, onProgress, redirectDepth + 1, signal).then(
                 resolve,
                 reject
               );
@@ -398,13 +438,19 @@ export async function downloadBufferSmart(
   urlStr: string,
   timeoutMs = 12000,
   maxBytes = MAX_PATCH_BYTES,
-  onProgress?: (loaded: number, total: number) => void
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Buffer> {
+  if (signal?.aborted) throw new Error('请求已取消');
+  // 拆分双通道超时预算，避免国内被阻断域名先等 9s 再等 9s 拖慢至 18 秒
+  const firstBudget = Math.max(2500, Math.min(timeoutMs, Math.round(timeoutMs * 0.6)));
+  const secondBudget = Math.max(2500, timeoutMs - firstBudget);
   try {
-    return await downloadHttpsBufferNode(urlStr, timeoutMs, maxBytes, onProgress);
+    return await downloadHttpsBufferNode(urlStr, firstBudget, maxBytes, onProgress, 0, signal);
   } catch (directErr) {
+    if (signal?.aborted) throw new Error('请求已取消');
     try {
-      return await downloadHttpsBufferElectron(urlStr, timeoutMs, maxBytes, onProgress);
+      return await downloadHttpsBufferElectron(urlStr, secondBudget, maxBytes, onProgress, 0, signal);
     } catch (electronErr) {
       const dMsg = directErr instanceof Error ? directErr.message : String(directErr);
       const eMsg = electronErr instanceof Error ? electronErr.message : String(electronErr);
@@ -414,7 +460,7 @@ export async function downloadBufferSmart(
 }
 
 /**
- * 流式下载大体积完整安装包到临时文件并边写边算 SHA-256（避免 170 MB 内存峰值）
+ * 流式下载大体积完整安装包到临时文件并边写边算 SHA-256（避免 170 MB 内存峰值；所有错误路径关闭句柄防 Windows EBUSY）
  */
 function downloadHttpsToFileNode(
   urlStr: string,
@@ -433,6 +479,47 @@ function downloadHttpsToFileNode(
       return;
     }
 
+    let settled = false;
+    let activeWs: fs.WriteStream | null = null;
+    let reqRef: ReturnType<typeof https.request> | null = null;
+
+    const cleanupAndReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      try {
+        reqRef?.destroy();
+      } catch {
+        // ignore
+      }
+      const unlinkSafe = () => {
+        try {
+          if (fs.existsSync(outFilePath)) fs.unlinkSync(outFilePath);
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+      if (activeWs) {
+        const ws = activeWs;
+        activeWs = null;
+        let doneClose = false;
+        const finishClose = () => {
+          if (doneClose) return;
+          doneClose = true;
+          unlinkSafe();
+        };
+        ws.once('close', finishClose);
+        try {
+          ws.destroy();
+        } catch {
+          finishClose();
+        }
+        setTimeout(finishClose, 300);
+      } else {
+        unlinkSafe();
+      }
+    };
+
     const req = https.request(
       parsed,
       {
@@ -450,61 +537,44 @@ function downloadHttpsToFileNode(
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
           if (redirectDepth >= MAX_REDIRECT_HOPS) {
-            reject(new Error('安装包重定向次数过多'));
+            cleanupAndReject(new Error('安装包重定向次数过多'));
             return;
           }
           try {
             const next = new URL(res.headers.location, urlStr).toString();
             assertPublicHttpUrl(next, true);
+            settled = true;
             downloadHttpsToFileNode(next, outFilePath, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
               resolve,
               reject
             );
           } catch (e) {
-            reject(e);
+            cleanupAndReject(e instanceof Error ? e : new Error(String(e)));
           }
           return;
         }
         if (status < 200 || status >= 300) {
           res.resume();
-          reject(new Error(`HTTP ${status}`));
+          cleanupAndReject(new Error(`HTTP ${status}`));
           return;
         }
 
         const total = Number(res.headers['content-length'] || 0);
         if (total > maxBytes) {
-          req.destroy();
-          reject(new Error(`安装包体积超限 (${total} > ${maxBytes})`));
+          cleanupAndReject(new Error(`安装包体积超限 (${total} > ${maxBytes})`));
           return;
         }
 
         const ws = fs.createWriteStream(outFilePath);
+        activeWs = ws;
         const hash = crypto.createHash('sha256');
         let loaded = 0;
-        let failed = false;
-
-        const failWith = (err: Error) => {
-          if (failed) return;
-          failed = true;
-          try {
-            req.destroy();
-          } catch {
-            // ignore
-          }
-          ws.destroy();
-          try {
-            if (fs.existsSync(outFilePath)) fs.unlinkSync(outFilePath);
-          } catch {
-            // ignore
-          }
-          reject(err);
-        };
 
         res.on('data', (chunk: Buffer) => {
-          if (failed) return;
+          if (settled) return;
           loaded += chunk.length;
           if (loaded > maxBytes) {
-            failWith(new Error(`安装包体积超过安全上限 (${maxBytes}B)`));
+            cleanupAndReject(new Error(`安装包体积超过安全上限 (${maxBytes}B)`));
             return;
           }
           hash.update(chunk);
@@ -515,17 +585,225 @@ function downloadHttpsToFileNode(
           onProgress?.(loaded, total);
         });
         res.on('end', () => {
-          if (failed) return;
-          ws.end(() => {
+          if (settled) return;
+          ws.once('close', () => {
+            if (settled) return;
+            settled = true;
+            activeWs = null;
             resolve({ sha256: hash.digest('hex'), bytes: loaded });
           });
+          ws.end();
         });
-        res.on('error', failWith);
-        ws.on('error', failWith);
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            cleanupAndReject(new Error('安装包下载连接提前中断'));
+          }
+        });
+        res.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
+        ws.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
       }
     );
-    req.on('timeout', () => req.destroy(new Error(`安装包下载超时 (${timeoutMs}ms)`)));
-    req.on('error', reject);
+    reqRef = req;
+    req.on('timeout', () => cleanupAndReject(new Error(`安装包下载超时 (${timeoutMs}ms)`)));
+    req.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
+    req.end();
+  });
+}
+
+/**
+ * 代理环境 Electron net.request 流式下载安装包到临时文件（避免 118MB+ 安装包堆入主进程内存）
+ */
+function downloadHttpsToFileElectron(
+  urlStr: string,
+  outFilePath: string,
+  timeoutMs: number,
+  maxBytes: number,
+  onProgress?: (loaded: number, total: number) => void,
+  redirectDepth = 0
+): Promise<{ sha256: string; bytes: number }> {
+  return new Promise((resolve, reject) => {
+    try {
+      assertPublicHttpUrl(urlStr, true);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    let electronNet: typeof import('electron').net | null = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const el = require('electron');
+      electronNet = el?.net || null;
+    } catch {
+      electronNet = null;
+    }
+    if (!electronNet) {
+      reject(new Error('当前非 Electron 运行时，无法启用代理回退'));
+      return;
+    }
+
+    let settled = false;
+    let activeWs: fs.WriteStream | null = null;
+    let req: Electron.ClientRequest | null = null;
+
+    const cleanupAndReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        req?.abort();
+      } catch {
+        // ignore
+      }
+      const unlinkSafe = () => {
+        try {
+          if (fs.existsSync(outFilePath)) fs.unlinkSync(outFilePath);
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+      if (activeWs) {
+        const ws = activeWs;
+        activeWs = null;
+        let doneClose = false;
+        const finishClose = () => {
+          if (doneClose) return;
+          doneClose = true;
+          unlinkSafe();
+        };
+        ws.once('close', finishClose);
+        try {
+          ws.destroy();
+        } catch {
+          finishClose();
+        }
+        setTimeout(finishClose, 300);
+      } else {
+        unlinkSafe();
+      }
+    };
+
+    try {
+      req = electronNet.request({ method: 'GET', url: urlStr, redirect: 'manual' });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      cleanupAndReject(new Error(`Electron 通道安装包下载超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    req.setHeader('User-Agent', 'QiluBianzhiRadar-Updater/2.0');
+    req.setHeader('Cache-Control', 'no-cache, no-store');
+
+    req.on('redirect', (_s, _m, redirectUrl) => {
+      if (redirectDepth >= MAX_REDIRECT_HOPS) {
+        cleanupAndReject(new Error('安装包重定向次数过多'));
+        return;
+      }
+      try {
+        const next = new URL(redirectUrl, urlStr).toString();
+        assertPublicHttpUrl(next, true);
+        settled = true;
+        clearTimeout(timer);
+        try {
+          req?.abort();
+        } catch {
+          // ignore
+        }
+        downloadHttpsToFileElectron(next, outFilePath, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+          resolve,
+          reject
+        );
+      } catch (e) {
+        cleanupAndReject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+
+    req.on('response', (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400) {
+        const loc = res.headers.location;
+        const locStr = Array.isArray(loc) ? loc[0] : loc;
+        if (locStr && redirectDepth < MAX_REDIRECT_HOPS) {
+          try {
+            const next = new URL(locStr, urlStr).toString();
+            assertPublicHttpUrl(next, true);
+            settled = true;
+            clearTimeout(timer);
+            try {
+              req?.abort();
+            } catch {
+              // ignore
+            }
+            downloadHttpsToFileElectron(next, outFilePath, timeoutMs, maxBytes, onProgress, redirectDepth + 1).then(
+              resolve,
+              reject
+            );
+          } catch (e) {
+            cleanupAndReject(e instanceof Error ? e : new Error(String(e)));
+          }
+          return;
+        }
+        cleanupAndReject(new Error(`非法更新重定向 HTTP ${status}`));
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.on('data', () => {});
+        cleanupAndReject(new Error(`HTTP ${status}`));
+        return;
+      }
+      const rawLen = res.headers['content-length'];
+      const total = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen || 0);
+      if (total > maxBytes) {
+        cleanupAndReject(new Error(`安装包体积超限 (${total} > ${maxBytes})`));
+        return;
+      }
+
+      const ws = fs.createWriteStream(outFilePath);
+      activeWs = ws;
+      const hash = crypto.createHash('sha256');
+      let loaded = 0;
+
+      let finished = false;
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        loaded += chunk.length;
+        if (loaded > maxBytes) {
+          cleanupAndReject(new Error(`安装包体积超过上限 (${maxBytes}B)`));
+          return;
+        }
+        hash.update(chunk);
+        if (!ws.write(chunk)) {
+          (res as unknown as { pause?: () => void }).pause?.();
+          ws.once('drain', () => (res as unknown as { resume?: () => void }).resume?.());
+        }
+        onProgress?.(loaded, total);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        finished = true;
+        ws.once('close', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          activeWs = null;
+          resolve({ sha256: hash.digest('hex'), bytes: loaded });
+        });
+        ws.end();
+      });
+      res.on('aborted', () => {
+        if (!settled) cleanupAndReject(new Error('安装包下载连接被中断'));
+      });
+      (res as unknown as NodeJS.EventEmitter).on('close', () => {
+        if (!settled && !finished) cleanupAndReject(new Error('安装包下载连接提前关闭'));
+      });
+      res.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
+      ws.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
+    });
+
+    req.on('error', (err) => cleanupAndReject(err instanceof Error ? err : new Error(String(err))));
     req.end();
   });
 }
@@ -536,7 +814,8 @@ function appendCacheBuster(urlStr: string, bustToken: string): string {
 }
 
 /**
- * 并行竞速拉取清单：严格先通过 Ed25519 数字签名 + 防重放 sequence 校验，再在合法结果中选版本号最高者（B01/B02）
+ * 并行竞速拉取清单：严格先通过 Ed25519 数字签名 + 防重放 sequence 校验；
+ * 首个合法镜像返回后仅设 1.8 秒短窗口汇集更新鲜镜像，避免中国大陆网络干等被阻断直连线路卡满 18 秒。
  */
 async function raceVerifiedHighestManifest<T extends { version: string; sequence: number }>(
   urls: string[],
@@ -544,48 +823,76 @@ async function raceVerifiedHighestManifest<T extends { version: string; sequence
   minAcceptedSequence: number,
   timeoutMs: number,
   publicKeys: Record<string, string> = TRUSTED_UPDATE_PUBLIC_KEYS,
-  fetcher: (url: string, timeoutMs: number) => Promise<Buffer> = (u, t) =>
-    downloadBufferSmart(u, t, MAX_MANIFEST_BYTES)
+  fetcher?: (url: string, timeoutMs: number, signal?: AbortSignal) => Promise<Buffer>,
+  verifyFn: typeof verifySignedManifest = verifySignedManifest
 ): Promise<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> {
   if (!urls.length) {
     throw new Error('无可用更新检测线路');
   }
   const bust = `${Date.now()}`;
-  const results = await Promise.allSettled(
-    urls.map(async (url) => {
-      const buf = await fetcher(appendCacheBuster(url, bust), timeoutMs);
-      const text = buf.toString('utf-8').replace(/^\uFEFF/, '');
-      const parsed = JSON.parse(text) as T;
-      const verRes = verifySignedManifest(parsed, purpose, minAcceptedSequence, publicKeys);
-      if (!verRes.valid) {
-        throw new Error(`验签拒绝(${url}): ${verRes.reason}`);
+  const controller = new AbortController();
+  const effectiveFetcher =
+    fetcher ||
+    ((u: string, t: number, sig?: AbortSignal) =>
+      downloadBufferSmart(u, t, MAX_MANIFEST_BYTES, undefined, sig));
+  type OkItem = { data: T; mirrorUsed: string; keyId: string; sequence: number };
+
+  return new Promise<OkItem>((resolve, reject) => {
+    const okList: OkItem[] = [];
+    const errors: string[] = [];
+    let pending = urls.length;
+    let settled = false;
+    let graceTimer: NodeJS.Timeout | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
       }
-      return {
-        data: parsed,
-        mirrorUsed: url,
-        keyId: verRes.keyId || ACTIVE_SIGNING_KEY_ID,
-        sequence: verRes.sequence || parsed.sequence,
-      };
-    })
-  );
+      controller.abort();
+      if (okList.length === 0) {
+        reject(new Error(errors.slice(0, 3).join(' | ') || '所有线路均验签失败或不可达'));
+        return;
+      }
+      okList.sort((a, b) => {
+        if (b.sequence !== a.sequence) return b.sequence - a.sequence;
+        return compareDotVersions(b.data.version, a.data.version);
+      });
+      resolve(okList[0]);
+    };
 
-  const okList: Array<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> = [];
-  const errors: string[] = [];
-  for (const r of results) {
-    if (r.status === 'fulfilled') okList.push(r.value);
-    else errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
-  }
+    const graceMs = Math.min(1800, Math.max(400, Math.floor(timeoutMs * 0.25)));
 
-  if (okList.length === 0) {
-    throw new Error(errors.slice(0, 3).join(' | ') || '所有线路均验签失败或不可达');
-  }
-
-  // 仅在全部通过 Ed25519 验签的可信清单中，优先取 sequence 最高、其次 version 最高者
-  okList.sort((a, b) => {
-    if (b.sequence !== a.sequence) return b.sequence - a.sequence;
-    return compareDotVersions(b.data.version, a.data.version);
+    for (const url of urls) {
+      void (async () => {
+        try {
+          const buf = await effectiveFetcher(appendCacheBuster(url, bust), timeoutMs, controller.signal);
+          const text = buf.toString('utf-8').replace(/^\uFEFF/, '');
+          const parsed = JSON.parse(text) as T;
+          const verRes = verifyFn(parsed, purpose, minAcceptedSequence, publicKeys);
+          if (!verRes.valid) {
+            throw new Error(`验签拒绝(${url}): ${verRes.reason}`);
+          }
+          okList.push({
+            data: parsed,
+            mirrorUsed: url,
+            keyId: verRes.keyId || ACTIVE_SIGNING_KEY_ID,
+            sequence: verRes.sequence || parsed.sequence,
+          });
+          if (!graceTimer && !settled && pending > 1) {
+            graceTimer = setTimeout(finish, graceMs);
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err));
+        } finally {
+          pending -= 1;
+          if (pending <= 0) finish();
+        }
+      })();
+    }
   });
-  return okList[0];
 }
 
 export async function fetchSignedJsonTieredWithMirrors<T extends { version: string; sequence: number }>(
@@ -595,7 +902,8 @@ export async function fetchSignedJsonTieredWithMirrors<T extends { version: stri
   minAcceptedSequence: number,
   timeoutMs = 9000,
   publicKeys: Record<string, string> = TRUSTED_UPDATE_PUBLIC_KEYS,
-  fetcher?: (url: string, timeoutMs: number) => Promise<Buffer>
+  fetcher?: (url: string, timeoutMs: number) => Promise<Buffer>,
+  verifyFn: typeof verifySignedManifest = verifySignedManifest
 ): Promise<{ data: T; mirrorUsed: string; keyId: string; sequence: number }> {
   try {
     return await raceVerifiedHighestManifest<T>(
@@ -604,7 +912,8 @@ export async function fetchSignedJsonTieredWithMirrors<T extends { version: stri
       minAcceptedSequence,
       timeoutMs,
       publicKeys,
-      fetcher
+      fetcher,
+      verifyFn
     );
   } catch (rtErr) {
     if (fallbackUrls.length > 0) {
@@ -615,7 +924,8 @@ export async function fetchSignedJsonTieredWithMirrors<T extends { version: stri
           minAcceptedSequence,
           timeoutMs,
           publicKeys,
-          fetcher
+          fetcher,
+          verifyFn
         );
       } catch (fbErr) {
         const m1 = rtErr instanceof Error ? rtErr.message : String(rtErr);
@@ -654,7 +964,10 @@ function loadLocalSigningPrivateKey(): string {
 }
 
 export class HotUpdater {
-  private inflightStagePromises = new Map<string, Promise<{ version: string; alreadyStaged: boolean }>>();
+  private inflightStagePromises = new Map<
+    string,
+    { promise: Promise<{ version: string; alreadyStaged: boolean }>; silent: boolean }
+  >();
   /** 主进程权威缓存最近一次验签通过的更新元数据，拒绝渲染层篡改 URL/哈希（P0-2） */
   private lastVerifiedRulesUpdate: (RulesUpdateInfo & { keyId: string; sequence: number }) | null = null;
   private lastVerifiedAppUpdate: (AppUpdateInfo & { keyId: string; sequence: number }) | null = null;
@@ -665,7 +978,9 @@ export class HotUpdater {
     private readonly getSettings: () => AppSettings,
     private readonly onProgress: (p: UpdateDownloadProgress) => void,
     private readonly hotAppManager?: HotAppManager,
-    private readonly runtimeCompat = RUNTIME_COMPAT_VERSION
+    private readonly runtimeCompat = RUNTIME_COMPAT_VERSION,
+    private readonly trustedPublicKeys: Record<string, string> = TRUSTED_UPDATE_PUBLIC_KEYS,
+    private readonly verifyManifestFn: typeof verifySignedManifest = verifySignedManifest
   ) {}
 
   getLastVerifiedRulesUpdate(): RulesUpdateInfo | null {
@@ -689,7 +1004,10 @@ export class HotUpdater {
       fallbackUrls,
       'rules_manifest',
       minSeq,
-      9000
+      9000,
+      this.trustedPublicKeys,
+      undefined,
+      this.verifyManifestFn
     );
     this.hotAppManager?.recordTrustedSequence('rules', sequence);
 
@@ -700,6 +1018,10 @@ export class HotUpdater {
       data.rolloutAll,
       settings.maintainerMode
     );
+    // 强制校核规则库 minAppVersion 门槛，旧版客户端绝不强装不兼容的新版规则
+    const appCompatible =
+      !data.minAppVersion || compareDotVersions(this.currentAppVersion, data.minAppVersion) >= 0;
+    const effectiveHasUpdate = vis.hasUpdate && appCompatible;
     const bundleRelPath = data.bundlePath || 'resources/rules-bundle.json';
     const downloadUrls = buildMirrorCandidateUrls(
       settings.updateRepo,
@@ -712,10 +1034,12 @@ export class HotUpdater {
     }
 
     const info: RulesUpdateInfo & { keyId: string; sequence: number } = {
-      hasUpdate: vis.hasUpdate,
+      hasUpdate: effectiveHasUpdate,
       currentVersion,
       latestVersion: data.version,
-      changelog: data.changelog || '优化山东省直/地市/区县招聘采集规则',
+      changelog: appCompatible
+        ? data.changelog || '优化山东省直/地市/区县招聘采集规则'
+        : `该规则库需先升级软件本体至 v${data.minAppVersion} 后生效`,
       publishedAt: data.updatedAt || '',
       downloadUrls: [...new Set(downloadUrls)],
       sha256: data.sha256,
@@ -829,7 +1153,10 @@ export class HotUpdater {
       fallbackUrls,
       'app_manifest',
       minSeq,
-      9000
+      9000,
+      this.trustedPublicKeys,
+      undefined,
+      this.verifyManifestFn
     );
     this.hotAppManager?.recordTrustedSequence('app', sequence);
 
@@ -839,7 +1166,8 @@ export class HotUpdater {
       data.rolloutAll,
       settings.maintainerMode
     );
-    const installerTag = data.releaseTag || `v${data.installerVersion || data.version}`;
+    const effectiveInstallerVer = data.installerVersion || data.version;
+    const installerTag = data.releaseTag || `v${effectiveInstallerVer}`;
     const encodedInstaller = encodeURIComponent(data.installerFileName);
     const installerUrls = buildMirrorCandidateUrls(
       settings.updateRepo,
@@ -862,6 +1190,15 @@ export class HotUpdater {
         compareDotVersions(hp.version, this.currentAppVersion) > 0 &&
         !this.hotAppManager.isBadVersion(hp.version)
     );
+    // 防止热补丁被拉黑或仅发轻量补丁时，把旧版/同版本 118 MB 安装包伪装成新版引发无限重装死循环
+    const canFullInstall = Boolean(
+      vis.hasUpdate &&
+        !canHotPatch &&
+        STRICT_INSTALLER_FILENAME_RE.test(data.installerFileName) &&
+        STRICT_SHA256_RE.test(data.sha256) &&
+        compareDotVersions(effectiveInstallerVer, this.currentAppVersion) > 0
+    );
+    const effectiveHasUpdate = canHotPatch || canFullInstall;
 
     let patchUrls: string[] | undefined;
     let stagedReady = false;
@@ -877,9 +1214,9 @@ export class HotUpdater {
     }
 
     const info: AppUpdateInfo & { keyId: string; sequence: number } = {
-      hasUpdate: vis.hasUpdate,
+      hasUpdate: effectiveHasUpdate,
       currentVersion: this.currentAppVersion,
-      latestVersion: canHotPatch && hp ? hp.version : data.version,
+      latestVersion: canHotPatch && hp ? hp.version : canFullInstall ? effectiveInstallerVer : data.version,
       changelog: data.changelog || '新版本已发布，包含功能优化与采集增强',
       publishedAt: data.publishedAt || '',
       updateMode: canHotPatch ? 'hot_patch' : 'full_installer',
@@ -926,13 +1263,21 @@ export class HotUpdater {
     }
 
     const existing = this.inflightStagePromises.get(targetVer);
-    if (existing) return existing;
+    if (existing) {
+      if (!silent) existing.silent = false;
+      return existing.promise;
+    }
+
+    const entry = {
+      silent,
+      promise: null as unknown as Promise<{ version: string; alreadyStaged: boolean }>,
+    };
 
     const run = (async (): Promise<{ version: string; alreadyStaged: boolean }> => {
       let lastErr = '';
       for (const url of info.patchUrls!) {
         try {
-          if (!silent) {
+          if (!entry.silent) {
             this.onProgress({
               kind: 'app',
               percent: 10,
@@ -945,7 +1290,7 @@ export class HotUpdater {
           }
 
           const buf = await downloadBufferSmart(url, 30000, MAX_PATCH_BYTES, (loaded, total) => {
-            if (silent) return;
+            if (entry.silent) return;
             const denom = total || info.patchSizeBytes || 1;
             const pct = Math.min(88, Math.round((loaded / denom) * 88));
             const kb = Math.round(loaded / 1024);
@@ -961,7 +1306,7 @@ export class HotUpdater {
             });
           });
 
-          if (!silent) {
+          if (!entry.silent) {
             this.onProgress({
               kind: 'app',
               percent: 93,
@@ -978,7 +1323,7 @@ export class HotUpdater {
             keyId: info.keyId,
           });
 
-          if (!silent) {
+          if (!entry.silent) {
             this.onProgress({
               kind: 'app',
               percent: 100,
@@ -994,7 +1339,7 @@ export class HotUpdater {
           lastErr = err instanceof Error ? err.message : String(err);
         }
       }
-      if (!silent) {
+      if (!entry.silent) {
         this.onProgress({
           kind: 'app',
           percent: 0,
@@ -1008,7 +1353,8 @@ export class HotUpdater {
       throw new Error(`无法从任何线路下载轻量更新包：${lastErr}`);
     })();
 
-    this.inflightStagePromises.set(targetVer, run);
+    entry.promise = run;
+    this.inflightStagePromises.set(targetVer, entry);
     try {
       return await run;
     } finally {
@@ -1017,12 +1363,15 @@ export class HotUpdater {
   }
 
   /**
-   * 流式下载已验签的完整安装包并校验 SHA-256（拒绝路径穿越与空哈希）
+   * 流式下载已验签的完整安装包并校验 SHA-256（拒绝路径穿越、空哈希与非 full_installer 降级）
    */
   async downloadAppInstaller(expectedVersion?: string): Promise<string> {
     const info = this.lastVerifiedAppUpdate;
     if (!info || !info.hasUpdate) {
       throw new Error('缺少已验签的更新清单，请重新检查更新');
+    }
+    if (info.updateMode !== 'full_installer') {
+      throw new Error('当前更新属于轻量热更模式，拒绝降级下载旧版完整安装包');
     }
     if (expectedVersion && info.latestVersion !== expectedVersion) {
       throw new Error(`安装包版本不一致（期望 ${expectedVersion}，已验签 ${info.latestVersion}）`);
@@ -1039,10 +1388,14 @@ export class HotUpdater {
     cleanupOldTempInstallers(outDir);
 
     const outPath = assertPathInsideRoot(outDir, path.join(outDir, info.installerFileName));
-    const tmpPath = assertPathInsideRoot(outDir, path.join(outDir, `${info.installerFileName}.part.${Date.now()}`));
 
     let lastErr = '';
-    for (const url of info.installerUrls) {
+    for (let idx = 0; idx < info.installerUrls.length; idx += 1) {
+      const url = info.installerUrls[idx];
+      let activeTmpPath = assertPathInsideRoot(
+        outDir,
+        path.join(outDir, `${info.installerFileName}.part.${idx}.n.${Date.now()}`)
+      );
       try {
         this.onProgress({
           kind: 'app',
@@ -1060,7 +1413,7 @@ export class HotUpdater {
         try {
           const streamRes = await downloadHttpsToFileNode(
             url,
-            tmpPath,
+            activeTmpPath,
             180000,
             MAX_INSTALLER_BYTES,
             (loaded, total) => {
@@ -1082,9 +1435,19 @@ export class HotUpdater {
           actualSha = streamRes.sha256;
           totalWritten = streamRes.bytes;
         } catch {
-          // 代理环境回退 Electron net.request（同样严格 HTTPS + 手动逐跳重定向）
-          const buf = await downloadHttpsBufferElectron(
+          try {
+            if (fs.existsSync(activeTmpPath)) fs.unlinkSync(activeTmpPath);
+          } catch {
+            // ignore
+          }
+          // 代理环境使用独立临时文件流式写盘，杜绝 EBUSY 句柄碰撞与 220MB+ 内存峰值
+          activeTmpPath = assertPathInsideRoot(
+            outDir,
+            path.join(outDir, `${info.installerFileName}.part.${idx}.e.${Date.now()}`)
+          );
+          const streamRes = await downloadHttpsToFileElectron(
             url,
+            activeTmpPath,
             180000,
             MAX_INSTALLER_BYTES,
             (loaded, total) => {
@@ -1103,9 +1466,8 @@ export class HotUpdater {
               });
             }
           );
-          actualSha = sha256Buffer(buf);
-          totalWritten = buf.length;
-          fs.writeFileSync(tmpPath, buf);
+          actualSha = streamRes.sha256;
+          totalWritten = streamRes.bytes;
         }
 
         this.onProgress({
@@ -1119,12 +1481,12 @@ export class HotUpdater {
         });
 
         if (actualSha.toLowerCase() !== info.sha256.toLowerCase()) {
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          if (fs.existsSync(activeTmpPath)) fs.unlinkSync(activeTmpPath);
           throw new Error('安装包校验失败，自动切换下一线路重试');
         }
 
         if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
-        fs.renameSync(tmpPath, outPath);
+        fs.renameSync(activeTmpPath, outPath);
 
         this.onProgress({
           kind: 'app',
@@ -1138,7 +1500,7 @@ export class HotUpdater {
         return outPath;
       } catch (err) {
         try {
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          if (fs.existsSync(activeTmpPath)) fs.unlinkSync(activeTmpPath);
         } catch {
           // ignore
         }
@@ -1170,13 +1532,14 @@ export class HotUpdater {
     }
     const privateKeyPem = loadLocalSigningPrivateKey();
     const repo = settings.updateRepo.trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      throw new Error(`非法发布仓库格式：${repo}`);
+    }
     const changelog = opts.changelog.trim() || '修复并更新全山东招聘官网规则库';
     const rolloutAll = opts.rolloutAll !== false;
     const forceUpdate = Boolean(opts.forceUpdate);
-    const updated = this.rulesManager.saveLocalEdit(this.rulesManager.getSources(), changelog);
-    const bundleJson = JSON.stringify(updated, null, 2);
-    const bundleSha = sha256Buffer(bundleJson);
 
+    // 先检查鉴权 Token，避免未鉴权时提前修改本地维护者草稿
     let token = settings.githubPublishToken?.trim() || '';
     if (!token) {
       try {
@@ -1187,11 +1550,16 @@ export class HotUpdater {
       }
     }
 
+    const updated = this.rulesManager.saveLocalEdit(this.rulesManager.getSources(), changelog);
+    const bundleJson = JSON.stringify(updated, null, 2);
+    const bundleSha = sha256Buffer(bundleJson);
+
     // 读取远端已有 sequence 实现单调递增
     let prevSeq = this.hotAppManager?.getTrustedRulesSequence() ?? 0;
     try {
       const prevRes = await fetch(`https://api.github.com/repos/${repo}/contents/updates/rules-manifest.json`, {
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(15000),
       });
       if (prevRes.ok) {
         const meta = (await prevRes.json()) as { content?: string };
@@ -1232,7 +1600,7 @@ export class HotUpdater {
         'Content-Type': 'application/json',
       };
       let existingSha: string | undefined;
-      const getRes = await fetch(apiUrl, { headers });
+      const getRes = await fetch(apiUrl, { headers, signal: AbortSignal.timeout(15000) });
       if (getRes.ok) {
         const meta = (await getRes.json()) as { sha?: string };
         existingSha = meta.sha;
@@ -1247,6 +1615,7 @@ export class HotUpdater {
         method: 'PUT',
         headers,
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20000),
       });
       if (!putRes.ok) {
         const errText = await putRes.text();
@@ -1269,7 +1638,9 @@ export class HotUpdater {
 
     for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
       try {
-        await fetch(`https://purge.jsdelivr.net/gh/${repo}@main/${rel}`);
+        await fetch(`https://purge.jsdelivr.net/gh/${repo}@main/${rel}`, {
+          signal: AbortSignal.timeout(8000),
+        });
       } catch {
         // ignore
       }
@@ -1304,20 +1675,25 @@ export class HotUpdater {
       throw new Error('新版本号格式应为如 2.0.1（三位数字）');
     }
 
+    const appManifestPath = path.join(projectRoot, 'updates', 'app-manifest.json');
+    const rulesManifestPath = path.join(projectRoot, 'updates', 'rules-manifest.json');
     const origPkgRaw = fs.readFileSync(pkgPath, 'utf-8');
     const origRulesRaw = fs.existsSync(rulesFilePath) ? fs.readFileSync(rulesFilePath, 'utf-8') : null;
+    const origAppManifestRaw = fs.existsSync(appManifestPath) ? fs.readFileSync(appManifestPath, 'utf-8') : null;
+    const origRulesManifestRaw = fs.existsSync(rulesManifestPath) ? fs.readFileSync(rulesManifestPath, 'utf-8') : null;
 
     fs.writeFileSync(rulesFilePath, JSON.stringify(this.rulesManager.getBundle(), null, 2), 'utf-8');
     const pkg = JSON.parse(origPkgRaw) as { version: string };
     pkg.version = nextVer;
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
 
+    const safeChangelog = (opts.changelog.trim() || `齐鲁编制雷达 v${nextVer} 升级`).replace(/[\r\n]+/g, ' ');
     const args = [
       releaseScript,
       opts.rolloutAll ? '--rollout-all' : '--canary',
       ...(opts.forceUpdate ? ['--force'] : []),
       ...(opts.includeFullInstaller ? ['--full-installer'] : []),
-      opts.changelog.trim() || `齐鲁编制雷达 v${nextVer} 升级`,
+      `--changelog=${safeChangelog}`,
     ];
 
     return new Promise((resolve, reject) => {
@@ -1333,6 +1709,8 @@ export class HotUpdater {
         try {
           fs.writeFileSync(pkgPath, origPkgRaw, 'utf-8');
           if (origRulesRaw !== null) fs.writeFileSync(rulesFilePath, origRulesRaw, 'utf-8');
+          if (origAppManifestRaw !== null) fs.writeFileSync(appManifestPath, origAppManifestRaw, 'utf-8');
+          if (origRulesManifestRaw !== null) fs.writeFileSync(rulesManifestPath, origRulesManifestRaw, 'utf-8');
         } catch {
           // ignore
         }

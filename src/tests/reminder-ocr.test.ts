@@ -139,7 +139,8 @@ test('M04 持久化提醒引擎：触发报名24h/6h、缴费12h、笔试前1天
         },
       })
     );
-    db.upsertApplicationTracker('rem-1', { stage: 'wait_payment' });
+    // 阶段1：备料拟报阶段 -> 正常触发报名 24h / 6h 提醒
+    db.upsertApplicationTracker('rem-1', { stage: 'preparing' });
 
     const firedLog: DueReminderPayload[] = [];
     const svc = new ReminderService(db, (p) => firedLog.push(p));
@@ -156,6 +157,12 @@ test('M04 持久化提醒引擎：触发报名24h/6h、缴费12h、笔试前1天
     // 3. 报名截止前 5 小时 -> 触发 6h 紧迫提醒
     const r2 = svc.checkAndNotify(new Date('2026-12-20T12:00:00'));
     assert.equal(r2.length, 1);
+
+    // 阶段2：初审通过待缴费 -> 触发缴费 12h 提醒，随后推进至已缴费备考
+    db.upsertApplicationTracker('rem-1', { stage: 'wait_payment' });
+    const rPay = svc.checkAndNotify(new Date('2026-12-21T08:00:00'));
+    assert.ok(rPay.some((x) => x.eventType === 'pay_end'));
+    db.upsertApplicationTracker('rem-1', { stage: 'paid_exam' });
 
     // 4. 笔试前 2 小时（07:10）-> 触发考前 2h 提醒
     const r3 = svc.checkAndNotify(new Date('2026-12-27T07:10:00'));

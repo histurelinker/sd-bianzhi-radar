@@ -29,6 +29,7 @@ interface Props {
   settings: AppSettings;
   appVersion: string;
   rulesVersion: string;
+  totalSources?: number;
   onClose: () => void;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
   onCheckUpdateNow: () => Promise<void>;
@@ -70,6 +71,7 @@ export const SettingsModal: React.FC<Props> = ({
   settings,
   appVersion,
   rulesVersion,
+  totalSources,
   onClose,
   onSave,
   onCheckUpdateNow,
@@ -85,7 +87,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [ocrCap, setOcrCap] = useState<OcrCapabilityInfo | null>(null);
   const [probingOcr, setProbingOcr] = useState(false);
-  const [backupMsg, setBackupMsg] = useState('');
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [versionClicks, setVersionClicks] = useState(0);
   const [maintainerUnlocked, setMaintainerUnlocked] = useState(settings.maintainerMode);
   const wasOpenRef = useRef(false);
@@ -95,7 +97,7 @@ export const SettingsModal: React.FC<Props> = ({
       setForm(settings);
       setNewAiKey('');
       setAiTestMsg(null);
-      setBackupMsg('');
+      setBackupMsg(null);
       setMaintainerUnlocked(settings.maintainerMode);
       setVersionClicks(0);
       void window.radarApi.probeLocalOcr(false).then(setOcrCap).catch(() => {});
@@ -133,21 +135,36 @@ export const SettingsModal: React.FC<Props> = ({
       };
       await onSave(patch);
       if (newAiKey.trim()) {
-        const updated = await window.radarApi.updateSecret('aiApiKey', newAiKey.trim());
-        onSettingsUpdated(updated);
+        try {
+          const updated = await window.radarApi.updateSecret('aiApiKey', newAiKey.trim());
+          onSettingsUpdated(updated);
+        } catch (secretErr) {
+          setSection('ai');
+          setAiTestMsg({
+            ok: false,
+            text: `AI 密钥加密保存失败：${secretErr instanceof Error ? secretErr.message : String(secretErr)}`,
+          });
+          return;
+        }
       }
       onClose();
+    } catch {
+      // error toast already displayed by parent
     } finally {
       setSaving(false);
     }
   };
 
   const handleClearAiKey = async () => {
-    const updated = await window.radarApi.updateSecret('aiApiKey', '');
-    onSettingsUpdated(updated);
-    setForm((prev) => ({ ...prev, hasAiApiKey: false, aiApiKeyMasked: '' }));
-    setNewAiKey('');
-    setAiTestMsg({ ok: true, text: '已立即清除本机保存的 AI 密钥（即时生效）' });
+    try {
+      const updated = await window.radarApi.updateSecret('aiApiKey', '');
+      onSettingsUpdated(updated);
+      setForm((prev) => ({ ...prev, hasAiApiKey: false, aiApiKeyMasked: '' }));
+      setNewAiKey('');
+      setAiTestMsg({ ok: true, text: '已立即清除本机保存的 AI 密钥（即时生效）' });
+    } catch (e) {
+      setAiTestMsg({ ok: false, text: `清除失败：${e instanceof Error ? e.message : String(e)}` });
+    }
   };
 
   const handleCheckUpdate = async () => {
@@ -181,42 +198,62 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       const cap = await window.radarApi.probeLocalOcr(true);
       setOcrCap(cap);
+    } catch {
+      // ignore probe failure
     } finally {
       setProbingOcr(false);
     }
   };
 
   const handleExportBackup = async () => {
-    setBackupMsg('');
-    const res = await window.radarApi.exportPersonalBackup();
-    if (!res.canceled) {
-      setBackupMsg('已导出个人条件、亲友试算、收藏、进度与笔记备份（不含任何密钥）。');
+    setBackupMsg(null);
+    try {
+      const res = await window.radarApi.exportPersonalBackup();
+      if (!res.canceled) {
+        setBackupMsg({
+          ok: true,
+          text: '已导出个人条件、亲友试算、收藏、进度与笔记备份（不含任何密钥）。',
+        });
+      }
+    } catch (e) {
+      setBackupMsg({ ok: false, text: `导出备份失败：${e instanceof Error ? e.message : String(e)}` });
     }
   };
 
   const handleImportBackup = async () => {
-    setBackupMsg('');
+    setBackupMsg(null);
     try {
       const res = await window.radarApi.importPersonalBackup();
       if (!res.canceled) {
         const freshCfg = await window.radarApi.getSettings();
         setForm(freshCfg);
         await onBackupRestored();
-        setBackupMsg(
-          `恢复成功！已同步 ${res.restoredTrackers || 0} 条报考进度、${res.restoredPositions || 0} 个星标岗位与 ${res.restoredNotes || 0} 条收藏/笔记。`
-        );
+        setBackupMsg({
+          ok: true,
+          text: `恢复成功！已同步 ${res.restoredTrackers || 0} 条报考进度、${res.restoredPositions || 0} 个星标岗位与 ${res.restoredNotes || 0} 条收藏/笔记。`,
+        });
       }
     } catch (e) {
-      setBackupMsg(`恢复失败：${e instanceof Error ? e.message : String(e)}`);
+      setBackupMsg({ ok: false, text: `恢复失败：${e instanceof Error ? e.message : String(e)}` });
     }
   };
 
   const handleExportDiagnostics = async () => {
-    const res = await window.radarApi.exportDiagnostics();
-    if (!res.canceled) {
-      setBackupMsg('已导出脱敏运行诊断包（自动剔除个人档案、笔记和密钥），可放心发给维护者排错。');
+    setBackupMsg(null);
+    try {
+      const res = await window.radarApi.exportDiagnostics();
+      if (!res.canceled) {
+        setBackupMsg({
+          ok: true,
+          text: '已导出脱敏运行诊断包（自动剔除个人档案、笔记和密钥），可放心发给维护者排错。',
+        });
+      }
+    } catch (e) {
+      setBackupMsg({ ok: false, text: `导出诊断失败：${e instanceof Error ? e.message : String(e)}` });
     }
   };
+
+  const sourceCountDisplay = totalSources && totalSources > 0 ? totalSources : 290;
 
   const matchedPreset = AI_PRESETS.find((p) => {
     try {
@@ -252,12 +289,14 @@ export const SettingsModal: React.FC<Props> = ({
             <span
               className="text-[12px] text-[#5B677A] select-none cursor-default tabular-nums"
               onClick={() => {
-                const next = versionClicks + 1;
-                setVersionClicks(next);
-                if (next >= 5) {
-                  setMaintainerUnlocked(true);
-                  setSection('about');
-                }
+                setVersionClicks((cur) => {
+                  const next = cur + 1;
+                  if (next >= 5) {
+                    setMaintainerUnlocked(true);
+                    setSection('about');
+                  }
+                  return next;
+                });
               }}
               title="软件版本信息"
             >
@@ -499,8 +538,14 @@ export const SettingsModal: React.FC<Props> = ({
                     </button>
                   </div>
                   {backupMsg && (
-                    <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-[12px] text-emerald-900">
-                      {backupMsg}
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 text-[12px] ${
+                        backupMsg.ok
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {backupMsg.text}
                     </div>
                   )}
                 </div>
@@ -527,7 +572,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <div className="rounded-xl bg-[#FAFBFD] border border-slate-200/85 p-4 space-y-2.5 text-[12px] text-[#475569]">
                     <div className="font-semibold text-[#0F172A]">不开启也能 100% 免费使用全部核心功能</div>
                     <ul className="space-y-1.5 list-disc pl-4 leading-relaxed">
-                      <li>全省 290 个官方站点抓取、教育部专业大类匹配、岗位表自动拆解和本机免费识图均离线运行，无需任何接口密钥。</li>
+                      <li>全省 {sourceCountDisplay} 个官方站点抓取、教育部专业大类匹配、岗位表自动拆解和本机免费识图均离线运行，无需任何接口密钥。</li>
                       <li>仅在遇到措辞特别复杂的公告（如特殊加分、定向条件或长篇补充说明）时，可按需开启本开关，在公告详情页一键请大模型辅助复核。</li>
                       <li>支持 DeepSeek、通义千问、智谱、豆包、Kimi 等平台，你的访问密钥仅使用 Windows 系统安全库加密保存在本机。</li>
                     </ul>
@@ -663,7 +708,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <div>
                     <div className="text-[14px] font-semibold text-[#0F172A]">齐鲁编制雷达 v{appVersion}</div>
                     <div className="text-[12px] text-[#5B677A] mt-0.5 tabular-nums">
-                      当前山东官方网址库：v{rulesVersion} · Ed25519 数字签名安全校验
+                      当前山东官方网址库：v{rulesVersion} · 官方数字签名安全校验
                     </div>
                   </div>
                   <button
@@ -700,7 +745,7 @@ export const SettingsModal: React.FC<Props> = ({
                           开启维护者工作台
                         </div>
                         <div className="text-[12px] text-[#5B677A] mt-0.5">
-                          管理 290 个采集站点健康体检与 Ed25519 签名发版。
+                          管理 {sourceCountDisplay} 个采集站点健康体检与官方签名发版。
                         </div>
                       </div>
                       <Switch

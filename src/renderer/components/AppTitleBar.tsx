@@ -166,7 +166,12 @@ export const AppTitleBar: React.FC<Props> = ({
   const [menuPos, setMenuPos] = useState<{ top: number; right: number }>({ top: 44, right: 148 });
   const [inset, setInset] = useState<OverlayInset>(() => ({ rightPadding: readTitlebarRightInset() }));
   const refreshRef = useRef<HTMLDivElement>(null);
+  const lastUpdateBtnRef = useRef<HTMLButtonElement>(null);
   const menuPortalRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (crawlProgress.running) setRefreshMenuOpen(false);
+  }, [crawlProgress.running]);
 
   useEffect(() => {
     setLocalKw(keyword);
@@ -214,6 +219,7 @@ export const AppTitleBar: React.FC<Props> = ({
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (refreshRef.current?.contains(target)) return;
+      if (lastUpdateBtnRef.current?.contains(target)) return;
       if (menuPortalRef.current?.contains(target)) return;
       setRefreshMenuOpen(false);
     };
@@ -312,6 +318,7 @@ export const AppTitleBar: React.FC<Props> = ({
               }}
               className="absolute right-2 p-0.5 rounded text-[#5B677A] hover:text-[#0F172A] hover:bg-slate-100 cursor-pointer"
               title="清空搜索"
+              aria-label="清空搜索"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -339,6 +346,7 @@ export const AppTitleBar: React.FC<Props> = ({
         {/* 上次更新时间轻提示（非主动抓取时始终可见，后台拆表不再遮盖刷新入口） */}
         {!crawlProgress.running && (
           <button
+            ref={lastUpdateBtnRef}
             type="button"
             onClick={() => setRefreshMenuOpen((v) => !v)}
             title={lastUpdateTooltip}
@@ -494,7 +502,7 @@ export const AppTitleBar: React.FC<Props> = ({
                 )}
               </div>
               <div className="text-[11.5px] text-[#5B677A] mt-0.5 pl-5">
-                扫描省直母源与重点关注地市
+                扫描省直重点官网与重点关注地市
               </div>
             </button>
 

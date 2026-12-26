@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 
 export interface SelectOption<T extends string = string> {
@@ -23,8 +24,8 @@ interface Props<T extends string = string> {
 
 /**
  * 自定义桌面级下拉选择器：
- * - 完整键盘上下选择、Enter 确认、Esc 关闭，并在展开态主动拦截方向键防串控主列表（P1-05）
- * - 支持外点关闭与高对比度选中态
+ * - Portal 挂载至 document.body 并自动贴边夹紧与上下翻转，彻底避免被 overflow-hidden 容器裁切
+ * - 完整键盘上下选择（含自动滚入视口）、Enter 确认、Esc 关闭，并在展开态主动拦截方向键防串控主列表（P1-05）
  */
 export function SelectMenu<T extends string = string>({
   options,
@@ -41,16 +42,65 @@ export function SelectMenu<T extends string = string>({
 }: Props<T>) {
   const [open, setOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
+  const [menuStyle, setMenuStyle] = useState<React.CSSProperties>({});
   const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const selected = options.find((o) => o.value === value);
+
+  const updatePosition = useCallback(() => {
+    const anchor = rootRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    // 触发按钮滚出可见窗口时自动收起浮层，防止悬浮菜单漂浮脱离触发器
+    if (rect.bottom < 40 || rect.top > window.innerHeight || rect.width === 0) {
+      setOpen(false);
+      return;
+    }
+    const menuEl = menuRef.current;
+    const estWidth = Math.min(280, Math.max(168, rect.width, menuEl ? menuEl.offsetWidth : 0));
+    const estHeight = Math.min(256, menuEl ? menuEl.offsetHeight : Math.min(options.length * 34 + 12, 256));
+    const margin = 8;
+
+    let left = align === 'right' ? rect.right - estWidth : rect.left;
+    if (left + estWidth > window.innerWidth - margin) {
+      left = window.innerWidth - margin - estWidth;
+    }
+    if (left < margin) left = margin;
+
+    const spaceBelow = window.innerHeight - rect.bottom - margin;
+    const spaceAbove = rect.top - 40 - margin;
+    const openUp = spaceBelow < estHeight && spaceAbove > spaceBelow;
+    const availHeight = Math.max(96, Math.min(256, openUp ? spaceAbove : spaceBelow));
+    const actualHeight = Math.min(estHeight, availHeight);
+    const top = openUp
+      ? Math.max(44, rect.top - actualHeight - 6)
+      : Math.min(window.innerHeight - margin - actualHeight, rect.bottom + 6);
+
+    setMenuStyle({
+      position: 'fixed',
+      top: `${Math.round(top)}px`,
+      left: `${Math.round(left)}px`,
+      minWidth: `${Math.max(168, Math.round(rect.width))}px`,
+      maxWidth: '280px',
+      maxHeight: `${Math.round(availHeight)}px`,
+    });
+  }, [align, options.length]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+    const raf = requestAnimationFrame(updatePosition);
+    return () => cancelAnimationFrame(raf);
+  }, [open, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
     const onDocDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const target = e.target as Node;
+      if (rootRef.current?.contains(target)) return;
+      if (menuRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onDocKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -59,13 +109,29 @@ export function SelectMenu<T extends string = string>({
         setOpen(false);
       }
     };
+    const onResize = () => updatePosition();
+    const onScroll = (e: Event) => {
+      // 忽略菜单内部自身的滚动事件，避免滚轮浏览选项时菜单位置抖动
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) return;
+      updatePosition();
+    };
     document.addEventListener('mousedown', onDocDown);
     document.addEventListener('keydown', onDocKey, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDocDown);
       document.removeEventListener('keydown', onDocKey, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
     };
-  }, [open]);
+  }, [open, updatePosition]);
+
+  useEffect(() => {
+    if (!open || highlightIdx < 0 || !menuRef.current) return;
+    const optEl = menuRef.current.querySelector<HTMLElement>(`[data-opt-idx="${highlightIdx}"]`);
+    optEl?.scrollIntoView({ block: 'nearest' });
+  }, [open, highlightIdx]);
 
   const toggleOpen = () => {
     if (disabled) return;
@@ -162,49 +228,53 @@ export function SelectMenu<T extends string = string>({
         />
       </button>
 
-      {open && (
-        <div
-          role="listbox"
-          className={`absolute top-full mt-1.5 min-w-[168px] w-max max-w-[280px] max-h-64 overflow-y-auto rounded-xl bg-white py-1.5 z-50 shadow-popover animate-popover ${
-            align === 'right' ? 'right-0' : 'left-0'
-          } ${menuClassName}`}
-        >
-          {options.map((opt, idx) => {
-            const isSelected = opt.value === value;
-            const isHi = idx === highlightIdx;
-            return (
-              <button
-                key={opt.value || `__empty_${idx}`}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                onMouseEnter={() => setHighlightIdx(idx)}
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
-                className={`w-full text-left px-3 py-1.5 flex items-center justify-between gap-2.5 text-[12px] transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-[#EEF3FF] text-[#1D4ED8] font-semibold'
-                    : isHi
-                    ? 'bg-[#F3F5F8] text-[#0F172A]'
-                    : 'text-[#334155] hover:bg-[#F3F5F8]'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="truncate">{opt.label}</div>
-                  {opt.description && (
-                    <div className="text-[11px] text-[#5B677A] font-normal truncate mt-0.5">
-                      {opt.description}
-                    </div>
-                  )}
-                </div>
-                {isSelected && <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            data-popover-open="true"
+            style={menuStyle}
+            className={`app-no-drag max-h-64 overflow-y-auto rounded-xl bg-white py-1.5 z-[120] shadow-popover animate-popover ${menuClassName}`}
+          >
+            {options.map((opt, idx) => {
+              const isSelected = opt.value === value;
+              const isHi = idx === highlightIdx;
+              return (
+                <button
+                  key={opt.value || `__empty_${idx}`}
+                  type="button"
+                  role="option"
+                  data-opt-idx={idx}
+                  aria-selected={isSelected}
+                  onMouseEnter={() => setHighlightIdx(idx)}
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                  className={`w-full text-left px-3 py-1.5 flex items-center justify-between gap-2.5 text-[12px] transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#EEF3FF] text-[#1D4ED8] font-semibold'
+                      : isHi
+                      ? 'bg-[#F3F5F8] text-[#0F172A]'
+                      : 'text-[#334155] hover:bg-[#F3F5F8]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate">{opt.label}</div>
+                    {opt.description && (
+                      <div className="text-[11px] text-[#5B677A] font-normal truncate mt-0.5">
+                        {opt.description}
+                      </div>
+                    )}
+                  </div>
+                  {isSelected && <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

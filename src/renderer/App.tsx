@@ -145,12 +145,15 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const reqSeqRef = useRef(0);
+  const auxSeqRef = useRef(0);
   const prefsHydratedRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sessionModeRef = useRef<SessionMode>(sessionMode);
   sessionModeRef.current = sessionMode;
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  const rawListRef = useRef<Announcement[]>(rawList);
+  rawListRef.current = rawList;
 
   const showToast = useCallback((msg: string, ms = 3400) => {
     setToast(msg);
@@ -229,8 +232,10 @@ export default function App() {
   }, []);
 
   const refreshAuxiliary = useCallback(async () => {
+    const seq = ++auxSeqRef.current;
     try {
       const st = await window.radarApi.getStats();
+      if (seq !== auxSeqRef.current) return;
       setStats(st);
       if (sessionMode === 'trial') {
         setSavedPositions([]);
@@ -239,6 +244,7 @@ export default function App() {
             sessionMode: 'trial',
             trialProfileId: activeTrialId,
           });
+          if (seq !== auxSeqRef.current) return;
           setGlobalFitStats(gFit);
         }
       } else {
@@ -246,6 +252,7 @@ export default function App() {
           window.radarApi.getGlobalFitStats({ sessionMode: 'main' }),
           window.radarApi.listSavedPositions(),
         ]);
+        if (seq !== auxSeqRef.current) return;
         setGlobalFitStats(gFit);
         setSavedPositions(spList);
       }
@@ -268,6 +275,7 @@ export default function App() {
   }, []);
 
   const reloadCorePersonalState = useCallback(async () => {
+    noteStore.clearAll();
     const [cfg, prof, trials, spList] = await Promise.all([
       window.radarApi.getSettings(),
       window.radarApi.getCandidateProfile(),
@@ -280,7 +288,7 @@ export default function App() {
     setTrialPresets(trials);
     setSavedPositions(spList);
     setRefreshNonce((n) => n + 1);
-  }, []);
+  }, [noteStore.clearAll]);
 
   // P0-04：解耦轻量首屏启动与耗时统计；仅在基础壳成功挂载且持有真实 meta.bootId 时上报 Stage 2 健康确认
   useEffect(() => {
@@ -299,6 +307,7 @@ export default function App() {
       setMeta(m);
       setSettings(cfg);
       setProfile(prof);
+      setProfileInitToken((n) => n + 1);
       setTrialPresets(trials);
       setBundle(b);
       setCrawlProgress(cp);
@@ -327,18 +336,6 @@ export default function App() {
       if (!cfg.profileOnboardingDone) {
         setOnboardingOpen(true);
       }
-
-      // 延迟补齐统计，不阻塞首屏挂载
-      void Promise.all([
-        window.radarApi.getStats(),
-        window.radarApi.listSavedPositions(),
-        window.radarApi.getGlobalFitStats({ sessionMode: 'main' }),
-      ]).then(([st, spList, gFit]) => {
-        if (!mounted) return;
-        setStats(st);
-        setSavedPositions(spList);
-        setGlobalFitStats(gFit);
-      });
     };
     void bootstrap().catch(() => {
       // P0-04：初始化失败绝不发送虚假健康确认，交由 Stage 2 看门狗按策略回滚
@@ -381,6 +378,9 @@ export default function App() {
       setActiveView('board');
       setSelectedId(announcementId);
       setSelectionSource('notification');
+      void window.radarApi.updateAnnouncementState(announcementId, { isRead: true }, 'main').then(() => {
+        setRefreshNonce((n) => n + 1);
+      }).catch(() => {});
     });
     const offUpdateAvail = window.radarApi.onUpdateAvailable(({ rulesUpdate: ru, appUpdate: au }) => {
       if (ru?.hasUpdate) setRulesUpdate(ru);
@@ -425,6 +425,7 @@ export default function App() {
   // 仅当筛选条件改变时重置分页；普通 refreshNonce 刷新保留当前 visibleCount（P1-06）
   const prevFilterSigRef = useRef('');
   useEffect(() => {
+    if (!bootReady) return;
     if (sessionMode === 'trial' && !activeTrialId) return;
     const filterSig = JSON.stringify(currentFilter);
     const filterChanged = prevFilterSigRef.current !== filterSig;
@@ -449,7 +450,7 @@ export default function App() {
           setActiveTrialId(null);
         }
       });
-  }, [currentFilter, refreshNonce, sessionMode, activeTrialId, showToast]);
+  }, [bootReady, currentFilter, refreshNonce, sessionMode, activeTrialId, showToast]);
 
   useEffect(() => {
     if (bootReady) void refreshAuxiliary();
@@ -553,7 +554,20 @@ export default function App() {
     [noteStore]
   );
 
-  const hasAnyModalOpen = onboardingOpen || trialModalOpen || settingsOpen || updateModalOpen;
+  const handleSkipOnboarding = useCallback(async () => {
+    setOnboardingOpen(false);
+    if (!settings.profileOnboardingDone) {
+      try {
+        const next = await window.radarApi.saveSettings({ profileOnboardingDone: true });
+        setSettings(next);
+      } catch {
+        // ignore in readonly mode
+      }
+    }
+  }, [settings.profileOnboardingDone]);
+
+  // UpdateModal 为右下角非阻塞浮卡，不阻塞 Ctrl+K/F 或列表上下导航；但仍支持 Esc 优先收起
+  const hasAnyModalOpen = onboardingOpen || trialModalOpen || settingsOpen;
 
   useKeyboardNavigation({
     activeView,
@@ -580,10 +594,11 @@ export default function App() {
       }
       if (updateModalOpen && !updateBusy) {
         setUpdateModalOpen(false);
+        setUpdateProgress(null);
         return true;
       }
       if (onboardingOpen) {
-        setOnboardingOpen(false);
+        void handleSkipOnboarding();
         return true;
       }
       return false;
@@ -607,11 +622,12 @@ export default function App() {
   });
 
   const handleToggleBookmark = useCallback(
-    async (id: string, next: boolean) => {
+    async (id: string, next: boolean): Promise<boolean> => {
       if (sessionModeRef.current === 'trial') {
         showToast('亲友试算模式下不可修改本人收藏，点击左下角切回「本人档案」即可操作');
-        return;
+        return false;
       }
+      const prevRow = rawListRef.current.find((x) => x.id === id);
       setRawList((prev) =>
         prev.map((x) =>
           x.id === id
@@ -619,31 +635,64 @@ export default function App() {
             : x
         )
       );
-      const res = await window.radarApi.updateAnnouncementState(id, { isBookmarked: next }, 'main');
-      if (!res?.ok) {
-        showToast('当前处于只读保护模式，暂无法修改收藏');
+      try {
+        const res = await window.radarApi.updateAnnouncementState(id, { isBookmarked: next }, 'main');
+        if (!res?.ok) {
+          if (prevRow) {
+            setRawList((prev) => prev.map((x) => (x.id === id ? prevRow : x)));
+          }
+          showToast('当前处于只读保护模式，暂无法修改收藏');
+          return false;
+        }
+        setRefreshNonce((n) => n + 1);
+        return true;
+      } catch (e) {
+        if (prevRow) {
+          setRawList((prev) => prev.map((x) => (x.id === id ? prevRow : x)));
+        }
+        showToast(`修改收藏失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+        return false;
       }
-      setRefreshNonce((n) => n + 1);
     },
     [showToast]
   );
+
+  const handleToggleBookmarkVoid = useCallback(
+    (id: string, next: boolean) => {
+      void handleToggleBookmark(id, next);
+    },
+    [handleToggleBookmark]
+  );
+
+  const handleOpenExternal = useCallback((url: string) => {
+    void window.radarApi.openExternal(url);
+  }, []);
 
   const handleUpsertTracker = useCallback(
     async (
       announcementId: string,
       patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule }
     ) => {
-      await window.radarApi.upsertTracker(announcementId, patch, sessionModeRef.current);
-      setRefreshNonce((n) => n + 1);
+      try {
+        await window.radarApi.upsertTracker(announcementId, patch, sessionModeRef.current);
+        setRefreshNonce((n) => n + 1);
+      } catch (e) {
+        showToast(`保存报考进度失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+        throw e;
+      }
     },
-    []
+    [showToast]
   );
 
   const handleToggleSavePosition = useCallback(
     async (announcementId: string, pos: PositionRow) => {
-      const res = await window.radarApi.toggleSavedPosition(announcementId, pos, '', sessionModeRef.current);
-      showToast(res.saved ? `已星标岗位「${pos.postName || pos.unit}」` : '已取消星标岗位');
-      setRefreshNonce((n) => n + 1);
+      try {
+        const res = await window.radarApi.toggleSavedPosition(announcementId, pos, '', sessionModeRef.current);
+        showToast(res.saved ? `已星标岗位「${pos.postName || pos.unit}」` : '已取消星标岗位');
+        setRefreshNonce((n) => n + 1);
+      } catch (e) {
+        showToast(`操作岗位星标失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+      }
     },
     [showToast]
   );
@@ -698,6 +747,7 @@ export default function App() {
   }, [activeView, filters, sessionMode]);
 
   const handleSwitchToMain = useCallback(() => {
+    if (sessionModeRef.current === 'main' && !activeTrialId) return;
     void noteStore.flushAll();
     setLoadingList(true);
     setSessionMode('main');
@@ -705,7 +755,7 @@ export default function App() {
     setSelectedId(null);
     setSelectionSource(null);
     showToast('已切回本人报考档案');
-  }, [noteStore, showToast]);
+  }, [activeTrialId, noteStore, showToast]);
 
   const handleSwitchToTrial = useCallback(
     (presetId: string, labelOverride?: string) => {
@@ -744,11 +794,13 @@ export default function App() {
 
   const handleApplyRules = useCallback(async () => {
     if (!rulesUpdate) return;
+    setUpdateProgress(null);
     setUpdateBusy(true);
     try {
       const res = await window.radarApi.applyRulesUpdate(rulesUpdate);
       setUpdateModalOpen(false);
       setRulesUpdate(null);
+      setUpdateProgress(null);
       const [m, b] = await Promise.all([window.radarApi.getMeta(), window.radarApi.getRulesBundle()]);
       setMeta(m);
       setBundle(b);
@@ -762,6 +814,7 @@ export default function App() {
 
   const handleInstallApp = useCallback(async () => {
     if (!appUpdate) return;
+    setUpdateProgress(null);
     setUpdateBusy(true);
     try {
       await window.radarApi.installAppUpdate(appUpdate);
@@ -773,22 +826,26 @@ export default function App() {
 
   const handleSaveOnboarding = useCallback(
     async (nextProfile: CandidateProfile, selectedFavCities: string[]) => {
-      const savedProf = await window.radarApi.saveCandidateProfile(nextProfile);
-      const savedCfg = await window.radarApi.saveSettings({
-        favoriteCities: selectedFavCities,
-        profileOnboardingDone: true,
-      });
-      setProfile(savedProf);
-      setProfileInitToken((n) => n + 1);
-      setSettings(savedCfg);
-      setOnboardingOpen(false);
-      setRefreshNonce((n) => n + 1);
-      showToast('个人报考条件已保存！');
+      try {
+        const savedProf = await window.radarApi.saveCandidateProfile(nextProfile);
+        const savedCfg = await window.radarApi.saveSettings({
+          favoriteCities: selectedFavCities,
+          profileOnboardingDone: true,
+        });
+        setProfile(savedProf);
+        setProfileInitToken((n) => n + 1);
+        setSettings(savedCfg);
+        setOnboardingOpen(false);
+        setRefreshNonce((n) => n + 1);
+        showToast('个人报考条件已保存！');
 
-      const curStats = await window.radarApi.getStats();
-      if (curStats.totalActive + curStats.expiredCount === 0) {
-        showToast('正在为您首次极速抓取山东重点考编公告...');
-        void window.radarApi.startCrawl({ mode: 'fast' });
+        const curStats = await window.radarApi.getStats();
+        if (curStats.totalActive + curStats.expiredCount === 0) {
+          showToast('正在为您首次极速抓取山东重点考编公告...');
+          void window.radarApi.startCrawl({ mode: 'fast' });
+        }
+      } catch (e) {
+        showToast(`保存报考条件失败：${e instanceof Error ? e.message : String(e)}`, 4500);
       }
     },
     [showToast]
@@ -881,7 +938,8 @@ export default function App() {
         dbRecoveryReason={meta.dbRecoveryReason}
         appVersion={appVersion}
         onExportDiagnostics={async () => {
-          await window.radarApi.exportDiagnostics();
+          const res = await window.radarApi.exportDiagnostics();
+          return !res?.canceled;
         }}
         onImportBackup={async () => {
           const res = await window.radarApi.importPersonalBackup();
@@ -891,7 +949,9 @@ export default function App() {
             await reloadCorePersonalState();
             setIgnoreSafeMode(true);
             showToast('个人备份已验证恢复！');
+            return true;
           }
+          return false;
         }}
         onContinueReadOnly={() => setIgnoreSafeMode(true)}
       />
@@ -916,7 +976,9 @@ export default function App() {
       focusReading={layout.focusReading}
       getNoteDraft={noteStore.getDraft}
       onChangeNoteDraft={noteStore.updateDraft}
+      onFlushNote={(id) => void noteStore.flushNote(id)}
       onRetryNoteSave={(id) => void noteStore.retryNote(id)}
+      onShowToast={showToast}
       onToggleFocusReading={() => layout.setFocusReading((v) => !v)}
       onClose={() => {
         void noteStore.flushNote(selectedIdRef.current);
@@ -927,7 +989,7 @@ export default function App() {
       onToggleBookmark={handleToggleBookmark}
       onUpsertTracker={handleUpsertTracker}
       onToggleSavePosition={handleToggleSavePosition}
-      onOpenExternal={(url) => void window.radarApi.openExternal(url)}
+      onOpenExternal={handleOpenExternal}
     />
   );
 
@@ -966,7 +1028,6 @@ export default function App() {
       <CrawlStatusBar
         crawlProgress={crawlProgress}
         enrichProgress={enrichProgress}
-        onCancelCrawl={() => void window.radarApi.cancelCrawl()}
         onCancelEnrich={() => void window.radarApi.cancelEnrich()}
       />
 
@@ -977,6 +1038,7 @@ export default function App() {
             activeView={activeView}
             activeSmartView={activeSmartView}
             collapsed={layout.effectiveSidebarCollapsed}
+            canToggleCollapse={layout.canToggleSidebar}
             stats={stats}
             settings={settings}
             profile={profile}
@@ -1079,10 +1141,16 @@ export default function App() {
               onResetFilters={handleResetFilters}
               onMarkAllRead={async () => {
                 if (sessionMode === 'trial') return;
-                const res = await window.radarApi.markAllRead('main');
-                if (res?.ok) {
-                  setRefreshNonce((n) => n + 1);
-                  showToast('已将全部在报公告标为已读');
+                try {
+                  const res = await window.radarApi.markAllRead('main');
+                  if (res?.ok) {
+                    setRefreshNonce((n) => n + 1);
+                    showToast('已将全部在报公告标为已读');
+                  } else {
+                    showToast('当前处于只读保护模式，暂无法标记已读');
+                  }
+                } catch (e) {
+                  showToast(`标记已读失败：${e instanceof Error ? e.message : String(e)}`, 4500);
                 }
               }}
               onExportExcel={() => void handleExportExcel()}
@@ -1090,8 +1158,8 @@ export default function App() {
               onStartFastCrawl={() => void handleStartCrawl('fast')}
               onGoMine={() => handleChangeView('mine')}
               onSelectAnnouncement={handleUserSelectAnnouncement}
-              onToggleBookmark={(id, next) => void handleToggleBookmark(id, next)}
-              onOpenExternal={(url) => void window.radarApi.openExternal(url)}
+              onToggleBookmark={handleToggleBookmarkVoid}
+              onOpenExternal={handleOpenExternal}
               onLoadMore={() => setVisibleCount((n) => Math.min(displayList.length, n + PAGE_CHUNK))}
               detailSlot={detailPaneNode}
             />
@@ -1109,6 +1177,7 @@ export default function App() {
           {activeView === 'calendar' && (
             <CalendarView
               refreshNonce={refreshNonce}
+              todayYmd={todayYmd}
               onOpenAnnouncement={handleOpenDrawerFromSubView}
               onJumpToBoard={() => handleChangeView('board')}
             />
@@ -1132,11 +1201,16 @@ export default function App() {
               globalFitStats={globalFitStats}
               initToken={profileInitToken}
               onSaveProfile={async (next) => {
-                const saved = await window.radarApi.saveCandidateProfile(next);
-                setProfile(saved);
-                setProfileInitToken((n) => n + 1);
-                setRefreshNonce((n) => n + 1);
-                showToast('个人报考条件已更新，全库匹配已重新计算');
+                try {
+                  const saved = await window.radarApi.saveCandidateProfile(next);
+                  setProfile(saved);
+                  setProfileInitToken((n) => n + 1);
+                  setRefreshNonce((n) => n + 1);
+                  showToast('个人报考条件已更新，全库匹配已重新计算');
+                } catch (e) {
+                  showToast(`保存个人条件失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+                  throw e;
+                }
               }}
               onJumpToBoard={(mode) => {
                 setActiveView('board');
@@ -1160,20 +1234,26 @@ export default function App() {
               bundle={bundle}
               healthList={healthList}
               onTestSingle={async (sourceId) => {
-                await window.radarApi.startCrawl({
-                  mode: 'single',
-                  singleSourceId: sourceId,
-                  ignoreBackoff: true,
-                });
+                await window.radarApi.runSingleCrawl(sourceId);
                 await refreshMaintainerData();
               }}
               onUpsertSource={async (src: SourceConfig) => {
-                const b = await window.radarApi.upsertSource(src);
-                setBundle(b);
+                try {
+                  const b = await window.radarApi.upsertSource(src);
+                  setBundle(b);
+                } catch (e) {
+                  showToast(`保存站点规则失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+                  throw e;
+                }
               }}
               onDeleteSource={async (sourceId) => {
-                const b = await window.radarApi.deleteSource(sourceId);
-                setBundle(b);
+                try {
+                  const b = await window.radarApi.deleteSource(sourceId);
+                  setBundle(b);
+                } catch (e) {
+                  showToast(`删除站点失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+                  throw e;
+                }
               }}
               onExportLocal={async () => {
                 const res = await window.radarApi.exportLocalRules();
@@ -1206,13 +1286,7 @@ export default function App() {
         isFirstTime={!settings.profileOnboardingDone}
         profile={profile}
         favoriteCities={settings.favoriteCities}
-        onSkipOrClose={async () => {
-          setOnboardingOpen(false);
-          if (!settings.profileOnboardingDone) {
-            const next = await window.radarApi.saveSettings({ profileOnboardingDone: true });
-            setSettings(next);
-          }
-        }}
+        onSkipOrClose={() => void handleSkipOnboarding()}
         onSave={handleSaveOnboarding}
       />
 
@@ -1224,19 +1298,28 @@ export default function App() {
         onClose={() => setTrialModalOpen(false)}
         onSelectPreset={handleSwitchToTrial}
         onSavePreset={async (preset) => {
-          const res = await window.radarApi.saveTrialProfile(preset);
-          setTrialPresets(res.list);
-          showToast(`已保存亲友试算条件「${res.preset.label}」`);
-          return res.preset;
+          try {
+            const res = await window.radarApi.saveTrialProfile(preset);
+            setTrialPresets(res.list);
+            showToast(`已保存亲友试算条件「${res.preset.label}」`);
+            return res.preset;
+          } catch (e) {
+            showToast(`保存亲友试算失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+            throw e;
+          }
         }}
         onDeletePreset={async (id) => {
-          const next = await window.radarApi.deleteTrialProfile(id);
-          setTrialPresets(next);
-          if (activeTrialId === id) {
-            setSessionMode('main');
-            setActiveTrialId(null);
+          try {
+            const next = await window.radarApi.deleteTrialProfile(id);
+            setTrialPresets(next);
+            if (activeTrialId === id) {
+              setSessionMode('main');
+              setActiveTrialId(null);
+            }
+            showToast('已删除该亲友试算条件');
+          } catch (e) {
+            showToast(`删除亲友试算失败：${e instanceof Error ? e.message : String(e)}`, 4500);
           }
-          showToast('已删除该亲友试算条件');
         }}
       />
 
@@ -1246,14 +1329,20 @@ export default function App() {
         settings={settings}
         appVersion={appVersion}
         rulesVersion={meta?.rulesVersion || bundle?.version || '-'}
+        totalSources={bundle?.sources.length ?? stats?.totalSources}
         onClose={() => setSettingsOpen(false)}
         onSave={async (patch) => {
-          const next = await window.radarApi.saveSettings(patch);
-          setSettings(next);
-          if (!next.maintainerMode && activeView === 'maintainer') {
-            setActiveView('board');
+          try {
+            const next = await window.radarApi.saveSettings(patch);
+            setSettings(next);
+            if (!next.maintainerMode && activeView === 'maintainer') {
+              setActiveView('board');
+            }
+            showToast('设置已保存');
+          } catch (e) {
+            showToast(`保存设置失败：${e instanceof Error ? e.message : String(e)}`, 4500);
+            throw e;
           }
-          showToast('设置已保存');
         }}
         onCheckUpdateNow={handleCheckUpdatesNow}
         onSettingsUpdated={(next) => {
@@ -1271,7 +1360,10 @@ export default function App() {
         progress={updateProgress}
         busy={updateBusy}
         onClose={() => {
-          if (!updateBusy) setUpdateModalOpen(false);
+          if (!updateBusy) {
+            setUpdateModalOpen(false);
+            setUpdateProgress(null);
+          }
         }}
         onApplyRules={() => void handleApplyRules()}
         onInstallApp={() => void handleInstallApp()}

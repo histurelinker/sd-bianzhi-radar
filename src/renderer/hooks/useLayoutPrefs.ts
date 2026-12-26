@@ -12,6 +12,7 @@ export interface LayoutState {
   viewportWidth: number;
   sidebarCollapsed: boolean;
   effectiveSidebarCollapsed: boolean;
+  canToggleSidebar: boolean;
   sidebarWidth: number;
   listPaneWidth: number;
   maxListPaneWidth: number;
@@ -46,11 +47,18 @@ export function useLayoutPrefs(
 
   const liveWidthRef = useRef(preferredListWidth);
   liveWidthRef.current = preferredListWidth;
+  const userCollapsedRef = useRef(userSidebarCollapsed);
+  userCollapsedRef.current = userSidebarCollapsed;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
   }, []);
 
   // 切换出在报看板或退化到抽屉态时自动退出专注阅读
@@ -63,7 +71,8 @@ export function useLayoutPrefs(
     }
   }, [detailMode, focusReading]);
 
-  const effectiveSidebarCollapsed = userSidebarCollapsed || viewportWidth < 1200;
+  const canToggleSidebar = viewportWidth >= 1200;
+  const effectiveSidebarCollapsed = userSidebarCollapsed || !canToggleSidebar;
   const sidebarWidth = effectiveSidebarCollapsed ? SIDEBAR_COLLAPSED_W : SIDEBAR_EXPANDED_W;
 
   // 右栏详情硬保底 >= 520px，动态计算左列表允许最大宽
@@ -92,17 +101,18 @@ export function useLayoutPrefs(
   );
 
   const toggleSidebar = useCallback(() => {
-    setUserSidebarCollapsed((prev) => {
-      const next = !prev;
-      onPersist({ sidebarCollapsed: next });
-      return next;
-    });
+    if (window.innerWidth < 1200) return;
+    const next = !userCollapsedRef.current;
+    userCollapsedRef.current = next;
+    setUserSidebarCollapsed(next);
+    onPersist({ sidebarCollapsed: next });
   }, [onPersist]);
 
   const onSplitterPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (detailMode !== 'inline') return;
       e.preventDefault();
+      dragCleanupRef.current?.();
       const startX = e.clientX;
       const startW = listPaneWidth;
       setIsDraggingSplit(true);
@@ -116,16 +126,22 @@ export function useLayoutPrefs(
         liveWidthRef.current = clamped;
       };
 
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         setIsDraggingSplit(false);
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
+        if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+      };
+
+      const onUp = () => {
+        cleanup();
         onPersist({ listPaneWidth: liveWidthRef.current });
       };
 
+      dragCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
@@ -137,6 +153,7 @@ export function useLayoutPrefs(
     viewportWidth,
     sidebarCollapsed: userSidebarCollapsed,
     effectiveSidebarCollapsed,
+    canToggleSidebar,
     sidebarWidth,
     listPaneWidth,
     maxListPaneWidth,

@@ -6,7 +6,7 @@ import {
   Search,
 } from 'lucide-react';
 import { Announcement, SessionMode } from '@shared/types';
-import { parseLocalDateTimeMs } from '@shared/constants';
+import { isTimestampLocalToday, parseLocalDateTimeMs } from '@shared/constants';
 import {
   getCategoryTone,
   getEligibilityTone,
@@ -58,10 +58,10 @@ function formatCompactCountdown(
  * - 右侧快捷收藏与原文图标固定占位防跳动（建议二），兼容键盘聚焦操作
  */
 export const AnnouncementRow: React.FC<Props> = React.memo(
-  ({ item, selected, sessionMode, nowMs, todayYmd, onSelect, onToggleBookmark, onOpenExternal }) => {
+  ({ item, selected, sessionMode, nowMs, onSelect, onToggleBookmark, onOpenExternal }) => {
     const isTrial = sessionMode === 'trial';
     const isUnread = !isTrial && !item.isRead && item.status !== 'expired';
-    const isTodayNew = Boolean(item.firstSeenAt && item.firstSeenAt.startsWith(todayYmd));
+    const isTodayNew = isTimestampLocalToday(item.firstSeenAt, new Date(nowMs));
 
     const statusTone = getStatusTone(item.status);
     const catTone = getCategoryTone(item.primaryCategory);
@@ -76,19 +76,11 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
     const posCount = item.positionCount ?? item.positions?.length ?? 0;
 
     return (
-      <div
-        role="button"
-        tabIndex={0}
+      <article
         data-announcement-id={item.id}
         aria-current={selected ? 'true' : undefined}
         onClick={() => onSelect(item.id)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onSelect(item.id);
-          }
-        }}
-        className={`group relative px-4 py-3 border-b border-slate-200/75 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/45 ${
+        className={`group relative px-4 py-3 border-b border-slate-200/75 transition-colors cursor-pointer ${
           selected ? 'bg-[#EEF3FF]/85' : 'bg-white hover:bg-[#F7F9FC]'
         }`}
       >
@@ -185,15 +177,22 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
           </div>
         </div>
 
-        {/* 第 2 行：高可读 2 行净标题（告别 800 伪粗体发糊） */}
-        <h3
-          className={`mt-1.5 text-[13.5px] leading-[1.45] line-clamp-2 transition-colors ${
-            isUnread
-              ? 'font-semibold text-[#0F172A]'
-              : 'font-medium text-[#334155]'
-          } ${selected ? 'text-[#0F172A]' : 'group-hover:text-[#1D4ED8]'}`}
-        >
-          {item.title}
+        {/* 第 2 行：高可读 2 行净标题（按钮语义与右侧快捷图标平级，消除交互嵌套） */}
+        <h3 className="mt-1.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(item.id);
+            }}
+            className={`w-full text-left text-[13.5px] leading-[1.45] line-clamp-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:underline ${
+              isUnread
+                ? 'font-semibold text-[#0F172A]'
+                : 'font-medium text-[#334155]'
+            } ${selected ? 'text-[#0F172A]' : 'group-hover:text-[#1D4ED8]'}`}
+          >
+            {item.title}
+          </button>
         </h3>
 
         {/* 第 3 行：唯一强语义决策结论 + 1个核心岗位/元数亮点 */}
@@ -236,7 +235,7 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
             {posCount > 0 ? <span>{posCount}岗</span> : null}
           </div>
         </div>
-      </div>
+      </article>
     );
   }
 );

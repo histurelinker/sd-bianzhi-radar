@@ -9,12 +9,16 @@ import {
   installShellNodeModulePathHook,
   RUNTIME_COMPAT_VERSION,
 } from './updater/hot-app-manager';
+import { TRUSTED_UPDATE_PUBLIC_KEYS, verifySignedManifest } from '../shared/update-crypto';
 
+const ALLOW_PACKAGED_TEST_FLAGS = !app.isPackaged || process.env.QILU_ALLOW_TEST_FLAGS === '1';
 const IS_SMOKE_TEST = process.argv.includes('--smoke-test');
-const IS_LIVE_CRAWL_TEST = process.argv.includes('--live-crawl-test');
-const IS_STRESS_TEST = process.argv.includes('--stress-crawl-test');
+const IS_LIVE_CRAWL_TEST = ALLOW_PACKAGED_TEST_FLAGS && process.argv.includes('--live-crawl-test');
+const IS_STRESS_TEST = ALLOW_PACKAGED_TEST_FLAGS && process.argv.includes('--stress-crawl-test');
 const IS_RELAUNCH_WAIT = process.argv.includes('--relaunch-wait');
-const HOT_TEST_DATA_ARG = process.argv.find((a) => a.startsWith('--hot-test-user-data='));
+const HOT_TEST_DATA_ARG = ALLOW_PACKAGED_TEST_FLAGS
+  ? process.argv.find((a) => a.startsWith('--hot-test-user-data='))
+  : undefined;
 
 // 注册 Windows AUMID 保障通知图标、名称与点击唤醒可靠生效（M04）
 if (process.platform === 'win32') {
@@ -134,6 +138,8 @@ if (hasSingleLock) {
     isLiveCrawlTest: IS_LIVE_CRAWL_TEST,
     isStressTest: IS_STRESS_TEST,
     hotAppManager,
+    trustedUpdatePublicKeys: TRUSTED_UPDATE_PUBLIC_KEYS,
+    verifySignedManifestBase: verifySignedManifest,
     confirmBootHealthy: (receivedBootId?: string) => {
       return hotAppManager.confirmBootHealthy(
         target.version,
@@ -172,7 +178,30 @@ if (hasSingleLock) {
     entryMod.startRadarApp(ctx);
   };
 
-  let target = hotAppManager.resolveBootTarget(shellAppPath, builtinRulesPath);
+  let target: HotAppBootTarget;
+  try {
+    target = hotAppManager.resolveBootTarget(shellAppPath, builtinRulesPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendBootstrapLog(userDataDir, `resolveBootTarget 失败，切入底座安全模式：${msg}`);
+    try {
+      target = hotAppManager.enterSafeMode(null, shellAppPath, builtinRulesPath, `启动状态读取失败: ${msg}`);
+    } catch {
+      target = {
+        version: builtinAppVersion,
+        isHotLoaded: false,
+        isTrial: false,
+        bootId: `boot-safe-mem-${Date.now()}`,
+        bootPhase: 'safe_mode',
+        safeModeReason: `启动状态读取失败: ${msg}`,
+        codeRoot: shellAppPath,
+        entryJsPath: path.join(shellAppPath, 'dist-electron', 'main', 'app-main.js'),
+        preloadPath: path.join(shellAppPath, 'dist-electron', 'preload', 'index.js'),
+        rendererIndexHtml: path.join(shellAppPath, 'dist-renderer', 'index.html'),
+        rulesBundlePath: builtinRulesPath,
+      };
+    }
+  }
   try {
     launchTarget(target);
   } catch (err) {
@@ -192,19 +221,12 @@ if (hasSingleLock) {
       } catch (err2) {
         const err2Msg = err2 instanceof Error ? err2.stack || err2.message : String(err2);
         appendBootstrapLog(userDataDir, `回退版本 v${target.version} 仍失败，进入安全恢复模式：${err2Msg}`);
-        const safeTarget: HotAppBootTarget = {
-          bootId: `boot-safe-${Date.now()}`,
-          bootPhase: 'safe_mode',
-          isHotLoaded: false,
-          version: builtinAppVersion,
-          codeRoot: shellAppPath,
-          entryJsPath: path.join(shellAppPath, 'dist-electron', 'main', 'app-main.js'),
-          preloadPath: path.join(shellAppPath, 'dist-electron', 'preload', 'index.js'),
-          rendererIndexHtml: path.join(shellAppPath, 'dist-renderer', 'index.html'),
-          rulesBundlePath: builtinRulesPath,
-          isTrial: false,
-          safeModeReason: err2Msg.slice(0, 400),
-        };
+        const safeTarget = hotAppManager.enterSafeMode(
+          target.isHotLoaded ? target.version : null,
+          shellAppPath,
+          builtinRulesPath,
+          err2Msg.slice(0, 400)
+        );
         launchTarget(safeTarget);
       }
     } else {

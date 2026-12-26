@@ -31,7 +31,7 @@ import {
 
 export interface AppMetaInfo {
   bootId: string;
-  bootPhase: 'staged' | 'trial' | 'healthy' | 'failed' | 'rollback' | 'safe_mode';
+  bootPhase: 'idle' | 'staged' | 'trial' | 'healthy' | 'failed' | 'rollback' | 'safe_mode';
   isTrial: boolean;
   safeModeReason: string;
   dbRecoveryMode: boolean;
@@ -138,6 +138,7 @@ export interface RadarBridgeApi {
     onlyCity?: string;
     ignoreBackoff?: boolean;
   }) => Promise<CrawlProgress>;
+  runSingleCrawl: (sourceId: string) => Promise<CrawlProgress>;
   cancelCrawl: () => Promise<CrawlProgress>;
   getCrawlProgress: () => Promise<CrawlProgress>;
   getRulesBundle: () => Promise<RulesBundle>;
@@ -233,6 +234,7 @@ const api: RadarBridgeApi = {
   testAiConnection: (params) => ipcRenderer.invoke('ai:test-connection', params),
 
   startCrawl: (opts) => ipcRenderer.invoke('crawl:start', opts),
+  runSingleCrawl: (sourceId) => ipcRenderer.invoke('crawl:run-single', sourceId),
   cancelCrawl: () => ipcRenderer.invoke('crawl:cancel'),
   getCrawlProgress: () => ipcRenderer.invoke('crawl:progress'),
   getRulesBundle: () => ipcRenderer.invoke('rules:get-bundle'),

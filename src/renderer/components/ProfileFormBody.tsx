@@ -131,15 +131,16 @@ export const ProfileFormBody: React.FC<Props> = ({
     setShowAdvanced(hasAdv);
   }, [initToken, profile]);
 
-  const parsedMajors = useMemo(
+  const allMajorTokens = useMemo(
     () =>
       majorsInput
         .split(/[、,，;；/|\s]+/)
         .map((s) => s.trim())
-        .filter((s) => s.length >= 2)
-        .slice(0, 3),
+        .filter((s) => s.length >= 2),
     [majorsInput]
   );
+  const parsedMajors = useMemo(() => allMajorTokens.slice(0, 3), [allMajorTokens]);
+  const extraMajorCount = Math.max(0, allMajorTokens.length - 3);
 
   const excludeTokenSet = useMemo(
     () =>
@@ -219,15 +220,23 @@ export const ProfileFormBody: React.FC<Props> = ({
     setSaving(true);
     try {
       const excludeKeywords = [...excludeTokenSet].slice(0, 12);
-      const cleanPrior = (form.priorEducations || []).filter((pe) => pe.major.trim().length >= 2);
+      const allowPrior = form.education === 'master' || form.education === 'doctor';
+      const cleanPrior = allowPrior
+        ? (form.priorEducations || []).filter((pe) => pe.major.trim().length >= 2)
+        : [];
+      const cleanGradYear =
+        form.gradStatus === 'fresh_current' || form.gradStatus === 'fresh_grace' ? form.gradYear : null;
       const next: CandidateProfile = {
         ...form,
         enabled: enableAfterSave,
         majors: parsedMajors,
+        gradYear: cleanGradYear,
         priorEducations: cleanPrior,
         excludeKeywords,
       };
       await onSave(next);
+    } catch {
+      // error toast already surfaced by parent
     } finally {
       setSaving(false);
     }
@@ -238,10 +247,12 @@ export const ProfileFormBody: React.FC<Props> = ({
     setSaving(true);
     try {
       const empty = { ...DEFAULT_CANDIDATE_PROFILE };
+      await onSave(empty);
       setForm(empty);
       setMajorsInput('');
       setExcludeInput('');
-      await onSave(empty);
+    } catch {
+      // error toast already surfaced by parent
     } finally {
       setSaving(false);
     }
@@ -347,6 +358,11 @@ export const ProfileFormBody: React.FC<Props> = ({
           placeholder="例如：软件工程、会计学、法律(非法学)、工商管理..."
           className="w-full h-10 rounded-xl border border-slate-200/95 bg-white px-3.5 text-[13.5px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15 focus:border-[#1D4ED8] transition-all"
         />
+        {extraMajorCount > 0 && (
+          <div className="text-[11.5px] text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-3 py-1.5">
+            最多支持同时填 3 个主专业，已取前 3 个（忽略其余 {extraMajorCount} 个）；若是跨专业考研，可在下方「更多选填条件」添加前置学历。
+          </div>
+        )}
         {parsedMajors.length > 0 ? (
           <div className="rounded-xl bg-[#F5F8FF] border border-blue-200/80 px-3.5 py-2.5 text-[12px] text-[#1E3A8A] flex items-start gap-2">
             <Sparkles className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" />

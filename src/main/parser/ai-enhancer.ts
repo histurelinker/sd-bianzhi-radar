@@ -38,49 +38,72 @@ export function extractJsonObjectFromModelText(raw: string): Record<string, unkn
     .replace(/```/g, '')
     .trim();
 
-  const start = stripped.indexOf('{');
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < stripped.length; i += 1) {
-    const ch = stripped[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-    } else {
-      if (ch === '"') inString = true;
-      else if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          try {
-            return JSON.parse(stripped.slice(start, i + 1)) as Record<string, unknown>;
-          } catch {
-            return null;
+  // 依次扫描所有顶层平衡 {...} 片段（若前置说明含 "{专业不限}" 等非 JSON 花括号，继续向后找真正 JSON）
+  let searchFrom = 0;
+  while (searchFrom < stripped.length) {
+    const start = stripped.indexOf('{', searchFrom);
+    if (start < 0) return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let matchedEnd = -1;
+    for (let i = start; i < stripped.length; i += 1) {
+      const ch = stripped[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else {
+        if (ch === '"') inString = true;
+        else if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            matchedEnd = i;
+            break;
           }
         }
       }
     }
+    if (matchedEnd < 0) {
+      searchFrom = start + 1;
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(stripped.slice(start, matchedEnd + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // continue searching next '{'
+    }
+    searchFrom = start + 1;
   }
   return null;
 }
 
 /**
- * 规范化 AI 返回的日期时间串（纯 YYYY-MM-DD 自动补 23:59 / 09:00 防 NaN 失效 P1-5）
+ * 规范化 AI 返回的日期时间串（纯 YYYY-MM-DD 自动补 23:59 / 09:00，并校验公历合法性拒绝 2026-02-30）
  */
 function normalizeAiDateTime(val: unknown, isEnd: boolean): string | null {
   if (typeof val !== 'string') return null;
   const s = val.trim();
   if (!s) return null;
-  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$/.test(s)) return s;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} ${isEnd ? '23:59' : '09:00'}`;
   const m = s.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:[日号\sT]+(\d{1,2}):(\d{1,2}))?/);
   if (!m) return null;
-  const hh = m[4] ? m[4].padStart(2, '0') : isEnd ? '23' : '09';
-  const mm = m[5] ? m[5].padStart(2, '0') : isEnd ? '59' : '00';
-  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')} ${hh}:${mm}`;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 2015 || y > 2035 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  let hh = m[4] !== undefined ? Number(m[4]) : isEnd ? 23 : 9;
+  let mm = m[5] !== undefined ? Number(m[5]) : isEnd ? 59 : 0;
+  if (hh === 24 && mm === 0) {
+    return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')} 24:00`;
+  }
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
 /**
@@ -119,13 +142,15 @@ async function callChatCompletion(
   }
   const baseUrl = settings.aiBaseUrl.replace(/\/+$/, '');
   const endpoint = `${baseUrl}/chat/completions`;
-  assertPublicHttpUrl(endpoint, false);
+  assertPublicHttpUrl(endpoint, true);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    // 禁止自动跟随重定向（防止 302 SSRF 至内网或跨源泄漏 Authorization Bearer 密钥）
     const res = await fetch(endpoint, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${settings.aiApiKey.trim()}`,
@@ -138,6 +163,7 @@ async function callChatCompletion(
       }),
       signal: controller.signal,
     });
+    if (res.status >= 300 && res.status < 400) return null;
     if (!res.ok) return null;
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
     return data.choices?.[0]?.message?.content?.trim() || null;
@@ -160,7 +186,7 @@ export async function testAiConnection(
   }
   const endpoint = `${cleanBase}/chat/completions`;
   try {
-    assertPublicHttpUrl(endpoint, false);
+    assertPublicHttpUrl(endpoint, true);
   } catch (e) {
     return { ok: false, latencyMs: 0, message: (e as Error).message };
   }
@@ -170,6 +196,7 @@ export async function testAiConnection(
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey.trim()}`,
@@ -183,6 +210,13 @@ export async function testAiConnection(
       signal: controller.signal,
     });
     const latencyMs = Date.now() - t0;
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        latencyMs,
+        message: `连接失败 (HTTP ${res.status})：接口返回重定向，为保护密钥已中止，请核对最终 HTTPS 接口地址`,
+      };
+    }
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
       return {
@@ -270,6 +304,18 @@ function summarizeCandidateForPrompt(profile: CandidateProfile): string {
     league: '共青团员',
     mass: '群众',
   };
+  const tierMap: Record<string, string> = {
+    double_first_class: '双一流高校',
+    '985': '985工程高校',
+    '211': '211工程高校',
+    ordinary: '普通本科/高校',
+  };
+  const specialIdMap: Record<string, string> = {
+    veteran: '退役大学生士兵',
+    grassroots_service: '服务基层项目人员（三支一扶/西部计划等）',
+    public_funded_grad: '公费师范/医/农科毕业生',
+    disabled: '残疾人专项',
+  };
   return [
     `最高学历：${eduMap[profile.education] || '未填'}（${profile.fullTime ? '全日制' : '非全日制'}，${profile.hasDegree ? '有相应学位' : '无学位'}）`,
     profile.priorEducations?.length
@@ -282,7 +328,14 @@ function summarizeCandidateForPrompt(profile: CandidateProfile): string {
     `政治面貌：${polMap[profile.politicalStatus] || '未填'}`,
     profile.workYears !== null ? `工作年限：${profile.workYears}年` : '',
     profile.certificates.length ? `已持证书：${profile.certificates.join('、')}` : '',
+    profile.explicitMissingCerts?.length ? `明确未持证书：${profile.explicitMissingCerts.join('、')}` : '',
     profile.hukouCity ? `户籍地：${profile.hukouCity}${profile.hukouCounty ? '·' + profile.hukouCounty : ''}` : '',
+    profile.originCity ? `生源地：${profile.originCity}` : '',
+    profile.universityTier ? `毕业院校层次：${tierMap[profile.universityTier] || profile.universityTier}` : '',
+    profile.specialIdentities?.length
+      ? `专项身份：${profile.specialIdentities.map((id) => specialIdMap[id] || id).join('、')}`
+      : '',
+    profile.excludeKeywords?.length ? `本人主动排除的关键词：${profile.excludeKeywords.join('、')}` : '',
     profile.gender ? `性别：${profile.gender === 'male' ? '男' : '女'}` : '',
   ]
     .filter(Boolean)

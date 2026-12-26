@@ -65,12 +65,14 @@ interface Props {
   savedPositionKeys: Set<string>;
   focusReading?: boolean;
   getNoteDraft: (id: string | null, serverNote: string) => { value: string; status: NoteSaveStatus; dirty: boolean };
-  onChangeNoteDraft: (id: string, nextVal: string) => void;
+  onChangeNoteDraft: (id: string, nextVal: string, serverBaseVal?: string) => void;
+  onFlushNote: (id: string) => void;
   onRetryNoteSave: (id: string) => void;
+  onShowToast?: (msg: string) => void;
   onToggleFocusReading?: () => void;
   onClose: () => void;
   onDataChanged: () => void;
-  onToggleBookmark: (id: string, next: boolean) => Promise<void>;
+  onToggleBookmark: (id: string, next: boolean) => Promise<boolean>;
   onUpsertTracker: (
     announcementId: string,
     patch: { stage?: ApplicationStage | null; manualSchedule?: ExamSchedule }
@@ -172,7 +174,9 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   focusReading = false,
   getNoteDraft,
   onChangeNoteDraft,
+  onFlushNote,
   onRetryNoteSave,
+  onShowToast,
   onToggleFocusReading,
   onClose,
   onDataChanged,
@@ -184,11 +188,11 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   const [item, setItem] = useState<Announcement | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [enriching, setEnriching] = useState(false);
-  const [aiLoading, setAiLoading] = useState(false);
+  const [enrichingId, setEnrichingId] = useState<string | null>(null);
+  const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<AiEligibilityReview | null>(null);
   const [aiError, setAiError] = useState('');
-  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrLoadingId, setOcrLoadingId] = useState<string | null>(null);
   const [ocrMessage, setOcrMessage] = useState('');
   const [posSearch, setPosSearch] = useState(initialSearchKeyword);
   const [posEligTab, setPosEligTab] = useState<PosEligTab>('all');
@@ -197,10 +201,11 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
 
   const [editingSchedule, setEditingSchedule] = useState(false);
   const [schedDraft, setSchedDraft] = useState<ExamSchedule>({});
-  const [savingSched, setSavingSched] = useState(false);
+  const [savingSchedId, setSavingSchedId] = useState<string | null>(null);
 
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [brokenImgUrls, setBrokenImgUrls] = useState<Set<string>>(() => new Set());
   const [expandedPosKeys, setExpandedPosKeys] = useState<Set<string>>(() => new Set());
 
   const detailReqSeqRef = useRef(0);
@@ -209,10 +214,13 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const isTrial = sessionMode === 'trial';
+  const enriching = Boolean(item && enrichingId === item.id);
+  const aiLoading = Boolean(item && aiLoadingId === item.id);
+  const ocrLoading = Boolean(item && ocrLoadingId === item.id);
+  const savingSched = Boolean(item && savingSchedId === item.id);
 
-  // 切换公告时重置局部视图状态，防止旧弹窗/旧灯箱/旧搜索串到新公告（P0-02）
+  // 切换公告时重置局部视图状态，防止旧弹窗/旧灯箱串到新公告（与顶栏搜索关键词解耦）
   useEffect(() => {
-    setPosSearch(initialSearchKeyword);
     setPosEligTab('all');
     setTableModalOpen(false);
     setLightboxUrl(null);
@@ -220,15 +228,23 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
     setAiError('');
     setOcrMessage('');
     setLoadError('');
+    setBrokenImgUrls(new Set());
     setExpandedPosKeys(new Set());
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [announcementId]);
+
+  useEffect(() => {
+    setPosSearch(initialSearchKeyword);
   }, [announcementId, initialSearchKeyword]);
 
-  // 灯箱或大屏弹窗内 Esc 优先关闭自身
+  // 灯箱或大屏弹窗内 Esc 优先关闭自身（若内部有下拉菜单展开，先交给下拉消费 Esc）
   useEffect(() => {
     if (!lightboxUrl && !tableModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (!lightboxUrl && document.querySelector('[data-popover-open="true"]')) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (lightboxUrl) setLightboxUrl(null);
@@ -291,12 +307,21 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
         trialProfileId: activeTrialId || undefined,
       })
       .then((detail) => {
-        if (seq !== detailReqSeqRef.current || !detail) return;
+        if (seq !== detailReqSeqRef.current) return;
+        if (!detail) {
+          setItem(null);
+          setLoadError('未找到该公告（可能已被清理或不在本地库中）');
+          return;
+        }
         setItem(detail);
-        if (detail.aiReview) setAiResult(detail.aiReview);
+        setAiResult(detail.aiReview || null);
+        setLoadError('');
       })
       .catch(() => {
         // ignore background silent sync error
+      })
+      .finally(() => {
+        if (seq === detailReqSeqRef.current) setLoading(false);
       });
   }, [refreshNonce, announcementId, sessionMode, activeTrialId]);
 
@@ -360,20 +385,41 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
     });
   }, [displayPositionResults, posSearch, posEligTab]);
 
+  const mergedSchedule = useMemo<ExamSchedule>(() => {
+    const auto = item?.examSchedule || {};
+    const manual = item?.manualSchedule || {};
+    const overrides = new Set(Array.isArray(manual.manualOverrides) ? manual.manualOverrides : []);
+    const pickStr = (
+      k: 'applyUrl' | 'applyEmail' | 'payEndAt' | 'admitCardStartAt' | 'writtenExamAt' | 'interviewAt' | 'accountHint'
+    ): string | undefined => {
+      const mv = manual[k];
+      if (typeof mv === 'string' && mv.trim()) return mv.trim();
+      if (overrides.has(k)) return undefined;
+      const av = auto[k];
+      return typeof av === 'string' && av.trim() ? av.trim() : undefined;
+    };
+    return {
+      ...auto,
+      ...manual,
+      applyUrl: pickStr('applyUrl'),
+      applyEmail: pickStr('applyEmail'),
+      payEndAt: pickStr('payEndAt'),
+      admitCardStartAt: pickStr('admitCardStartAt'),
+      writtenExamAt: pickStr('writtenExamAt'),
+      interviewAt: pickStr('interviewAt'),
+      accountHint: pickStr('accountHint'),
+    };
+  }, [item]);
+
   if (mode === 'drawer' && !announcementId) return null;
 
   const isCurrentLoaded = Boolean(item && item.id === announcementId && !loading);
   const noteState = getNoteDraft(item?.id || null, item?.userNote || '');
 
-  const mergedSchedule: ExamSchedule = {
-    ...(item?.examSchedule || {}),
-    ...(item?.manualSchedule || {}),
-  };
-
   const handleEnrichSingle = async () => {
     if (!item) return;
     const targetId = item.id;
-    setEnriching(true);
+    setEnrichingId(targetId);
     try {
       const updated = await window.radarApi.enrichSingle(targetId, {
         sessionMode,
@@ -383,15 +429,17 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
         setItem(updated);
         onDataChanged();
       }
+    } catch (e) {
+      onShowToast?.(`重新拆表失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      if (activeAnnIdRef.current === targetId) setEnriching(false);
+      setEnrichingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
   const handleRunOcr = async () => {
     if (!item) return;
     const targetId = item.id;
-    setOcrLoading(true);
+    setOcrLoadingId(targetId);
     setOcrMessage('');
     try {
       const res = await window.radarApi.runLocalOcr(targetId, {
@@ -409,14 +457,14 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
         setOcrMessage(`识图失败：${e instanceof Error ? e.message : String(e)}`);
       }
     } finally {
-      if (activeAnnIdRef.current === targetId) setOcrLoading(false);
+      setOcrLoadingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
   const handleAiReview = async () => {
     if (!item) return;
     const targetId = item.id;
-    setAiLoading(true);
+    setAiLoadingId(targetId);
     setAiError('');
     try {
       const res = await window.radarApi.reviewWithAI(targetId, {
@@ -431,7 +479,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
         setAiError(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeAnnIdRef.current === targetId) setAiLoading(false);
+      setAiLoadingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -439,16 +487,18 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
     if (!item || isTrial) return;
     const targetId = item.id;
     const stage = (nextVal || null) as ApplicationStage | null;
-    await onUpsertTracker(targetId, { stage });
-    if (activeAnnIdRef.current === targetId) {
-      setItem((prev) => (prev && prev.id === targetId ? { ...prev, trackerStage: stage } : prev));
+    try {
+      await onUpsertTracker(targetId, { stage });
+      if (activeAnnIdRef.current === targetId) {
+        setItem((prev) => (prev && prev.id === targetId ? { ...prev, trackerStage: stage } : prev));
+      }
+    } catch {
+      // toast already handled in App
     }
   };
 
   const openScheduleEditor = () => {
     setSchedDraft({
-      applyUrl: mergedSchedule.applyUrl || '',
-      applyEmail: mergedSchedule.applyEmail || '',
       payEndAt: mergedSchedule.payEndAt || '',
       admitCardStartAt: mergedSchedule.admitCardStartAt || '',
       writtenExamAt: mergedSchedule.writtenExamAt || '',
@@ -461,19 +511,49 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   const saveScheduleEditor = async () => {
     if (!item || isTrial) return;
     const targetId = item.id;
-    setSavingSched(true);
+    setSavingSchedId(targetId);
     try {
-      await onUpsertTracker(targetId, { manualSchedule: schedDraft });
+      const editableKeys: Array<'payEndAt' | 'admitCardStartAt' | 'writtenExamAt' | 'interviewAt' | 'accountHint'> = [
+        'payEndAt',
+        'admitCardStartAt',
+        'writtenExamAt',
+        'interviewAt',
+        'accountHint',
+      ];
+      const existingOverrides = new Set(
+        Array.isArray(item.manualSchedule?.manualOverrides) ? item.manualSchedule.manualOverrides : []
+      );
+      for (const k of editableKeys) {
+        const nextVal = String(schedDraft[k] || '').trim();
+        const autoVal = String(item.examSchedule?.[k] || '').trim();
+        if (!nextVal && (autoVal || existingOverrides.has(k))) {
+          existingOverrides.add(k);
+        } else if (nextVal) {
+          existingOverrides.delete(k);
+        }
+      }
+      const nextManual: ExamSchedule = {
+        ...(item.manualSchedule || {}),
+        payEndAt: String(schedDraft.payEndAt || '').trim(),
+        admitCardStartAt: String(schedDraft.admitCardStartAt || '').trim(),
+        writtenExamAt: String(schedDraft.writtenExamAt || '').trim(),
+        interviewAt: String(schedDraft.interviewAt || '').trim(),
+        accountHint: String(schedDraft.accountHint || '').trim(),
+        manualOverrides: [...existingOverrides],
+      };
+      await onUpsertTracker(targetId, { manualSchedule: nextManual });
       if (activeAnnIdRef.current === targetId) {
         setItem((prev) =>
           prev && prev.id === targetId
-            ? { ...prev, manualSchedule: { ...(prev.manualSchedule || {}), ...schedDraft } }
+            ? { ...prev, manualSchedule: nextManual }
             : prev
         );
         setEditingSchedule(false);
       }
+    } catch {
+      // toast already handled in App
     } finally {
-      if (activeAnnIdRef.current === targetId) setSavingSched(false);
+      setSavingSchedId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -574,8 +654,8 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                   onClick={() => {
                     const targetId = item.id;
                     const nextVal = !item.isBookmarked;
-                    void onToggleBookmark(targetId, nextVal).then(() => {
-                      if (activeAnnIdRef.current === targetId) {
+                    void onToggleBookmark(targetId, nextVal).then((ok) => {
+                      if (ok && activeAnnIdRef.current === targetId) {
                         setItem((prev) => (prev && prev.id === targetId ? { ...prev, isBookmarked: nextVal } : prev));
                       }
                     });
@@ -1000,6 +1080,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                           type="button"
                           onClick={() => setPosSearch('')}
                           className="absolute right-2 top-1.5 text-[#5B677A] hover:text-[#0F172A] cursor-pointer"
+                          aria-label="清空岗位表搜索"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -1192,28 +1273,52 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {imageAtts.map((img, i) => (
-                    <button
-                      key={img.url + i}
-                      type="button"
-                      onClick={() => {
-                        setLightboxUrl(img.url);
-                        setLightboxZoom(1);
-                      }}
-                      className="group relative rounded-xl border border-slate-200/90 overflow-hidden bg-[#F3F5F8] aspect-[4/3] cursor-pointer hover:border-[#1D4ED8]"
-                    >
-                      <img
-                        src={img.url}
-                        alt={img.title || '招聘图片'}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-200"
-                      />
-                      <div className="absolute inset-x-0 bottom-0 bg-[#0F172A]/65 text-white text-[11px] px-2.5 py-1 truncate">
-                        点击高清放大
-                      </div>
-                    </button>
-                  ))}
+                  {imageAtts.map((img, i) => {
+                    const isBroken = brokenImgUrls.has(img.url);
+                    return (
+                      <button
+                        key={img.url + i}
+                        type="button"
+                        onClick={() => {
+                          if (isBroken) {
+                            onOpenExternal(img.url);
+                          } else {
+                            setLightboxUrl(img.url);
+                            setLightboxZoom(1);
+                          }
+                        }}
+                        className="group relative rounded-xl border border-slate-200/90 overflow-hidden bg-[#F3F5F8] aspect-[4/3] cursor-pointer hover:border-[#1D4ED8]"
+                      >
+                        {isBroken ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center gap-1.5 text-[#5B677A]">
+                            <ImageIcon className="w-5 h-5 text-slate-400" />
+                            <span className="text-[11.5px]">原图暂无法预览</span>
+                            <span className="text-[11px] text-[#1D4ED8] font-medium">点击打开官网原图</span>
+                          </div>
+                        ) : (
+                          <>
+                            <img
+                              src={img.url}
+                              alt={img.title || '招聘图片'}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setBrokenImgUrls((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(img.url);
+                                  return next;
+                                })
+                              }
+                              className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-200"
+                            />
+                            <div className="absolute inset-x-0 bottom-0 bg-[#0F172A]/65 text-white text-[11px] px-2.5 py-1 truncate">
+                              点击高清放大
+                            </div>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {item.ocrText && (
@@ -1325,7 +1430,8 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 <textarea
                   id="ann-personal-note"
                   value={noteState.value}
-                  onChange={(e) => onChangeNoteDraft(item.id, e.target.value)}
+                  onChange={(e) => onChangeNoteDraft(item.id, e.target.value, item.userNote || '')}
+                  onBlur={() => onFlushNote(item.id)}
                   rows={3}
                   placeholder="记下心仪岗位代码、需准备的证明材料、报录比或单位咨询电话..."
                   className="w-full rounded-xl border border-slate-200/90 bg-[#F8F9FB] focus:bg-white p-3 text-[13px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/10 resize-y transition-all"
@@ -1351,7 +1457,12 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
             if (e.target === e.currentTarget) onClose();
           }}
         >
-          <aside className="w-full max-w-[760px] h-full bg-white shadow-modal border-l border-slate-200/90 animate-slide-right">
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="公告详情"
+            className="w-full max-w-[760px] h-full bg-white shadow-modal border-l border-slate-200/90 animate-slide-right"
+          >
             {paneContent}
           </aside>
         </div>
@@ -1366,15 +1477,23 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
             positionResults={displayPositionResults}
             savedPositionKeys={savedPositionKeys}
             sessionMode={sessionMode}
+            profileConfigured={profileConfigured}
             initialKeyword={posSearch}
             onClose={() => setTableModalOpen(false)}
             onToggleSavePosition={(pos) => onToggleSavePosition(item.id, pos)}
             onExportThisNotice={async () => {
-              await window.radarApi.exportExcel(
-                { tab: 'all', sessionMode, trialProfileId: activeTrialId || undefined },
-                false,
-                [item.id]
-              );
+              try {
+                const res = await window.radarApi.exportExcel(
+                  { tab: 'all', sessionMode, trialProfileId: activeTrialId || undefined },
+                  false,
+                  [item.id]
+                );
+                if (!res.canceled) {
+                  onShowToast?.('已导出本公告岗位清单到 Excel！');
+                }
+              } catch (e) {
+                onShowToast?.(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+              }
             }}
           />
         </div>
@@ -1384,6 +1503,9 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
       {lightboxUrl && (
         <div
           data-detail-overlay="true"
+          role="dialog"
+          aria-modal="true"
+          aria-label="招聘原图高清查看"
           className="fixed inset-x-0 top-[40px] bottom-0 z-50 bg-[#0F172A]/88 flex flex-col"
           onClick={(e) => {
             if (e.target === e.currentTarget) setLightboxUrl(null);
@@ -1397,6 +1519,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.5).toFixed(1))))}
                 className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
                 title="缩小"
+                aria-label="缩小图片"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
@@ -1408,6 +1531,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 onClick={() => setLightboxZoom((z) => Math.min(3.5, Number((z + 0.5).toFixed(1))))}
                 className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
                 title="放大"
+                aria-label="放大图片"
               >
                 <ZoomIn className="w-4 h-4" />
               </button>
@@ -1422,19 +1546,44 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 type="button"
                 onClick={() => setLightboxUrl(null)}
                 className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                aria-label="关闭原图查看"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
           </div>
-          <div className="flex-1 overflow-auto p-6 flex items-start justify-center">
-            <img
-              src={lightboxUrl}
-              alt="招聘长图"
-              referrerPolicy="no-referrer"
-              style={{ width: `${Math.round(lightboxZoom * 100)}%`, maxWidth: 'none' }}
-              className="rounded-lg shadow-2xl bg-white"
-            />
+          <div className="flex-1 overflow-auto p-6">
+            {brokenImgUrls.has(lightboxUrl) ? (
+              <div className="max-w-md mx-auto mt-16 rounded-2xl bg-white/10 border border-white/15 p-8 text-center text-white space-y-3">
+                <ImageIcon className="w-8 h-8 mx-auto text-slate-300" />
+                <div className="text-[14px] font-semibold">该图片暂无法直接加载</div>
+                <p className="text-[12px] text-slate-300">
+                  部分官网启用了防盗链或需外链直开，请点击下方按钮在浏览器查看原图。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onOpenExternal(lightboxUrl)}
+                  className="px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-[12.5px] font-medium cursor-pointer"
+                >
+                  打开官网原图
+                </button>
+              </div>
+            ) : (
+              <img
+                src={lightboxUrl}
+                alt="招聘长图"
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setBrokenImgUrls((prev) => {
+                    const next = new Set(prev);
+                    next.add(lightboxUrl);
+                    return next;
+                  })
+                }
+                style={{ width: `${Math.round(lightboxZoom * 100)}%`, maxWidth: 'none' }}
+                className="block mx-auto rounded-lg shadow-2xl bg-white"
+              />
+            )}
           </div>
         </div>
       )}

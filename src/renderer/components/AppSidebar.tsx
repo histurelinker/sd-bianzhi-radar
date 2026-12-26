@@ -32,6 +32,7 @@ interface Props {
   activeView: MainView;
   activeSmartView: SmartViewKey | null;
   collapsed: boolean;
+  canToggleCollapse?: boolean;
   stats: DashboardStats | null;
   settings: AppSettings;
   profile: CandidateProfile;
@@ -56,6 +57,7 @@ export const AppSidebar: React.FC<Props> = ({
   activeView,
   activeSmartView,
   collapsed,
+  canToggleCollapse = true,
   stats,
   settings,
   profile,
@@ -346,7 +348,7 @@ export const AppSidebar: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onSwitchToMainProfile();
+                  if (isTrial) onSwitchToMainProfile();
                   setProfileMenuOpen(false);
                 }}
                 className={`w-full text-left px-3 py-2 flex items-center justify-between text-[12.5px] hover:bg-[#F3F5F8] cursor-pointer ${
@@ -426,14 +428,17 @@ export const AppSidebar: React.FC<Props> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            title={collapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
-            className="h-8 w-8 rounded-lg text-[#5B677A] hover:text-[#0F172A] hover:bg-black/[0.045] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
-          </button>
+          {canToggleCollapse && (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              title={collapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
+              aria-label={collapsed ? '展开左侧导航栏' : '收起左侧导航栏'}
+              className="h-8 w-8 rounded-lg text-[#5B677A] hover:text-[#0F172A] hover:bg-black/[0.045] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            </button>
+          )}
         </div>
       </div>
     </aside>

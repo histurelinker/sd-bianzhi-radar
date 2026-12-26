@@ -18,10 +18,12 @@ const changelog = args.filter((a) => !a.startsWith('--')).join(' ').trim() || '�
 const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
 const manifestPath = path.join(ROOT, 'updates', 'rules-manifest.json');
 const cryptoJs = path.join(ROOT, 'dist-electron', 'shared', 'update-crypto.js');
-if (!fs.existsSync(cryptoJs)) {
-  throw new Error('请先执行 npm run build:electron 编译签名模块后再发布规则库');
+const rulesMgrJs = path.join(ROOT, 'dist-electron', 'main', 'rules-manager.js');
+if (!fs.existsSync(cryptoJs) || !fs.existsSync(rulesMgrJs)) {
+  throw new Error('请先执行 npm run build:electron 编译签名与校验模块后再发布规则库');
 }
 const cryptoMod = await import(pathToFileURL(cryptoJs).href);
+const rulesMgrMod = await import(pathToFileURL(rulesMgrJs).href);
 
 const keyPath =
   process.env.QILU_SIGNING_KEY_PATH?.trim() ||
@@ -41,12 +43,22 @@ if (fs.existsSync(manifestPath)) {
 }
 
 const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf-8'));
+if (!rulesMgrMod.validateRulesBundle(bundle)) {
+  throw new Error('resources/rules-bundle.json 结构、URL 或正则校验失败，已拒绝签名发布');
+}
 const now = new Date();
 const prefix = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
 let nextVersion = `${prefix}.1`;
-if (String(bundle.version || '').startsWith(prefix + '.')) {
-  const seq = Number(String(bundle.version).split('.')[3] || 0) + 1;
+const prevVer = String(bundle.version || '');
+if (prevVer.startsWith(prefix + '.')) {
+  const seq = Number(prevVer.split('.')[3] || 0) + 1;
   nextVersion = `${prefix}.${seq}`;
+}
+if (prevVer && rulesMgrMod.compareDotVersions(nextVersion, prevVer) <= 0) {
+  const core = prevVer.replace(/^v/i, '').split('-')[0].split('.').map((x) => Number(x) || 0);
+  while (core.length < 4) core.push(0);
+  core[core.length - 1] += 1;
+  nextVersion = core.join('.');
 }
 
 bundle.version = nextVersion;
@@ -91,14 +103,25 @@ console.log(
 );
 
 if (!noPush) {
-  execFileSync('git', ['add', 'resources/rules-bundle.json', 'updates/rules-manifest.json'], {
+  const curBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: ROOT,
+    encoding: 'utf-8',
+  }).trim();
+  if (curBranch !== 'main') {
+    throw new Error(`发布规则更新必须在 main 分支执行（当前分支：${curBranch}），请切回 main 或传 --no-push`);
+  }
+  execFileSync('git', ['add', '--', 'resources/rules-bundle.json', 'updates/rules-manifest.json'], {
     cwd: ROOT,
     stdio: 'inherit',
   });
-  execFileSync('git', ['commit', '-m', `rules: v${manifest.version} ${changelog}`], {
-    cwd: ROOT,
-    stdio: 'inherit',
-  });
+  execFileSync(
+    'git',
+    ['commit', '--only', '-m', `rules: v${manifest.version} ${changelog}`, '--', 'resources/rules-bundle.json', 'updates/rules-manifest.json'],
+    {
+      cwd: ROOT,
+      stdio: 'inherit',
+    }
+  );
   execFileSync('git', ['push', 'origin', 'main'], { cwd: ROOT, stdio: 'inherit' });
   for (const rel of ['updates/rules-manifest.json', 'resources/rules-bundle.json']) {
     try {

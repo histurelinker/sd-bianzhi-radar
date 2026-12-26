@@ -677,11 +677,12 @@ export function parseMatrixWithMeta(
       if (mAge) age = mAge[1].trim();
     }
 
+    const origUnitEmpty = !unit;
     if (unit) lastUnit = unit;
     else if (lastUnit && (postName || major || education)) unit = lastUnit;
 
     if (postName) lastPost = postName;
-    else if (!unit && lastPost && (major || education)) postName = lastPost;
+    else if (origUnitEmpty && lastPost && (major || education)) postName = lastPost;
 
     if (!postName && !major && !education) continue;
     if (!postName && !unit && joined.length > 180) continue;
@@ -767,7 +768,8 @@ export function extractHtmlTablesPositions(html: string): PositionRow[] {
   $('table').each((tblIdx, tbl) => {
     const grid: string[][] = [];
     const occupied: boolean[][] = [];
-    const $rows = $(tbl).find('tr');
+    // 仅取当前表格直属行（不把嵌套子表格行拉平污染外层表）
+    const $rows = $(tbl).children('thead, tbody, tfoot').children('tr').add($(tbl).children('tr'));
     if ($rows.length < 2) return;
 
     $rows.each((rIdx, tr) => {
@@ -877,36 +879,60 @@ function readDocxDocumentXml(buf: Buffer): Promise<string | null> {
         resolve(null);
         return;
       }
-      let foundXml: string | null = null;
+      // 关键修复：yauzl.fromBuffer 不会触发 'close'，必须在 stream 'end' / zipfile 'end' 立即结算，防止永久挂起死锁！
+      let settled = false;
+      const done = (xml: string | null) => {
+        if (settled) return;
+        settled = true;
+        try {
+          zipfile.close();
+        } catch {
+          // ignore
+        }
+        resolve(xml);
+      };
       zipfile.readEntry();
       zipfile.on('entry', (entry) => {
+        if (settled) return;
         if (entry.fileName === 'word/document.xml') {
           zipfile.openReadStream(entry, (sErr, stream) => {
             if (sErr || !stream) {
-              zipfile.close();
-              resolve(null);
+              done(null);
               return;
             }
             const chunks: Buffer[] = [];
             let size = 0;
             stream.on('data', (c: Buffer) => {
+              if (settled) return;
               size += c.length;
-              if (size <= 12 * 1024 * 1024) chunks.push(c);
+              if (size > 12 * 1024 * 1024) {
+                stream.destroy();
+                done(null);
+                return;
+              }
+              chunks.push(c);
             });
             stream.on('end', () => {
-              foundXml = Buffer.concat(chunks).toString('utf-8');
-              zipfile.close();
+              done(Buffer.concat(chunks).toString('utf-8'));
             });
-            stream.on('error', () => zipfile.close());
+            stream.on('error', () => done(null));
           });
         } else {
           zipfile.readEntry();
         }
       });
-      zipfile.on('close', () => resolve(foundXml));
-      zipfile.on('error', () => resolve(null));
+      zipfile.on('end', () => done(null));
+      zipfile.on('error', () => done(null));
     });
   });
+}
+
+function isWorkerSpawnUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /ENOENT|Cannot find module.*attachment-worker|worker script.*not found/i.test(msg);
 }
 
 export async function parseDocxBuffer(
@@ -915,18 +941,20 @@ export async function parseDocxBuffer(
 ): Promise<{ positions: PositionRow[]; textLines: string[]; truncated?: boolean }> {
   try {
     const wRes = await runIsolatedAttachmentWorker<WorkerDocxResult>('docx', buf, sourceName);
-    if (wRes.ok) {
-      const positions: PositionRow[] = [];
-      let truncated = false;
-      for (const matrix of wRes.matrices || []) {
-        const d = parseMatrixWithMeta(matrix, sourceName, MAX_POSITIONS_PER_NOTICE - positions.length);
-        positions.push(...d.positions);
-        if (d.truncated) truncated = true;
-      }
-      return { positions, textLines: (wRes.textLines || []).slice(0, 400), truncated };
+    if (!wRes.ok) {
+      throw new Error(wRes.error || 'DOCX 隔离子进程解析失败');
     }
-  } catch {
-    // fall back to in-process
+    const positions: PositionRow[] = [];
+    let truncated = false;
+    for (const matrix of wRes.matrices || []) {
+      const d = parseMatrixWithMeta(matrix, sourceName, MAX_POSITIONS_PER_NOTICE - positions.length);
+      positions.push(...d.positions);
+      if (d.truncated) truncated = true;
+    }
+    return { positions, textLines: (wRes.textLines || []).slice(0, 400), truncated };
+  } catch (err) {
+    // R2-B1：仅在隔离 worker 脚本缺失/无法拉起时回退主进程；超时/强杀/输出超限/恶意解析异常严禁回落主进程！
+    if (!isWorkerSpawnUnavailableError(err)) throw err;
   }
 
   const xml = await readDocxDocumentXml(buf);
@@ -936,15 +964,22 @@ export async function parseDocxBuffer(
     const $ = cheerio.load(xml, { xmlMode: true });
     $('w\\:tbl').each((_, tbl) => {
       const matrix: string[][] = [];
+      const prevRowVals: string[] = [];
       $(tbl)
-        .find('w\\:tr')
+        .children('w\\:tr')
         .each((__, tr) => {
           const row: string[] = [];
+          let colIdx = 0;
           $(tr)
-            .find('w\\:tc')
+            .children('w\\:tc')
             .each((___, tc) => {
-              const pTexts = $(tc)
-                .find('w\\:p')
+              const $tc = $(tc);
+              const $tcPr = $tc.children('w\\:tcPr').first();
+              const gridSpan = Math.max(1, Math.min(20, Number($tcPr.children('w\\:gridSpan').attr('w:val')) || 1));
+              const $vMerge = $tcPr.children('w\\:vMerge');
+              const isVMergeContinue = $vMerge.length > 0 && ($vMerge.attr('w:val') || '') !== 'restart';
+              const pTexts = $tc
+                .children('w\\:p')
                 .map((____, p) =>
                   $(p)
                     .find('w\\:t')
@@ -955,7 +990,15 @@ export async function parseDocxBuffer(
                 .get()
                 .map(cleanCell)
                 .filter(Boolean);
-              row.push(cleanCell(pTexts.join(' ')));
+              let cellText = cleanCell(pTexts.join(' '));
+              if (!cellText && isVMergeContinue && prevRowVals[colIdx]) {
+                cellText = prevRowVals[colIdx];
+              }
+              for (let k = 0; k < gridSpan; k += 1) {
+                row.push(cellText);
+                prevRowVals[colIdx + k] = cellText;
+              }
+              colIdx += gridSpan;
             });
           if (row.some(Boolean)) matrix.push(row);
         });
@@ -998,12 +1041,13 @@ export async function parseDocBuffer(
 ): Promise<{ positions: PositionRow[]; textLines: string[] }> {
   try {
     const wRes = await runIsolatedAttachmentWorker<WorkerDocResult>('doc', buf, sourceName);
-    if (wRes.ok && wRes.textLines) {
-      const positions = parseStructuredLinesToPositions(wRes.textLines, sourceName);
-      return { positions: positions.slice(0, MAX_POSITIONS_PER_NOTICE), textLines: wRes.textLines.slice(0, 400) };
+    if (!wRes.ok || !wRes.textLines) {
+      throw new Error(wRes.error || 'DOC 隔离子进程解析失败');
     }
-  } catch {
-    // fallback
+    const positions = parseStructuredLinesToPositions(wRes.textLines, sourceName);
+    return { positions: positions.slice(0, MAX_POSITIONS_PER_NOTICE), textLines: wRes.textLines.slice(0, 400) };
+  } catch (err) {
+    if (!isWorkerSpawnUnavailableError(err)) throw err;
   }
   const extractor = new WordExtractor();
   const doc = await extractor.extract(buf);
@@ -1052,24 +1096,25 @@ async function parseExcelIsolated(
 ): Promise<{ positions: PositionRow[]; textLines: string[]; truncated: boolean }> {
   try {
     const wRes = await runIsolatedAttachmentWorker<WorkerExcelResult>('excel', buf, sourceName, 20000);
-    if (wRes.ok && Array.isArray(wRes.sheets)) {
-      const positions: PositionRow[] = [];
-      const textLines: string[] = [];
-      let truncated = Boolean(wRes.truncated);
-      for (const sh of wRes.sheets) {
-        const d = parseMatrixWithMeta(sh.matrix, sh.label, MAX_POSITIONS_PER_NOTICE - positions.length);
-        positions.push(...d.positions);
-        textLines.push(...d.preHeaderNotes);
-        if (d.truncated) truncated = true;
-        if (positions.length >= MAX_POSITIONS_PER_NOTICE) {
-          truncated = true;
-          break;
-        }
-      }
-      return { positions, textLines, truncated };
+    if (!wRes.ok || !Array.isArray(wRes.sheets)) {
+      throw new Error(wRes.error || 'Excel 隔离子进程解析失败');
     }
-  } catch {
-    // fallback in-process
+    const positions: PositionRow[] = [];
+    const textLines: string[] = [];
+    let truncated = Boolean(wRes.truncated);
+    for (const sh of wRes.sheets) {
+      const d = parseMatrixWithMeta(sh.matrix, sh.label, MAX_POSITIONS_PER_NOTICE - positions.length);
+      positions.push(...d.positions);
+      textLines.push(...d.preHeaderNotes);
+      if (d.truncated) truncated = true;
+      if (positions.length >= MAX_POSITIONS_PER_NOTICE) {
+        truncated = true;
+        break;
+      }
+    }
+    return { positions, textLines, truncated };
+  } catch (err) {
+    if (!isWorkerSpawnUnavailableError(err)) throw err;
   }
   const fallback = parseExcelBuffer(buf, sourceName);
   return { positions: fallback.positions, textLines: fallback.textLines, truncated: Boolean(fallback.truncated) };
@@ -1149,7 +1194,10 @@ function detectRealExtFromBufferAndHeaders(
   }
   if (magicHex === '504b0304') {
     if (fallbackExt === 'xlsx' || fallbackExt === 'docx' || fallbackExt === 'zip') return fallbackExt;
-    const probe = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
+    // 同时检查 ZIP 头部与末尾中央目录（防止含大缩略图/自定义 XML 的 Office 文档头 4KB 查不到 xl/ 或 word/ 被误判为 zip）
+    const headProbe = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
+    const tailProbe = buf.length > 4096 ? buf.subarray(Math.max(0, buf.length - 65536)).toString('latin1') : '';
+    const probe = headProbe + '\n' + tailProbe;
     if (probe.includes('xl/')) return 'xlsx';
     if (probe.includes('word/')) return 'docx';
     return 'zip';
@@ -1246,11 +1294,22 @@ async function parseSingleFileBuffer(
     const allPos: PositionRow[] = [];
     const allLines: string[] = [];
     let anyTrunc = false;
-    for (const inner of zRes.files.slice(0, 6)) {
-      const innerKind = classifyAttachmentDocumentKind(inner.name, inner.ext as AttachmentInfo['ext']);
-      if (innerKind === 'application_form' || innerKind === 'exam_result' || innerKind === 'adjustment') {
-        continue;
-      }
+    // 先剔除报名表/成绩表并按 position_table 优先级排序，再截断前 6 个，避免 6 张报名表挤掉岗位汇总表
+    const prioritizedInner = zRes.files
+      .map((f) => ({
+        file: f,
+        kind: classifyAttachmentDocumentKind(f.name, f.ext as AttachmentInfo['ext']),
+      }))
+      .filter(
+        ({ kind }) => kind !== 'application_form' && kind !== 'exam_result' && kind !== 'adjustment'
+      )
+      .sort((a, b) => {
+        const rank = (k: AttachmentInfo['documentKind']) =>
+          k === 'position_table' ? 0 : k === 'recruitment_notice' ? 1 : 2;
+        return rank(a.kind) - rank(b.kind);
+      })
+      .slice(0, 6);
+    for (const { file: inner } of prioritizedInner) {
       const innerBuf = Buffer.from(inner.base64, 'base64');
       const innerExt = detectRealExtFromBufferAndHeaders(
         innerBuf,

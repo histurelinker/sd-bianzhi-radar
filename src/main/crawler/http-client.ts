@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 import iconv from 'iconv-lite';
 import { assertPublicHttpUrl } from '../security/net-guard';
@@ -46,6 +47,18 @@ async function politeDelay(urlStr: string): Promise<void> {
   try {
     const host = new URL(urlStr).hostname;
     const now = Date.now();
+    if (hostLastHit.size > 500) {
+      for (const [k, ts] of hostLastHit) {
+        if (now - ts > 60_000) hostLastHit.delete(k);
+      }
+      if (hostLastHit.size > 500) {
+        let drop = hostLastHit.size - 250;
+        for (const k of hostLastHit.keys()) {
+          hostLastHit.delete(k);
+          if (--drop <= 0) break;
+        }
+      }
+    }
     const prev = hostLastHit.get(host) || 0;
     const wait = Math.max(0, 320 - (now - prev));
     hostLastHit.set(host, now + wait);
@@ -67,14 +80,24 @@ const strictHttpsAgent = new https.Agent({
   maxSockets: 40,
   rejectUnauthorized: true,
 });
-const legacyHttpsAgent = new https.Agent({
-  keepAlive: true,
-  maxSockets: 24,
-  rejectUnauthorized: false,
-  minVersion: 'TLSv1',
-  ciphers: 'DEFAULT:@SECLEVEL=0',
-  secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
-});
+function createCompatibleLegacyHttpsAgent(): https.Agent {
+  const baseOpts: https.AgentOptions = {
+    keepAlive: true,
+    maxSockets: 24,
+    rejectUnauthorized: false,
+    minVersion: 'TLSv1',
+    secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+  };
+  // Electron 内置 BoringSSL 不支持 OpenSSL 的 @SECLEVEL=0 指令（会报 SSL_routines:INVALID_COMMAND），启动时自检兼容后再挂接
+  try {
+    tls.createSecureContext({ ...baseOpts, ciphers: 'DEFAULT:@SECLEVEL=0' });
+    return new https.Agent({ ...baseOpts, ciphers: 'DEFAULT:@SECLEVEL=0' });
+  } catch {
+    return new https.Agent(baseOpts);
+  }
+}
+
+const legacyHttpsAgent = createCompatibleLegacyHttpsAgent();
 
 // 按域名带 TTL 的通道自学习（取代旧版全局永久锁死 autoPreferElectronNet）
 interface HostRouteHint {
@@ -130,10 +153,12 @@ export function decodeBodyBuffer(
   if (ctLower.includes('gbk') || ctLower.includes('gb2312') || ctLower.includes('gb18030')) {
     return iconv.decode(buf, 'gb18030');
   }
-  // 扩大头+中段抽检（解决大内联 <style> 挤掉 <meta charset=gbk> 的乱码问题 P1-2）
+  const explicitUtf8Header = /charset\s*=\s*["']?\s*utf-?8/i.test(ctLower);
+  // 扩大头+中段抽检（解决大内联 <style> 挤掉 <meta charset=gbk> 的乱码问题 P1-2）；若响应头明确声明 utf-8 则不因表单 accept-charset=gbk 误判
   const headSample = buf.subarray(0, Math.min(buf.length, 16384)).toString('utf-8');
   if (
     encodingHint === 'auto' &&
+    !explicitUtf8Header &&
     /charset\s*=\s*["']?\s*(?:gbk|gb2312|gb18030)/i.test(headSample)
   ) {
     return iconv.decode(buf, 'gb18030');
@@ -164,7 +189,11 @@ function decompressBuffer(buf: Buffer, contentEncoding: string): Buffer {
     if (enc.includes('br')) {
       return zlib.brotliDecompressSync(buf, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
     }
-  } catch {
+  } catch (err) {
+    // 解压炸弹超限必须显式抛错，绝不吞掉错误返回原始压缩字节
+    if ((err as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error(`解压后体积超过安全上限 (${MAX_DECOMPRESSED_BYTES}B)`);
+    }
     return buf;
   }
   return buf;
@@ -267,15 +296,20 @@ export function fetchDirectRaw(
         if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < maxRedirects) {
           res.resume();
           let nextUrl: string;
+          let nextHost = '';
           try {
-            nextUrl = new URL(respHeaders.location, targetUrl).toString();
-            assertPublicHttpUrl(nextUrl, false);
+            const nu = assertPublicHttpUrl(new URL(respHeaders.location, targetUrl).toString(), false);
+            nextUrl = nu.toString();
+            nextHost = nu.hostname.toLowerCase();
           } catch (e) {
             finish(() => reject(e));
             return;
           }
+          const sameHost = nextHost === parsed.hostname.toLowerCase();
+          const forwardCookie = sameHost ? nextCookie : '';
+          const nextOpts = sameHost ? opts : { ...opts, allowLegacyTls: false };
           finish(() => {
-            fetchDirectRaw(nextUrl, opts, redirectDepth + 1, nextCookie).then(resolve, reject);
+            fetchDirectRaw(nextUrl, nextOpts, redirectDepth + 1, forwardCookie).then(resolve, reject);
           });
           return;
         }
@@ -299,18 +333,22 @@ export function fetchDirectRaw(
           chunks.push(chunk);
         });
         res.on('end', () => {
-          const rawBuf = Buffer.concat(chunks);
-          const decompressed = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
-          const body = decodeBodyBuffer(decompressed, respHeaders['content-type'] || '', opts.encoding || 'auto');
-          finish(() =>
-            resolve({
-              status,
-              finalUrl: targetUrl,
-              body,
-              headers: respHeaders,
-              latencyMs: Date.now() - t0,
-            })
-          );
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            const decompressed = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
+            const body = decodeBodyBuffer(decompressed, respHeaders['content-type'] || '', opts.encoding || 'auto');
+            finish(() =>
+              resolve({
+                status,
+                finalUrl: targetUrl,
+                body,
+                headers: respHeaders,
+                latencyMs: Date.now() - t0,
+              })
+            );
+          } catch (err) {
+            finish(() => reject(err));
+          }
         });
         res.on('close', () => {
           if (!settled && truncated) {
@@ -430,15 +468,20 @@ export function fetchBinaryDirectRaw(
         if (status >= 300 && status < 400 && respHeaders.location && redirectDepth < maxRedirects) {
           res.resume();
           let nextUrl: string;
+          let nextHost = '';
           try {
-            nextUrl = new URL(respHeaders.location, targetUrl).toString();
-            assertPublicHttpUrl(nextUrl, false);
+            const nu = assertPublicHttpUrl(new URL(respHeaders.location, targetUrl).toString(), false);
+            nextUrl = nu.toString();
+            nextHost = nu.hostname.toLowerCase();
           } catch (e) {
             finish(() => reject(e));
             return;
           }
+          const sameHost = nextHost === parsed.hostname.toLowerCase();
+          const forwardCookie = sameHost ? nextCookie : '';
+          const nextOpts = sameHost ? opts : { ...opts, allowLegacyTls: false };
           finish(() => {
-            fetchBinaryDirectRaw(nextUrl, opts, redirectDepth + 1, nextCookie).then(resolve, reject);
+            fetchBinaryDirectRaw(nextUrl, nextOpts, redirectDepth + 1, forwardCookie).then(resolve, reject);
           });
           return;
         }
@@ -460,17 +503,21 @@ export function fetchBinaryDirectRaw(
           chunks.push(chunk);
         });
         res.on('end', () => {
-          const rawBuf = Buffer.concat(chunks);
-          const buf = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
-          finish(() =>
-            resolve({
-              status,
-              finalUrl: targetUrl,
-              buffer: buf,
-              headers: respHeaders,
-              latencyMs: Date.now() - t0,
-            })
-          );
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            const buf = decompressBuffer(rawBuf, respHeaders['content-encoding'] || '');
+            finish(() =>
+              resolve({
+                status,
+                finalUrl: targetUrl,
+                buffer: buf,
+                headers: respHeaders,
+                latencyMs: Date.now() - t0,
+              })
+            );
+          } catch (err) {
+            finish(() => reject(err));
+          }
         });
         res.on('error', (err) => finish(() => reject(err)));
       }
@@ -538,11 +585,10 @@ export async function smartFetchBinary(
         if (res.status >= 200 && res.status < 300 && res.buffer.length > 0) {
           return res;
         }
-        if (res.status !== 403 && res.status !== 401 && res.status !== 412) {
-          lastErr = new Error(`HTTP ${res.status}`);
-        } else {
-          lastErr = new Error(`HTTP ${res.status}`);
-          continue;
+        lastErr = new Error(`HTTP ${res.status}`);
+        // 404/410 说明官网文件已失效，直接终止无意义重试；403/401/412 允许继续走到 Electron 回退突破 WAF/防盗链
+        if (res.status === 404 || res.status === 410) {
+          break;
         }
       } catch (err) {
         lastErr = err;

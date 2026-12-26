@@ -17,8 +17,12 @@ const rolloutAll = !args.includes('--canary');
 const forceUpdate = args.includes('--force');
 const withPortable = args.includes('--with-portable');
 let includeFullInstaller = args.includes('--full-installer');
+const explicitChangelogArg = args.find((a) => a.startsWith('--changelog='));
 const changelog =
-  args.filter((a) => !a.startsWith('--')).join(' ').trim() || '功能升级与全山东采集规则优化';
+  (explicitChangelogArg
+    ? explicitChangelogArg.slice('--changelog='.length)
+    : args.filter((a) => !a.startsWith('--')).join(' ')
+  ).trim() || '功能升级与全山东采集规则优化';
 
 function resolveNpmCliJs() {
   const candidates = [
@@ -32,15 +36,33 @@ function resolveNpmCliJs() {
   return null;
 }
 
+function resolveRealNodeExe(npmCli) {
+  if (!process.versions.electron) return process.execPath;
+  const candidates = [
+    npmCli ? path.resolve(path.dirname(npmCli), '..', '..', '..', 'node.exe') : '',
+    'C:\\Program Files\\nodejs\\node.exe',
+    'C:\\Program Files (x86)\\nodejs\\node.exe',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
 function runNpm(npmArgs) {
   const npmCli = resolveNpmCliJs();
-  if (npmCli) {
-    execFileSync(process.execPath, [npmCli, ...npmArgs], { cwd: ROOT, stdio: 'inherit' });
+  // 子命令运行 npm test / electron-builder 时清除 ELECTRON_RUN_AS_NODE，避免污染子进程
+  // R1-A2：若当前由 Electron 以 ELECTRON_RUN_AS_NODE=1 启动，严禁去掉该变量后再拉 process.execPath（否则会拉起 GUI 抢锁并以 0 退出绕过单测！）
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.ELECTRON_RUN_AS_NODE;
+  const nodeExe = resolveRealNodeExe(npmCli);
+  if (npmCli && nodeExe) {
+    execFileSync(nodeExe, [npmCli, ...npmArgs], { cwd: ROOT, stdio: 'inherit', env: cleanEnv });
     return;
   }
-  // 兜底：无 shell 字符串拼接，仅使用受控固定参数数组
+  // 兜底：直接调用系统 npm.cmd / npm
   const bin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  execFileSync(bin, npmArgs, { cwd: ROOT, stdio: 'inherit', shell: process.platform === 'win32' });
+  execFileSync(bin, npmArgs, { cwd: ROOT, stdio: 'inherit', shell: process.platform === 'win32', env: cleanEnv });
 }
 
 function runGit(gitArgs, capture = false) {
@@ -92,6 +114,36 @@ if (fs.existsSync(rulesManifestPath)) {
     prevRulesManifest = JSON.parse(fs.readFileSync(rulesManifestPath, 'utf-8'));
   } catch {
     prevRulesManifest = null;
+  }
+}
+
+if (!noPush) {
+  const curBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], true).trim();
+  if (curBranch !== 'main') {
+    throw new Error(`正式发版必须在 main 分支执行（当前分支：${curBranch}）；如需本地预演请加 --no-push`);
+  }
+  // 在构建与改写清单前即拦截脏工作树（涵盖 workers / scripts / tsconfig），避免发版半途报错留脏文件
+  const preDirty = runGit(
+    [
+      'status',
+      '--porcelain',
+      '--',
+      'src',
+      'scripts',
+      'build',
+      'resources/workers',
+      'resources/scripts',
+      'electron-builder.yml',
+      'vite.config.ts',
+      'tsconfig.json',
+      'tsconfig.electron.json',
+    ],
+    true
+  ).trim();
+  if (preDirty) {
+    throw new Error(
+      `检测到源码或构建配置有未提交修改，请先 git commit 再正式发版，防止产物与源码不一致：\n${preDirty}`
+    );
   }
 }
 
@@ -221,37 +273,49 @@ console.log(
   `已生成并签名 updates/app-manifest.json: v${version} (seq=${nextAppSeq}, keyId=${appSignature.keyId})`
 );
 
-// 4. 同步生成并签名规则库清单
+// 4. 当规则库内容变更、尚无规则清单，或需要将灰度规则晋升为全量/必升时，重新签名 updates/rules-manifest.json
 const bundlePath = path.join(ROOT, 'resources', 'rules-bundle.json');
 const bundleRaw = fs.readFileSync(bundlePath, 'utf-8');
 const bundle = JSON.parse(bundleRaw);
 const rulesSha = crypto.createHash('sha256').update(bundleRaw, 'utf-8').digest('hex');
-const nextRulesSeq = (Number(prevRulesManifest?.sequence) || 0) + 1;
-const unsignedRulesManifest = {
-  manifestVersion: 2,
-  sequence: nextRulesSeq,
-  version: bundle.version,
-  updatedAt: bundle.updatedAt,
-  changelog: bundle.changelog,
-  minAppVersion: bundle.minAppVersion || '2.0.0',
-  sourceCount: bundle.sources.length,
-  sha256: rulesSha,
-  bundlePath: 'resources/rules-bundle.json',
-  rolloutAll,
-  forceUpdate,
-};
-const rulesSignature = cryptoMod.signManifestObject(
-  'rules_manifest',
-  unsignedRulesManifest,
-  privateKeyPem,
-  cryptoMod.ACTIVE_SIGNING_KEY_ID
-);
-const rulesManifest = { ...unsignedRulesManifest, signature: rulesSignature };
-const rulesVerify = cryptoMod.verifySignedManifest(rulesManifest, 'rules_manifest', nextRulesSeq);
-if (!rulesVerify.valid) {
-  throw new Error(`自检 rules-manifest 验签失败：${rulesVerify.reason}`);
+const needsRulesPromote = Boolean(rolloutAll && prevRulesManifest?.rolloutAll === false);
+const needsForceSync = Boolean(forceUpdate && !prevRulesManifest?.forceUpdate);
+if (
+  !prevRulesManifest ||
+  prevRulesManifest.sha256 !== rulesSha ||
+  prevRulesManifest.version !== bundle.version ||
+  needsRulesPromote ||
+  needsForceSync
+) {
+  const nextRulesSeq = (Number(prevRulesManifest?.sequence) || 0) + 1;
+  const unsignedRulesManifest = {
+    manifestVersion: 2,
+    sequence: nextRulesSeq,
+    version: bundle.version,
+    updatedAt: bundle.updatedAt,
+    changelog: bundle.changelog,
+    minAppVersion: bundle.minAppVersion || '2.0.0',
+    sourceCount: bundle.sources.length,
+    sha256: rulesSha,
+    bundlePath: 'resources/rules-bundle.json',
+    rolloutAll,
+    forceUpdate,
+  };
+  const rulesSignature = cryptoMod.signManifestObject(
+    'rules_manifest',
+    unsignedRulesManifest,
+    privateKeyPem,
+    cryptoMod.ACTIVE_SIGNING_KEY_ID
+  );
+  const rulesManifest = { ...unsignedRulesManifest, signature: rulesSignature };
+  const rulesVerify = cryptoMod.verifySignedManifest(rulesManifest, 'rules_manifest', nextRulesSeq);
+  if (!rulesVerify.valid) {
+    throw new Error(`自检 rules-manifest 验签失败：${rulesVerify.reason}`);
+  }
+  fs.writeFileSync(rulesManifestPath, JSON.stringify(rulesManifest, null, 2), 'utf-8');
+} else {
+  console.log(`规则库内容未变更 (v${bundle.version})，保留现有 updates/rules-manifest.json 与推送范围不变`);
 }
-fs.writeFileSync(rulesManifestPath, JSON.stringify(rulesManifest, null, 2), 'utf-8');
 
 // 5. 清理历史过旧 release 产物（始终保留当前有效清单引用的底座安装包 + 最近 2 个版本）
 function pruneOldReleaseArtifacts() {
@@ -314,11 +378,12 @@ if (!noPush) {
     );
   }
 
-  // M05 铁律：先上传并校验 Release 资产，再推送已签名清单到 main（杜绝资产未上传清单已 404）
+  // M05 铁律：必须先上传全部二进制资产（patch + NSIS + portable），最后再上传 app-manifest.json（杜绝清单领先于资产导致 404）
   const tag = `v${version}`;
-  const uploadFiles = [patchPath, manifestPath];
+  const uploadFiles = [patchPath];
   if (includeFullInstaller && nsisPath) uploadFiles.push(nsisPath);
   if (includeFullInstaller && portablePath) uploadFiles.push(portablePath);
+  uploadFiles.push(manifestPath);
 
   let releaseExists = true;
   try {

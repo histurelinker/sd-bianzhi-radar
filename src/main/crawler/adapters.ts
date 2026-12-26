@@ -345,7 +345,7 @@ export function looksLikeSpaOrWafChallenge(status: number, body: string, extract
 export async function discoverSourceLinks(
   source: SourceConfig,
   bypassProxy: boolean,
-  opts?: { captureFollowups?: boolean }
+  opts?: { captureFollowups?: boolean; isCancelled?: () => boolean }
 ): Promise<{
   links: DiscoveredLink[];
   httpStatus: number;
@@ -353,12 +353,25 @@ export async function discoverSourceLinks(
   usedSpa?: boolean;
 }> {
   const captureFollowups = Boolean(opts?.captureFollowups);
+  const isCancelled = opts?.isCancelled || (() => false);
   const entryUrls = [source.url, ...(source.extraUrls || [])];
   const allLinks: DiscoveredLink[] = [];
   const seenUrl = new Set<string>();
-  let firstStatus = 0;
+  let bestStatus = 0;
   let totalLatency = 0;
   let usedSpa = false;
+
+  const recordStatus = (st: number) => {
+    if (!st) return;
+    if (bestStatus === 0) {
+      bestStatus = st;
+      return;
+    }
+    // 任意备用入口 (extraUrls) 正常返回 2xx/3xx 时优先记为健康状态，避免误标 error 触发退避
+    const curOk = bestStatus >= 200 && bestStatus < 400;
+    const nextOk = st >= 200 && st < 400;
+    if (!curOk && nextOk) bestStatus = st;
+  };
 
   const fetchOpts = {
     timeoutMs: 11000,
@@ -394,7 +407,7 @@ export async function discoverSourceLinks(
     }
 
     // 对精准栏目页追加抓取第 2 页，避免大统考高峰漏抓第 2 页
-    if (allowPagination && allLinks.length > 0 && allLinks.length < 35) {
+    if (allowPagination && !isCancelled() && allLinks.length > 0 && allLinks.length < 35) {
       const page2 = findNextPageUrl(html, finalUrl);
       if (page2) {
         try {
@@ -409,14 +422,26 @@ export async function discoverSourceLinks(
     }
   };
 
-  for (let i = 0; i < entryUrls.length; i += 1) {
-    const u = entryUrls[i];
-    const resp =
-      source.requiresBrowser || source.adapter === 'spa_browser'
-        ? ((usedSpa = true), await renderSpaPage(u, 15000, Boolean(source.allowLegacyTls)))
-        : await smartFetch(u, fetchOpts);
+  let anyResponse = false;
+  let lastErr: unknown = null;
 
-    if (i === 0) firstStatus = resp.status;
+  for (let i = 0; i < entryUrls.length; i += 1) {
+    if (isCancelled()) break;
+    const u = entryUrls[i];
+    let resp;
+    try {
+      resp =
+        source.requiresBrowser || source.adapter === 'spa_browser'
+          ? ((usedSpa = true), await renderSpaPage(u, 15000, Boolean(source.allowLegacyTls)))
+          : await smartFetch(u, fetchOpts);
+    } catch (err) {
+      lastErr = err;
+      if (i === 0 && entryUrls.length === 1) throw err;
+      continue;
+    }
+
+    anyResponse = true;
+    recordStatus(resp.status);
     totalLatency += resp.latencyMs;
 
     if (resp.status >= 200 && resp.status < 400) {
@@ -425,6 +450,7 @@ export async function discoverSourceLinks(
 
     // SPA 空壳或 412/521 WAF 自动升档隐身浏览器渲染
     if (
+      !isCancelled() &&
       !source.requiresBrowser &&
       source.adapter !== 'spa_browser' &&
       looksLikeSpaOrWafChallenge(resp.status, resp.body, allLinks.length)
@@ -432,7 +458,7 @@ export async function discoverSourceLinks(
       try {
         const spaResp = await renderSpaPage(u, 14000, Boolean(source.allowLegacyTls));
         usedSpa = true;
-        firstStatus = spaResp.status || firstStatus;
+        recordStatus(spaResp.status);
         await inspectListHtml(spaResp.body, spaResp.finalUrl, false);
       } catch {
         // ignore spa fallback failure
@@ -440,18 +466,20 @@ export async function discoverSourceLinks(
     }
 
     // 2 跳子栏目发现（针对仍落在首页的源，最多进入 2 跳找到招考录用栏目）
-    if (i === 0 && allLinks.length < 4 && resp.status >= 200 && resp.status < 400) {
+    if (i === 0 && !isCancelled() && allLinks.length < 4 && resp.status >= 200 && resp.status < 400) {
       const subCols = discoverSubcolumns(resp.body, resp.finalUrl, false);
       for (const subUrl of subCols.slice(0, 3)) {
+        if (isCancelled()) break;
         try {
           const subResp = await smartFetch(subUrl, { ...fetchOpts, timeoutMs: 8500 });
           if (subResp.status >= 200 && subResp.status < 300) {
             const beforeCount = allLinks.length;
             await inspectListHtml(subResp.body, subResp.finalUrl, true);
             // 若 1 跳进的是“政务公开”中转页仍无链接，再跳 1 层找“招考录用/公开招聘”
-            if (allLinks.length === beforeCount && allLinks.length < 3) {
+            if (!isCancelled() && allLinks.length === beforeCount && allLinks.length < 3) {
               const hop2Cols = discoverSubcolumns(subResp.body, subResp.finalUrl, true);
               for (const h2 of hop2Cols.slice(0, 1)) {
+                if (isCancelled()) break;
                 try {
                   const h2Resp = await smartFetch(h2, { ...fetchOpts, timeoutMs: 8000 });
                   if (h2Resp.status >= 200 && h2Resp.status < 300) {
@@ -471,5 +499,9 @@ export async function discoverSourceLinks(
     }
   }
 
-  return { links: allLinks, httpStatus: firstStatus || 200, latencyMs: totalLatency, usedSpa };
+  if (!anyResponse && !isCancelled()) {
+    throw lastErr instanceof Error ? lastErr : new Error(lastErr ? String(lastErr) : '全部入口地址访问失败');
+  }
+
+  return { links: allLinks, httpStatus: bestStatus || 200, latencyMs: totalLatency, usedSpa };
 }

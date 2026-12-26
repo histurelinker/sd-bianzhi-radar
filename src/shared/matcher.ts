@@ -21,6 +21,7 @@ import {
   ExpandedMajorProfile,
   matchMajorRequirement,
 } from './major-taxonomy';
+import { SHANDONG_REGIONS } from './shandong-regions';
 
 export const DEFAULT_CANDIDATE_PROFILE: CandidateProfile = {
   enabled: false,
@@ -232,44 +233,47 @@ function parseYmTuple(ym?: string | null): { y: number; m: number; d?: number } 
 }
 
 /**
- * 对比用户出生年月与公告显式出生日门槛（如 1989年5月1日以后出生）
+ * 独立校验出生年月上限（birthDateAfter，如 1990年5月以后出生 → 不能早于该月）
  */
-function checkBirthDateRange(
+function checkBirthDateAfterBound(
   birthYearMonth: string,
-  birthDateAfter?: string | null,
-  birthDateBefore?: string | null
+  birthDateAfter?: string | null
 ): { status: 'pass' | 'boundary' | 'fail'; reason: string } | null {
+  if (!birthDateAfter) return null;
   const u = parseYmTuple(birthYearMonth);
-  if (!u) return null;
+  const req = parseYmTuple(birthDateAfter);
+  if (!u || !req) return null;
+  const uVal = u.y * 12 + u.m;
+  const rVal = req.y * 12 + req.m;
+  if (uVal < rVal) {
+    return { status: 'fail', reason: `出生年月超限（要求 ${birthDateAfter} 以后出生，你为 ${birthYearMonth}）` };
+  }
+  if (uVal === rVal && req.d && req.d > 1) {
+    return {
+      status: 'boundary',
+      reason: `出生年月与截止日（${birthDateAfter} 以后出生）同月，请按身份证具体出生日核对`,
+    };
+  }
+  return { status: 'pass', reason: `出生年月符合（要求 ${birthDateAfter} 以后出生）` };
+}
 
-  if (birthDateAfter) {
-    const req = parseYmTuple(birthDateAfter);
-    if (req) {
-      const uVal = u.y * 12 + u.m;
-      const rVal = req.y * 12 + req.m;
-      if (uVal < rVal) {
-        return { status: 'fail', reason: `出生年月超限（要求 ${birthDateAfter} 以后出生，你为 ${birthYearMonth}）` };
-      }
-      if (uVal === rVal && req.d && req.d > 1) {
-        return {
-          status: 'boundary',
-          reason: `出生年月与截止日（${birthDateAfter} 以后出生）同月，请按身份证具体出生日核对`,
-        };
-      }
-      return { status: 'pass', reason: `出生年月符合（要求 ${birthDateAfter} 以后出生）` };
-    }
+/**
+ * 独立校验出生年月下限（birthDateBefore，如 2008年5月以前出生 → 须满 18 周岁，绝不短接上限年龄 maxAge！）
+ */
+function checkBirthDateBeforeBound(
+  birthYearMonth: string,
+  birthDateBefore?: string | null
+): { status: 'pass' | 'fail'; reason: string } | null {
+  if (!birthDateBefore) return null;
+  const u = parseYmTuple(birthYearMonth);
+  const req = parseYmTuple(birthDateBefore);
+  if (!u || !req) return null;
+  const uVal = u.y * 12 + u.m;
+  const rVal = req.y * 12 + req.m;
+  if (uVal > rVal) {
+    return { status: 'fail', reason: `未达最低年龄（要求 ${birthDateBefore} 以前出生）` };
   }
-  if (birthDateBefore) {
-    const req = parseYmTuple(birthDateBefore);
-    if (req) {
-      const uVal = u.y * 12 + u.m;
-      const rVal = req.y * 12 + req.m;
-      if (uVal > rVal) {
-        return { status: 'fail', reason: `未达最低年龄（要求 ${birthDateBefore} 以前出生）` };
-      }
-    }
-  }
-  return null;
+  return { status: 'pass', reason: `最低年龄符合（要求 ${birthDateBefore} 以前出生）` };
 }
 
 export function detectMinEducationFromText(
@@ -375,10 +379,17 @@ export function detectMinEducationFromText(
     orTitle = 'intermediate';
   }
 
-  const requireFullTime = /全日制|普通高校统招|统招/.test(s) && !/非全日制|不限全日制/.test(s);
+  const sForFullTimeNeg = s
+    .replace(/(?:不含|不包括|不接受|不招|拒绝)[^，。；;\n]{0,8}非全日制/g, '')
+    .replace(/非全日制[^，。；;\n]{0,8}(?:不得|不可|不能|除外)/g, '');
+  const bansPartTime =
+    /(?:不含|不包括|不接受|不招|拒绝)[^，。；;\n]{0,8}非全日制|非全日制[^，。；;\n]{0,8}(?:不得|不可|不能|除外)/.test(s);
+  const requireFullTime =
+    (bansPartTime || /全日制|普通高校统招|统招/.test(s)) && !/非全日制|不限全日制/.test(sForFullTimeNeg);
   const requireDegree =
-    /(相应学位|对应学位|学士及以上学位|硕士及以上学位|博士学位|学历及学位|学历学位)/.test(s) &&
-    !/不要求学位|无学位要求/.test(s);
+    /(相应学位|对应学位|学士(?:及以上|以上)?学位|硕士(?:及以上|以上)?学位|博士(?:及以上|以上)?学位|学历及学位|学历学位)/.test(
+      s
+    ) && !/不要求学位|无学位要求/.test(s);
 
   return {
     minEdu,
@@ -893,22 +904,83 @@ function userHasCert(userCerts: string[], requiredCert: string): boolean {
 
 /**
  * 反向蕴含判定（显式声明“未持有某证书”）：
- * 若用户声明缺少父级大类证书（如“法律职业资格证”“教师资格证”），则必然缺少其子级/高阶变体（如“法律职业资格证(A证)”“高中教师资格证”）
+ * 严格遵循逆否命题（缺低阶 ⇒ 缺高阶；缺大类 ⇒ 缺子类），绝不把“缺 CET-6”反推成“缺 CET-4”！
  */
 function userExplicitlyLacksCert(missingCerts: string[], requiredCert: string): boolean {
   if (!missingCerts || missingCerts.length === 0) return false;
-  if (userHasCert(missingCerts, requiredCert)) return true;
   const normMissing = missingCerts.map((c) => c.toUpperCase().replace(/\s+/g, ''));
   const req = requiredCert.toUpperCase().replace(/\s+/g, '');
-  if (req.startsWith('法律职业资格证')) {
-    return normMissing.some((m) => m === '法律职业资格证' || m === '法考证' || m.startsWith('法律职业资格'));
+
+  // 1. 精确同名（含标准别称）
+  if (normMissing.includes(req)) return true;
+
+  // 2. 英语四六级逆否：明确无 CET-4 ⇒ 必然无 CET-6（但无 CET-6 绝不推导出无 CET-4）
+  if (req.includes('CET-6') || req.includes('六级')) {
+    return normMissing.some(
+      (m) => m.includes('CET-6') || m.includes('六级') || m.includes('CET-4') || m.includes('四级')
+    );
   }
+  if (req.includes('CET-4') || req.includes('四级')) {
+    return normMissing.some((m) => m.includes('CET-4') || m.includes('四级'));
+  }
+
+  // 3. 法律职业资格证：缺父级“法律职业资格证/法考证” ⇒ 缺 A证/B证/C证（兼容无括号写法“法律职业资格证A证”）
+  if (req.startsWith('法律职业资格证') || req.includes('法考')) {
+    const reqNoParen = req.replace(/[()（）]/g, '');
+    return normMissing.some((m) => {
+      const mNoParen = m.replace(/[()（）]/g, '');
+      return mNoParen === reqNoParen || mNoParen === '法律职业资格证' || mNoParen === '法考证' || mNoParen === '法考';
+    });
+  }
+
+  // 4. 教师资格证：仅当明确声明缺通用“教师资格证/教资”或完全同名学段时判缺（缺高中教资绝不推导出缺小学教资）
   if (req.endsWith('教师资格证')) {
-    return normMissing.some((m) => m === '教师资格证' || m === '教资');
+    return normMissing.some((m) => m === req || m === '教师资格证' || m === '教资');
   }
-  if (req.includes('CET-6')) {
-    return normMissing.some((m) => m.includes('CET-4') || m.includes('英语四级') || m.includes('CET-6'));
+
+  // 5. 会计职称逆否：缺初级会计 ⇒ 缺中级（缺中级绝不推导出缺初级）
+  if (req.includes('中级会计')) {
+    return normMissing.some((m) => m.includes('中级会计') || m.includes('初级会计'));
   }
+  if (req.includes('初级会计')) {
+    return normMissing.some((m) => m.includes('初级会计'));
+  }
+
+  // 6. 普通话逆否：缺二级乙等 ⇒ 缺二级甲等及以上（缺二级甲等绝不推导出缺二级乙等）
+  if (req.includes('普通话')) {
+    if (req.includes('二甲') || req.includes('二级甲等')) {
+      return normMissing.some((m) => m.includes('二甲') || m.includes('二级甲等') || m.includes('二乙') || m.includes('二级乙等'));
+    }
+    if (req.includes('二乙') || req.includes('二级乙等')) {
+      return normMissing.some((m) => m.includes('二乙') || m.includes('二级乙等'));
+    }
+  }
+
+  // 7. 专四/专八逆否 + 其余独立证书别称归一化（CPA、执业医师/药师/护士、规培、社工、一建、计算机二级）
+  if (req.includes('TEM-8') || req.includes('专八')) {
+    return normMissing.some(
+      (m) => m.includes('TEM-8') || m.includes('专八') || m.includes('TEM-4') || m.includes('专四')
+    );
+  }
+  if (req.includes('TEM-4') || req.includes('专四')) {
+    return normMissing.some((m) => m.includes('TEM-4') || m.includes('专四'));
+  }
+  const STANDALONE_CERT_ALIASES: string[][] = [
+    ['CPA', '注册会计师'],
+    ['执业医师'],
+    ['执业药师'],
+    ['护士执业'],
+    ['规培'],
+    ['社工证', '社会工作者'],
+    ['一级建造师', '一建'],
+    ['计算机二级'],
+  ];
+  for (const group of STANDALONE_CERT_ALIASES) {
+    if (group.some((alias) => req.includes(alias))) {
+      return normMissing.some((m) => group.some((alias) => m.includes(alias)));
+    }
+  }
+
   return false;
 }
 
@@ -1204,15 +1276,71 @@ function checkHukouMatch(
     return { status: 'remind', reason: `限 ${reqPlaces.join('/')} 户籍或生源（你尚未填写户籍地）` };
   }
 
+  const originIsShandong = Boolean(
+    userOrigin && (userOrigin.includes('山东') || SHANDONG_REGIONS.some((r) => userOrigin.includes(r.city)))
+  );
+  const cityIsShandong = Boolean(
+    userCity && userCity !== '省外' && userCity !== '外省'
+  );
+
+  const extractSpecificCounty = (place: string): string | null => {
+    const clean = place.trim();
+    if (!clean) return null;
+    for (const reg of SHANDONG_REGIONS) {
+      if (clean === reg.city || clean === `${reg.city}市`) return null;
+      for (const c of reg.counties) {
+        const cShort = c.replace(/[市区县]$/, '');
+        if (
+          clean === c ||
+          clean === cShort ||
+          clean.endsWith(c) ||
+          (clean.startsWith(reg.city) && clean.endsWith(cShort))
+        ) {
+          return cShort;
+        }
+      }
+    }
+    if (/[县区]$/.test(clean)) {
+      return clean.replace(/^.+?市/, '').replace(/[县区]$/, '');
+    }
+    return null;
+  };
+
   const ok = reqPlaces.some((h) => {
     const hn = h.replace(/[市省县区]$/, '');
-    if (hn === '山东' && userCity !== '省外' && userCity !== '外省') return true;
+    if (hn === '山东' && (cityIsShandong || originIsShandong)) return true;
+    const reqCountyShort = extractSpecificCounty(h);
+    if (reqCountyShort) {
+      // R2-B8：岗位精确要求到区县（如“济南市历下区”或“历下区”）时，严禁让仅填地市“济南”通过 hn.includes(u) 误放行！
+      const countyPool = [userCounty, userOrigin].filter(Boolean);
+      return countyPool.some((u) => u === reqCountyShort || u.includes(reqCountyShort));
+    }
     const pool = [userCity, userCounty, userOrigin].filter(Boolean);
     return pool.some((u) => u.includes(hn) || hn.includes(u));
   });
   if (ok) return { status: 'pass', reason: `户籍/生源符合（${reqPlaces.join('/')}）` };
-  if (reqPlaces.length === 1 && reqPlaces[0] === '山东' && announcementCity && userCity !== '省外') {
+  if (reqPlaces.length === 1 && reqPlaces[0] === '山东' && announcementCity && (cityIsShandong || originIsShandong)) {
     return { status: 'pass', reason: '山东户籍/生源符合' };
+  }
+  // 用户仅填了地市（未填具体区县）且岗位要求该地市下辖区县户籍时，给出提醒而非直接误淘汰
+  if (userCity && !userCounty) {
+    const reg = SHANDONG_REGIONS.find((r) => userCity.includes(r.city) || r.city.includes(userCity));
+    if (reg) {
+      const countyInUserCity = reqPlaces.some((h) => {
+        const hn = h.replace(/[市区县]$/, '');
+        const reqC = extractSpecificCounty(h);
+        return reg.counties.some((c) => {
+          const cShort = c.replace(/[市区县]$/, '');
+          return c === h || cShort === hn || (reqC !== null && reqC === cShort);
+        });
+      });
+      if (countyInUserCity) {
+        return {
+          status: 'remind',
+          reason: `限 ${reqPlaces.join('/')} 户籍/生源（你填写了${reg.city}但未填具体区县，请核对）`,
+        };
+      }
+    }
   }
   return { status: 'fail', reason: `限 ${reqPlaces.join('/')} 户籍或生源` };
 }
@@ -1228,6 +1356,7 @@ export interface UniversalAnnouncementFallback {
   fallbackMinTitle?: ProfessionalTitleLevel | null;
   fallbackTitleOrEdu?: EducationLevel | null;
   fallbackMinAge?: number | null;
+  fallbackBaseMaxAge?: number | null;
   fallbackMaxAge?: number | null;
   fallbackBirthDateAfter?: string | null;
   fallbackBirthDateBefore?: string | null;
@@ -1419,84 +1548,115 @@ export function evaluateSinglePosition(
     }
   }
 
-  // 4. 年龄（H04：出生年月优先 > 行级年龄 > 公告通用年龄，支持 18 岁下限与边界软提醒）
+  // 4. 年龄（H04：尊重行级年龄不限、行级放宽上限与硕博/高级职称放宽上限，绝不用 35 岁基准 birthDateAfter 误杀放宽人群）
   const ageBaseDate = parseBaselineDate(announcementMeta?.fallbackAgeBaselineDate, now);
   const effAge = profile.birthYearMonth ? calculateAgeYears(profile.birthYearMonth, ageBaseDate) : userAge;
   const ageTextForRow = `${pos.age} ${pos.other} ${!pos.age && !pos.other ? pos.rawText : ''}`;
+  const rowExplicitAgeUnlimited = /年龄不限|不限年龄/.test(ageTextForRow);
   const rowAgeDet = detectAgeLimitDetailed(
     ageTextForRow,
     profile.education,
     profile.professionalTitle,
     profile.gradStatus
   );
-  const effBirthAfter = rowAgeDet.birthDateAfter || announcementMeta?.fallbackBirthDateAfter || null;
-  const effBirthBefore = rowAgeDet.birthDateBefore || announcementMeta?.fallbackBirthDateBefore || null;
-  const effMinAge = rowAgeDet.minAge ?? announcementMeta?.fallbackMinAge ?? null;
+  const effMinAge = rowAgeDet.minAge ?? (rowExplicitAgeUnlimited ? null : announcementMeta?.fallbackMinAge ?? null);
   let effMaxAge = rowAgeDet.maxAge;
   let relaxGraceRemind = Boolean(rowAgeDet.requiresFreshForRelax);
-  if (effMaxAge === null && !/年龄不限|不限年龄/.test(ageTextForRow) && announcementMeta?.fallbackMaxAge) {
+  let ageRelaxedAboveBase = false;
+  if (effMaxAge === null && !rowExplicitAgeUnlimited && announcementMeta?.fallbackMaxAge) {
     effMaxAge = announcementMeta.fallbackMaxAge;
+    if (
+      announcementMeta.fallbackBaseMaxAge &&
+      announcementMeta.fallbackMaxAge > announcementMeta.fallbackBaseMaxAge
+    ) {
+      ageRelaxedAboveBase = true;
+    }
     if (announcementMeta.fallbackAgeRequiresFresh && profile.gradStatus === 'fresh_grace') {
       relaxGraceRemind = true;
     }
+  } else if (
+    rowAgeDet.maxAge !== null &&
+    announcementMeta?.fallbackBaseMaxAge &&
+    rowAgeDet.maxAge > announcementMeta.fallbackBaseMaxAge
+  ) {
+    ageRelaxedAboveBase = true;
   }
 
+  // 仅当本行未声明年龄不限、未由行级更高年龄或硕博/职称放宽条款突破基准上限时，才使用公告基准 birthDateAfter
+  const canUseFallbackBirth =
+    !rowExplicitAgeUnlimited && rowAgeDet.maxAge === null && !ageRelaxedAboveBase;
+  const effBirthAfter =
+    rowAgeDet.birthDateAfter || (canUseFallbackBirth ? announcementMeta?.fallbackBirthDateAfter ?? null : null);
+  const effBirthBefore =
+    rowAgeDet.birthDateBefore || (!rowExplicitAgeUnlimited && rowAgeDet.minAge === null ? announcementMeta?.fallbackBirthDateBefore ?? null : null);
+
   if (profile.birthYearMonth) {
-    const birthChk = checkBirthDateRange(profile.birthYearMonth, effBirthAfter, effBirthBefore);
-    if (birthChk) {
-      if (birthChk.status === 'fail') failReasons.push(birthChk.reason);
-      else if (birthChk.status === 'boundary') {
+    // R2-A1：上下限年龄完全解耦——下限（18岁/birthDateBefore）独立校验，绝不能短接上限（maxAge/硕博放宽上限）！
+    const beforeChk = checkBirthDateBeforeBound(profile.birthYearMonth, effBirthBefore);
+    if (beforeChk) {
+      if (beforeChk.status === 'fail') failReasons.push(beforeChk.reason);
+    } else if (effAge !== null && effMinAge !== null && effAge < effMinAge) {
+      failReasons.push(`未达最低年龄（要求满 ${effMinAge} 周岁，你当前约 ${effAge} 岁）`);
+    }
+
+    const afterChk = checkBirthDateAfterBound(profile.birthYearMonth, effBirthAfter);
+    if (afterChk) {
+      if (afterChk.status === 'fail') failReasons.push(afterChk.reason);
+      else if (afterChk.status === 'boundary') {
         softReminders.push({
           code: 'age_boundary',
           label: '出生年月紧邻截止线，请核对具体出生日',
-          requirementText: birthChk.reason,
+          requirementText: afterChk.reason,
           source: 'position',
           positionRef: posRef,
         });
       } else {
-        passReasons.push(birthChk.reason);
+        passReasons.push(afterChk.reason);
       }
-    } else if (effAge !== null) {
-      if (effMinAge !== null && effAge < effMinAge) {
-        failReasons.push(`未达最低年龄（要求满 ${effMinAge} 周岁，你当前约 ${effAge} 岁）`);
-      }
-      if (effMaxAge !== null) {
-        if (effAge > effMaxAge) {
-          // 若仅超 1 岁且未明写出生日截止线，检查是否为当年边界月（同月生）给出提醒或直接淘汰
-          const uYm = parseYmTuple(profile.birthYearMonth);
-          if (effAge === effMaxAge + 1 && uYm && uYm.m === ageBaseDate.getMonth() + 1) {
-            softReminders.push({
-              code: 'age_boundary',
-              label: `年龄紧邻 ${effMaxAge} 周岁上限，请按报名截止日核对`,
-              requirementText: `要求≤${effMaxAge}周岁，出生月与基准月接近`,
-              source: 'position',
-              positionRef: posRef,
-            });
-          } else {
-            failReasons.push(`年龄超限（要求≤${effMaxAge}岁，你当前约${effAge}岁）`);
-          }
+    } else if (effAge !== null && effMaxAge !== null) {
+      if (effAge > effMaxAge) {
+        // 若仅超 1 岁且未明写出生日截止线，检查是否为当年边界月（同月生）给出提醒或直接淘汰
+        const uYm = parseYmTuple(profile.birthYearMonth);
+        if (effAge === effMaxAge + 1 && uYm && uYm.m === ageBaseDate.getMonth() + 1) {
+          softReminders.push({
+            code: 'age_boundary',
+            label: `年龄紧邻 ${effMaxAge} 周岁上限，请按报名截止日核对`,
+            requirementText: `要求≤${effMaxAge}周岁，出生月与基准月接近`,
+            source: 'position',
+            positionRef: posRef,
+          });
         } else {
-          passReasons.push(`年龄符合(≤${effMaxAge}岁)`);
-          if (relaxGraceRemind) {
-            softReminders.push({
-              code: 'age_boundary',
-              label: '硕博年龄放宽条款含“应届”字样，请核对择业期是否适用',
-              requirementText: `当前按放宽上限 ${effMaxAge} 岁估算，请确认择业期是否享受该放宽`,
-              source: 'position',
-              positionRef: posRef,
-            });
-          }
+          failReasons.push(`年龄超限（要求≤${effMaxAge}岁，你当前约${effAge}岁）`);
+        }
+      } else {
+        passReasons.push(`年龄符合(≤${effMaxAge}岁)`);
+        if (relaxGraceRemind) {
+          softReminders.push({
+            code: 'age_boundary',
+            label: '硕博年龄放宽条款含“应届”字样，请核对择业期是否适用',
+            requirementText: `当前按放宽上限 ${effMaxAge} 岁估算，请确认择业期是否享受该放宽`,
+            source: 'position',
+            positionRef: posRef,
+          });
         }
       }
     }
   }
 
-  // 5. 应届 / 往届 / 择业期 + 行级届别校验
-  const gradText = `${pos.gradStatus} ${pos.other}`;
+  // 5. 应届 / 往届 / 择业期 + 行级届别校验（独立评估专属列，避免 pos.other 里的“户籍不限/性别不限”误消应届限制）
+  const gradCol = (pos.gradStatus || '').trim();
+  const gradText = `${gradCol} ${pos.other}`;
+  const SCOPED_GRAD_UNLIMITED_RE = /(?:身份|毕业生|对象|应届|毕业状态|人员类别)不限|不限(?:应届|身份|毕业生|对象)/;
   if (profile.gradStatus) {
-    const onlyFresh =
-      /(仅限|限|面向).{0,8}(?:202[4-9]届)?应届|应届毕业生(?:岗)?|限高校毕业生/.test(gradText) &&
-      !/往届|社会人员|不限/.test(gradText);
+    const gradColAllowsSocial = /往届|社会人员|不限/.test(gradCol);
+    const otherAllowsSocial = /往届|社会人员/.test(pos.other) || SCOPED_GRAD_UNLIMITED_RE.test(pos.other);
+    const gradColOnlyFresh =
+      /(?:仅限|限|面向).{0,8}(?:202[4-9]届)?应届|应届毕业生(?:岗)?|限高校毕业生|^202[4-9]届应届/.test(gradCol) &&
+      !gradColAllowsSocial;
+    const otherOnlyFresh =
+      /(?:仅限|限|面向).{0,8}(?:202[4-9]届)?应届|应届毕业生(?:岗)?|限高校毕业生/.test(pos.other) &&
+      !otherAllowsSocial;
+    const onlyFresh = gradColOnlyFresh || (!gradColAllowsSocial && otherOnlyFresh);
     const rowYears = [...gradText.matchAll(/(202[4-9])\s*届/g)].map((m) => Number(m[1]));
     const effYears = rowYears.length > 0 ? rowYears : announcementMeta?.fallbackFreshGradYears || [];
     const rowIncludesGrace =
@@ -1504,7 +1664,12 @@ export function evaluateSinglePosition(
       Boolean(announcementMeta?.fallbackFreshGradIncludesGrace);
     const rowExcludesGrace = /(?:不含择业期|仅限当届|当年应届)/.test(gradText);
 
-    if (onlyFresh || (announcementMeta?.fallbackFreshGradOnly && !/(往届|社会人员|不限|工作经[历验])/.test(combined))) {
+    const rowOverridesFreshFallback =
+      gradColAllowsSocial ||
+      otherAllowsSocial ||
+      /工作经[历验]/.test(`${pos.workExp} ${pos.other}`);
+
+    if (onlyFresh || (announcementMeta?.fallbackFreshGradOnly && !rowOverridesFreshFallback)) {
       if (profile.gradStatus === 'experienced') {
         failReasons.push('限应届毕业生');
       } else if (profile.gradStatus === 'fresh_grace') {
@@ -1537,15 +1702,25 @@ export function evaluateSinglePosition(
     }
   }
 
-  // 6. 政治面貌（4 态精细判定）
-  const polText = `${pos.political} ${pos.other} ${!pos.political && !pos.other ? pos.rawText : ''}`;
-  let rowPolReq: 'cpc_full' | 'cpc' | 'cpc_or_league' | null = null;
-  if (!/群众|不限|党员优先/.test(polText)) {
-    if (/中共党员.{0,6}(?:或|\/|、).{0,6}共青团员/.test(polText)) rowPolReq = 'cpc_or_league';
-    else if (/中共正式党员/.test(polText) && !/含预备/.test(polText)) rowPolReq = 'cpc_full';
-    else if (/(?:中共(?:预备)?党员|中国共产党党员)/.test(polText) && !/共青团员/.test(polText)) rowPolReq = 'cpc';
-  }
-  const effPolReq = rowPolReq ?? (!/共青团员|群众|不限|党员优先/.test(polText) ? announcementMeta?.fallbackPoliticalRequired ?? null : null);
+  // 6. 政治面貌（4 态精细判定；独立列优先，防 pos.other 的“户籍不限/性别不限”误消中共党员门槛）
+  const polCol = (pos.political || '').trim();
+  const polOther = pos.other || (!polCol ? pos.rawText : '');
+  const SCOPED_POL_UNLIMITED_RE = /(?:政治面貌|党员)不限|不限(?:政治面貌|党员)/;
+  const detectPolFromSegment = (seg: string, allowBareUnlimited: boolean): 'cpc_full' | 'cpc' | 'cpc_or_league' | null => {
+    if (!seg) return null;
+    if (/群众|党员优先/.test(seg)) return null;
+    if (allowBareUnlimited ? /不限/.test(seg) : SCOPED_POL_UNLIMITED_RE.test(seg)) return null;
+    if (/中共党员.{0,6}(?:或|\/|、).{0,6}共青团员/.test(seg)) return 'cpc_or_league';
+    if (/中共正式党员/.test(seg) && !/含预备/.test(seg)) return 'cpc_full';
+    if (/(?:中共(?:预备)?党员|中国共产党党员)/.test(seg) && !/共青团员/.test(seg)) return 'cpc';
+    return null;
+  };
+  const polColExplicitlyOpen = /共青团员|群众|不限|党员优先/.test(polCol);
+  const polOtherExplicitlyOpen = /共青团员|群众|党员优先/.test(polOther) || SCOPED_POL_UNLIMITED_RE.test(polOther);
+  const rowPolReq = detectPolFromSegment(polCol, true) ?? (!polColExplicitlyOpen ? detectPolFromSegment(polOther, false) : null);
+  const effPolReq =
+    rowPolReq ??
+    (!polColExplicitlyOpen && !polOtherExplicitlyOpen ? announcementMeta?.fallbackPoliticalRequired ?? null : null);
   const polChk = checkPoliticalStatus(effPolReq, profile.politicalStatus, 'position', posRef);
   if (polChk.pass) passReasons.push(polChk.pass);
   if (polChk.fail) failReasons.push(polChk.fail);
@@ -1602,7 +1777,7 @@ export function evaluateSinglePosition(
   for (const grp of certDet.oneOfGroups) {
     if (grp.some((rc) => userHasCert(userCerts, rc))) {
       passReasons.push(`证书符合(${grp.join('或')})`);
-    } else if (grp.every((rc) => userHasCert(missingCerts, rc))) {
+    } else if (grp.every((rc) => userExplicitlyLacksCert(missingCerts, rc))) {
       failReasons.push(`缺少证书（需 ${grp.join('或')} 之一）`);
     } else if (grp.every((rc) => HARD_LICENSE_SET.has(rc) && !isCertDisciplineRelated(rc, bestTrack.track.expandedMajors))) {
       failReasons.push(`需持有${grp.join('或')}之一`);
@@ -1617,24 +1792,28 @@ export function evaluateSinglePosition(
     }
   }
 
-  // 9. 性别（检查独立 pos.gender 列 + pos.other + 公告通用性别）
+  // 9. 性别（独立 pos.gender 列优先，仅作用域明确的“性别不限”可覆盖公告通用性别）
   if (profile.gender) {
-    const genderProbe = `${pos.gender || ''} ${pos.other}`;
+    const genderCol = (pos.gender || '').trim();
+    const genderProbe = `${genderCol} ${pos.other}`;
+    const genderExplicitlyUnlimited =
+      /不限/.test(genderCol) || /性别不限|不限性别|男女不限/.test(pos.other);
     const onlyMale =
-      /^(?:男|男性|限男)$/.test((pos.gender || '').trim()) ||
+      /^(?:男|男性|限男)$/.test(genderCol) ||
       /(仅限男性|限男性|性别[：:]?男|岗位适合男性)/.test(genderProbe) ||
-      (!/女|不限/.test(genderProbe) && announcementMeta?.fallbackGenderRequired === 'male');
+      (!/女/.test(genderCol) && !genderExplicitlyUnlimited && announcementMeta?.fallbackGenderRequired === 'male');
     const onlyFemale =
-      /^(?:女|女性|限女)$/.test((pos.gender || '').trim()) ||
+      /^(?:女|女性|限女)$/.test(genderCol) ||
       /(仅限女性|限女性|性别[：:]?女|岗位适合女性)/.test(genderProbe) ||
-      (!/男|不限/.test(genderProbe) && announcementMeta?.fallbackGenderRequired === 'female');
+      (!/男/.test(genderCol) && !genderExplicitlyUnlimited && announcementMeta?.fallbackGenderRequired === 'female');
     if (onlyMale && profile.gender === 'female') failReasons.push('限男性');
     if (onlyFemale && profile.gender === 'male') failReasons.push('限女性');
   }
 
-  // 10. 户籍 / 生源地（行级 + 公告通用兜底）
+  // 10. 户籍 / 生源地（排除“不限XX市户籍”反义词，行级 + 公告通用兜底）
   const rowHkPlaces: string[] = [];
-  const mLocal = pos.other.match(/限([\u4e00-\u9fa5]{2,5}?(?:市|县|区|省))户籍|([\u4e00-\u9fa5]{2,5}?(?:市|县|区))生源/);
+  const hkCleanOther = (pos.other || '').replace(/(?:不限|无限制|免限)[\u4e00-\u9fa5]{0,6}(?:户籍|户口|生源)/g, '');
+  const mLocal = hkCleanOther.match(/(?:仅)?限([\u4e00-\u9fa5]{2,5}?(?:市|县|区|省))户籍|(?<![不无免])([\u4e00-\u9fa5]{2,5}?(?:市|县|区))生源/);
   if (mLocal) {
     const p = (mLocal[1] || mLocal[2] || '').trim();
     if (p) rowHkPlaces.push(p);
@@ -2043,69 +2222,79 @@ export function evaluateAnnouncementFit(
       }
     }
 
-    // 1.3 年龄（H04）
+    // 1.3 年龄（H04：先计算硕博/高级职称放宽上限，若已突破基础年龄上限则绝不用本科 35 岁基准 birthDateAfter 误杀！）
     if (profile.birthYearMonth) {
-      const bChk = checkBirthDateRange(profile.birthYearMonth, req?.birthDateAfter, req?.birthDateBefore);
-      if (bChk) {
-        if (bChk.status === 'fail') failReasons.push(bChk.reason);
-        else if (bChk.status === 'boundary') {
+      let effectiveMax: number | null = req?.maxAge ?? null;
+      const isFresh =
+        profile.gradStatus === 'fresh_current' || profile.gradStatus === 'fresh_grace' || !profile.gradStatus;
+      let graceRelaxRemind = false;
+      if (req) {
+        if (profile.education === 'doctor' && req.maxAgeDoctor) {
+          if (!req.ageDoctorRequiresFresh || isFresh) {
+            effectiveMax = effectiveMax !== null ? Math.max(effectiveMax, req.maxAgeDoctor) : req.maxAgeDoctor;
+            if (req.ageDoctorRequiresFresh && profile.gradStatus === 'fresh_grace') graceRelaxRemind = true;
+          }
+        } else if (profile.education === 'master' && req.maxAgeMaster) {
+          if (!req.ageMasterRequiresFresh || isFresh) {
+            effectiveMax = effectiveMax !== null ? Math.max(effectiveMax, req.maxAgeMaster) : req.maxAgeMaster;
+            if (req.ageMasterRequiresFresh && profile.gradStatus === 'fresh_grace') graceRelaxRemind = true;
+          }
+        }
+        if (profile.professionalTitle === 'senior' && req.maxAgeSenior) {
+          effectiveMax = effectiveMax !== null ? Math.max(effectiveMax, req.maxAgeSenior) : req.maxAgeSenior;
+        }
+        if (
+          (profile.professionalTitle === 'associate_senior' || profile.professionalTitle === 'senior') &&
+          req.maxAgeAssociateSenior
+        ) {
+          effectiveMax =
+            effectiveMax !== null ? Math.max(effectiveMax, req.maxAgeAssociateSenior) : req.maxAgeAssociateSenior;
+        }
+      }
+      const ageRelaxedAboveBase = Boolean(req?.maxAge && effectiveMax !== null && effectiveMax > req.maxAge);
+      const effectiveBirthAfter = ageRelaxedAboveBase ? null : req?.birthDateAfter;
+
+      // R2-A1：上下限年龄完全解耦——下限独立校验，绝不能因满足 18 岁下限而绕过上限年龄校验
+      const beforeChk = checkBirthDateBeforeBound(profile.birthYearMonth, req?.birthDateBefore);
+      if (beforeChk) {
+        if (beforeChk.status === 'fail') failReasons.push(beforeChk.reason);
+      } else if (userAge !== null && req?.minAge && userAge < req.minAge) {
+        failReasons.push(`未达最低年龄：要求满 ${req.minAge} 周岁`);
+      }
+
+      const afterChk = checkBirthDateAfterBound(profile.birthYearMonth, effectiveBirthAfter);
+      if (afterChk) {
+        if (afterChk.status === 'fail') failReasons.push(afterChk.reason);
+        else if (afterChk.status === 'boundary') {
           softReminders.push({
             code: 'age_boundary',
             label: '出生年月紧邻截止线，请按身份证出生日核对',
-            requirementText: bChk.reason,
+            requirementText: afterChk.reason,
             source: 'announcement',
           });
-        } else passReasons.push(bChk.reason);
-      } else if (userAge !== null) {
-        if (req?.minAge && userAge < req.minAge) {
-          failReasons.push(`未达最低年龄：要求满 ${req.minAge} 周岁`);
-        }
-        if (req?.maxAge) {
-          let effectiveMax = req.maxAge;
-          const isFresh = profile.gradStatus === 'fresh_current' || profile.gradStatus === 'fresh_grace' || !profile.gradStatus;
-          let graceRelaxRemind = false;
-          if (profile.education === 'doctor' && req.maxAgeDoctor) {
-            if (!req.ageDoctorRequiresFresh || isFresh) {
-              effectiveMax = Math.max(effectiveMax, req.maxAgeDoctor);
-              if (req.ageDoctorRequiresFresh && profile.gradStatus === 'fresh_grace') graceRelaxRemind = true;
-            }
-          } else if (profile.education === 'master' && req.maxAgeMaster) {
-            if (!req.ageMasterRequiresFresh || isFresh) {
-              effectiveMax = Math.max(effectiveMax, req.maxAgeMaster);
-              if (req.ageMasterRequiresFresh && profile.gradStatus === 'fresh_grace') graceRelaxRemind = true;
-            }
-          }
-          if (profile.professionalTitle === 'senior' && req.maxAgeSenior) {
-            effectiveMax = Math.max(effectiveMax, req.maxAgeSenior);
-          }
-          if (
-            (profile.professionalTitle === 'associate_senior' || profile.professionalTitle === 'senior') &&
-            req.maxAgeAssociateSenior
-          ) {
-            effectiveMax = Math.max(effectiveMax, req.maxAgeAssociateSenior);
-          }
-          if (userAge > effectiveMax) {
-            const uYm = parseYmTuple(profile.birthYearMonth);
-            if (userAge === effectiveMax + 1 && uYm && uYm.m === ageBaseline.getMonth() + 1) {
-              softReminders.push({
-                code: 'age_boundary',
-                label: `年龄紧邻 ${effectiveMax} 周岁上限，请核对出生日与基准日`,
-                requirementText: `上限 ${effectiveMax} 周岁`,
-                source: 'announcement',
-              });
-            } else {
-              failReasons.push(`年龄超限：上限${effectiveMax}周岁（你当前约${userAge}周岁）`);
-            }
+        } else passReasons.push(afterChk.reason);
+      } else if (userAge !== null && effectiveMax !== null) {
+        if (userAge > effectiveMax) {
+          const uYm = parseYmTuple(profile.birthYearMonth);
+          if (userAge === effectiveMax + 1 && uYm && uYm.m === ageBaseline.getMonth() + 1) {
+            softReminders.push({
+              code: 'age_boundary',
+              label: `年龄紧邻 ${effectiveMax} 周岁上限，请核对出生日与基准日`,
+              requirementText: `上限 ${effectiveMax} 周岁`,
+              source: 'announcement',
+            });
           } else {
-            passReasons.push(`年龄符合（上限${effectiveMax}周岁）`);
-            if (graceRelaxRemind) {
-              softReminders.push({
-                code: 'age_boundary',
-                label: '硕博年龄放宽条款含“应届”字样，请核对择业期是否适用',
-                requirementText: `按放宽上限 ${effectiveMax} 岁估算`,
-                source: 'announcement',
-              });
-            }
+            failReasons.push(`年龄超限：上限${effectiveMax}周岁（你当前约${userAge}周岁）`);
+          }
+        } else {
+          passReasons.push(`年龄符合（上限${effectiveMax}周岁）`);
+          if (graceRelaxRemind) {
+            softReminders.push({
+              code: 'age_boundary',
+              label: '硕博年龄放宽条款含“应届”字样，请核对择业期是否适用',
+              requirementText: `按放宽上限 ${effectiveMax} 岁估算`,
+              source: 'announcement',
+            });
           }
         }
       }
@@ -2375,29 +2564,31 @@ export function evaluateAnnouncementFit(
       : null;
   const fallbackEduOrTitle = req?.educationOrTitle ?? (titleDoctorOrSenior ? 'associate_senior' : null);
 
-  let fallbackMaxAge: number | null = isUniversal('maxAge') ? req?.maxAge ?? null : null;
+  const fallbackBaseMaxAge: number | null = isUniversal('maxAge') ? req?.maxAge ?? null : null;
+  let fallbackMaxAge: number | null = fallbackBaseMaxAge;
   let fallbackAgeRequiresFresh = false;
-  if (fallbackMaxAge !== null && req) {
+  if (isUniversal('maxAge') && req) {
     const isFresh = profile.gradStatus === 'fresh_current' || profile.gradStatus === 'fresh_grace' || !profile.gradStatus;
     if (profile.education === 'doctor' && req.maxAgeDoctor) {
       if (!req.ageDoctorRequiresFresh || isFresh) {
-        fallbackMaxAge = Math.max(fallbackMaxAge, req.maxAgeDoctor);
+        fallbackMaxAge = fallbackMaxAge !== null ? Math.max(fallbackMaxAge, req.maxAgeDoctor) : req.maxAgeDoctor;
         if (req.ageDoctorRequiresFresh) fallbackAgeRequiresFresh = true;
       }
     } else if (profile.education === 'master' && req.maxAgeMaster) {
       if (!req.ageMasterRequiresFresh || isFresh) {
-        fallbackMaxAge = Math.max(fallbackMaxAge, req.maxAgeMaster);
+        fallbackMaxAge = fallbackMaxAge !== null ? Math.max(fallbackMaxAge, req.maxAgeMaster) : req.maxAgeMaster;
         if (req.ageMasterRequiresFresh) fallbackAgeRequiresFresh = true;
       }
     }
     if (profile.professionalTitle === 'senior' && req.maxAgeSenior) {
-      fallbackMaxAge = Math.max(fallbackMaxAge, req.maxAgeSenior);
+      fallbackMaxAge = fallbackMaxAge !== null ? Math.max(fallbackMaxAge, req.maxAgeSenior) : req.maxAgeSenior;
     }
     if (
       (profile.professionalTitle === 'associate_senior' || profile.professionalTitle === 'senior') &&
       req.maxAgeAssociateSenior
     ) {
-      fallbackMaxAge = Math.max(fallbackMaxAge, req.maxAgeAssociateSenior);
+      fallbackMaxAge =
+        fallbackMaxAge !== null ? Math.max(fallbackMaxAge, req.maxAgeAssociateSenior) : req.maxAgeAssociateSenior;
     }
   }
 
@@ -2412,6 +2603,7 @@ export function evaluateAnnouncementFit(
     fallbackMinTitle: isUniversal('minTitle') ? req?.minTitle ?? null : null,
     fallbackTitleOrEdu: req?.titleOrEducation ?? null,
     fallbackMinAge: req?.minAge ?? null,
+    fallbackBaseMaxAge,
     fallbackMaxAge,
     fallbackBirthDateAfter: isUniversal('maxAge') ? req?.birthDateAfter ?? null : null,
     fallbackBirthDateBefore: isUniversal('maxAge') ? req?.birthDateBefore ?? null : null,

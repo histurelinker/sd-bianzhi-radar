@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { Database, SqlJsStatic } from 'sql.js';
 import * as XLSX from 'xlsx';
+import { parseSafeExternalUrl } from '../security/net-guard';
 import {
   APPLICATION_STAGE_META,
+  buildLegacyPositionKey,
   buildPositionKey,
   CURRENT_CLEANUP_VERSION,
   CURRENT_GEO_VERSION,
@@ -12,6 +14,7 @@ import {
   CURRENT_SEARCH_INDEX_VERSION,
   DB_USER_VERSION,
   ELIGIBILITY_META,
+  isTimestampLocalToday,
   parseLocalDateTimeMs,
 } from '../../shared/constants';
 import {
@@ -40,7 +43,11 @@ import { computeRegistrationStatus } from '../parser/deadline';
 import { formatDateYmd } from '../parser/holidays';
 import { sanitizeStoredPositions } from '../parser/attachments';
 
-export { CURRENT_PARSER_VERSION };
+export { CURRENT_PARSER_VERSION, isTimestampLocalToday };
+
+function escapeLike(s: string): string {
+  return String(s || '').replace(/[\\%_]/g, '\\$&');
+}
 
 /**
  * 规范化 URL 来源（protocol + hostname + port），用于 AI 密钥与接口地址强绑定校验（P0-03）
@@ -61,24 +68,6 @@ export function isSameUrlOrigin(a?: string | null, b?: string | null): boolean {
   const oa = normalizeUrlOrigin(a);
   const ob = normalizeUrlOrigin(b);
   return Boolean(oa && ob && oa === ob);
-}
-
-/**
- * 按本机时区精确判断时间戳是否落在“今日”（修复东八区凌晨 UTC 前缀错位 P2-02）
- */
-export function isTimestampLocalToday(raw?: string | null, now: Date = new Date()): boolean {
-  const s = (raw || '').trim();
-  if (!s) return false;
-  const todayPrefix = formatDateYmd(now);
-  // 纯日期或无时区本地时间串（YYYY-MM-DD / YYYY-MM-DD HH:mm:ss）
-  if (/^\d{4}-\d{2}-\d{2}($|\s)/.test(s)) {
-    return s.startsWith(todayPrefix);
-  }
-  const ms = Date.parse(s);
-  if (Number.isNaN(ms)) {
-    return s.startsWith(todayPrefix);
-  }
-  return formatDateYmd(new Date(ms)) === todayPrefix;
 }
 
 /**
@@ -259,6 +248,7 @@ export class RadarDatabase {
   private inFlightSave: Promise<void> | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private firstDirtyAt: number | null = null;
+  private consecutiveSaveFailures = 0;
   private persistWaiters: Array<{ rev: number; resolve: () => void; reject: (err: Error) => void }> = [];
   private readonly debounceMs = 1200;
   private readonly maxWaitMs = 5000;
@@ -273,9 +263,8 @@ export class RadarDatabase {
   private onSaveError?: (err: Error) => void;
   private secretCrypto: SecretCryptoAdapter = FALLBACK_NOOP_CRYPTO;
 
-  // M02 轻量主列表匹配缓存（绑定 profileHash + dataRev + dayKey）
-  private listEvalCacheKey = '';
-  private listEvalCache = new Map<string, ReturnType<typeof evaluateAnnouncementFit>>();
+  // M02 轻量主列表匹配缓存（按 profileHash+contentRev+dayKey 双槽位缓存，防止试算/本人切换互相击穿）
+  private listEvalBuckets = new Map<string, Map<string, ReturnType<typeof evaluateAnnouncementFit>>>();
 
   constructor(
     private readonly dbPath: string,
@@ -437,10 +426,10 @@ export class RadarDatabase {
       }
     }
 
-    this.runSchemaAndMigrations(oldUserVer);
+    const startupMutated = this.runSchemaAndMigrations(oldUserVer);
 
-    // 验证迁移后的候选库完整无损，再原子替换正式库
-    if (needsMigration || this.recoveredFromBackup || !primaryExists) {
+    // 验证迁移或启动状态修正后的候选库完整无损，再原子替换正式库
+    if (needsMigration || startupMutated || this.recoveredFromBackup || !primaryExists) {
       const candidateBuf = Buffer.from(this.db.export());
       const verifyDb = new this.SQL.Database(candidateBuf);
       const ok = this.checkDbIntegrity(verifyDb);
@@ -561,8 +550,8 @@ export class RadarDatabase {
     `);
   }
 
-  private runSchemaAndMigrations(oldUserVer: number): void {
-    this.runInTransaction(() => {
+  private runSchemaAndMigrations(oldUserVer: number): boolean {
+    return this.runInTransaction(() => {
       this.ensureBaseTablesOnly();
 
       // 增量补全老库 announcements 缺列
@@ -654,13 +643,18 @@ export class RadarDatabase {
       }
 
       // 版本化一次性噪音清洗与 search_text 回填（不再每次启动全表反序列化！）
+      let mutated = oldUserVer < DB_USER_VERSION;
       const cleanupVer = Number(this.getKvRaw('cleanup_schema_version') || 0);
       if (cleanupVer < CURRENT_CLEANUP_VERSION) {
         this.cleanupLegacyNoiseAndRebuildSearchIndexInTx();
         this.setKvRaw('cleanup_schema_version', String(CURRENT_CLEANUP_VERSION));
+        mutated = true;
       }
 
-      this.recalculateAllStatusesInTx();
+      if (this.recalculateAllStatusesInTx()) {
+        mutated = true;
+      }
+      return mutated;
     });
   }
 
@@ -813,6 +807,21 @@ export class RadarDatabase {
     return newlyHiddenCount;
   }
 
+  private copyFileAtomicallySync(srcPath: string, dstPath: string): void {
+    const tmp = `${dstPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.copyFileSync(srcPath, tmp);
+    try {
+      fs.renameSync(tmp, dstPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
   private rotateRollingBackupIfChanged(): void {
     if (!fs.existsSync(this.dbPath) || this.recoveryMode) return;
     try {
@@ -825,9 +834,9 @@ export class RadarDatabase {
       if (fs.existsSync(bak1)) {
         const bak1Hash = sha256Buf(fs.readFileSync(bak1));
         if (bak1Hash === curHash) return; // 内容无变化，严禁重复轮换洗掉旧健康备份
-        fs.copyFileSync(bak1, bak2);
+        this.copyFileAtomicallySync(bak1, bak2);
       }
-      fs.copyFileSync(this.dbPath, bak1);
+      this.copyFileAtomicallySync(this.dbPath, bak1);
     } catch {
       // ignore backup rotation error
     }
@@ -865,16 +874,32 @@ export class RadarDatabase {
     } finally {
       fs.closeSync(fd);
     }
-    try {
-      fs.renameSync(tmp, this.dbPath);
-    } catch (err) {
+    const delays = [150, 300, 600];
+    const sleepArr = new Int32Array(new SharedArrayBuffer(4));
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
       try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      } catch {
-        // ignore
+        fs.renameSync(tmp, this.dbPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < delays.length && this.isTransientFsError(err)) {
+          try {
+            Atomics.wait(sleepArr, 0, 0, delays[attempt]);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        break;
       }
-      throw err;
     }
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
   private async writeBufferAtomicallyAsync(buf: Buffer, rev: number): Promise<void> {
@@ -922,7 +947,7 @@ export class RadarDatabase {
     this.mutationRevision += 1;
     if (invalidateMatchCache) {
       this.contentMatchRevision += 1;
-      this.listEvalCache.clear();
+      this.listEvalBuckets.clear();
     }
     const rev = this.mutationRevision;
 
@@ -970,9 +995,10 @@ export class RadarDatabase {
       while (!this.closed && this.db && !this.recoveryMode && this.mutationRevision > this.persistedRevision) {
         if (this.inTransactionDepth > 0) break;
         const snapshotRev = this.mutationRevision;
-        const snapshotBuf = Buffer.from(this.db.export());
         try {
+          const snapshotBuf = Buffer.from(this.db.export());
           await this.writeBufferAtomicallyAsync(snapshotBuf, snapshotRev);
+          this.consecutiveSaveFailures = 0;
           if (snapshotRev > this.persistedRevision) {
             this.persistedRevision = snapshotRev;
           }
@@ -984,6 +1010,7 @@ export class RadarDatabase {
           }
           this.persistWaiters = remaining;
         } catch (err) {
+          this.consecutiveSaveFailures += 1;
           const e = err instanceof Error ? err : new Error(String(err));
           this.onSaveError?.(e);
           const remaining: typeof this.persistWaiters = [];
@@ -998,17 +1025,26 @@ export class RadarDatabase {
     })();
 
     this.inFlightSave = run;
-    void run.finally(() => {
-      if (this.inFlightSave === run) {
-        this.inFlightSave = null;
-      }
-      if (!this.closed && this.mutationRevision > this.persistedRevision && !this.debounceTimer) {
-        this.debounceTimer = setTimeout(() => {
-          this.debounceTimer = null;
-          void this.pumpSerialSaveQueue();
-        }, 500);
-      }
-    });
+    void run
+      .catch(() => {
+        // already handled and routed to persistWaiters / onSaveError
+      })
+      .finally(() => {
+        if (this.inFlightSave === run) {
+          this.inFlightSave = null;
+        }
+        if (!this.closed && this.mutationRevision > this.persistedRevision && !this.debounceTimer) {
+          // 连续落盘失败时采用指数退避（1s → 2s → 4s ... 上限 60s），杜绝磁盘满时 500ms 无限死循环风暴
+          const retryDelay =
+            this.consecutiveSaveFailures > 0
+              ? Math.min(60000, 1000 * Math.pow(2, Math.min(this.consecutiveSaveFailures - 1, 6)))
+              : 500;
+          this.debounceTimer = setTimeout(() => {
+            this.debounceTimer = null;
+            void this.pumpSerialSaveQueue();
+          }, retryDelay);
+        }
+      });
     return run;
   }
 
@@ -1024,7 +1060,12 @@ export class RadarDatabase {
    * 个人数据保存后等待真实落盘确认（B05：确认落盘前 UI 不得显示“已自动保存”）
    */
   async waitForPersisted(targetRev = this.mutationRevision): Promise<number> {
-    if (this.recoveryMode || this.closed) return this.persistedRevision;
+    if (this.recoveryMode) {
+      throw new Error('数据库当前处于只读恢复模式，无法写入更改');
+    }
+    if (this.closed) {
+      throw new Error('数据库已关闭，无法写入更改');
+    }
     if (this.persistedRevision >= targetRev) return this.persistedRevision;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
@@ -1093,6 +1134,14 @@ export class RadarDatabase {
     } catch (err) {
       this.onSaveError?.(err instanceof Error ? err : new Error(String(err)));
     }
+    if (this.persistWaiters.length > 0) {
+      const closeErr = new Error('数据库正在关闭，未能完成最终落盘确认');
+      const pending = this.persistWaiters.splice(0, this.persistWaiters.length);
+      for (const w of pending) {
+        if (this.persistedRevision >= w.rev) w.resolve();
+        else w.reject(closeErr);
+      }
+    }
     this.closed = true;
     try {
       this.db?.close();
@@ -1108,6 +1157,14 @@ export class RadarDatabase {
       this.flushSyncNow();
     } catch (err) {
       this.onSaveError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+    if (this.persistWaiters.length > 0) {
+      const closeErr = new Error('数据库已关闭，未能完成最终落盘确认');
+      const pending = this.persistWaiters.splice(0, this.persistWaiters.length);
+      for (const w of pending) {
+        if (this.persistedRevision >= w.rev) w.resolve();
+        else w.reject(closeErr);
+      }
     }
     this.closed = true;
     try {
@@ -1276,31 +1333,31 @@ export class RadarDatabase {
         last_checked_at=excluded.last_checked_at,
         ai_enhanced=excluded.ai_enhanced,
         requirements_json=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) OR excluded.requirements_json != '{}'
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) OR excluded.requirements_json != '{}'
           THEN excluded.requirements_json
           ELSE announcements.requirements_json
         END,
         attachments_json=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
             OR excluded.enrichment_version >= announcements.enrichment_version
             OR excluded.attachments_json != '[]'
           THEN excluded.attachments_json
           ELSE announcements.attachments_json
         END,
         positions_json=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
             OR excluded.enrichment_version > announcements.enrichment_version
             OR excluded.positions_json != '[]'
           THEN excluded.positions_json
           ELSE announcements.positions_json
         END,
         enrichment_version=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
           THEN excluded.enrichment_version
           ELSE MAX(announcements.enrichment_version, excluded.enrichment_version)
         END,
         parse_state=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
           THEN excluded.parse_state
           WHEN excluded.enrichment_version >= announcements.enrichment_version
           THEN excluded.parse_state
@@ -1310,11 +1367,33 @@ export class RadarDatabase {
         is_hidden=excluded.is_hidden,
         hide_reason=excluded.hide_reason,
         exam_schedule_json=CASE WHEN excluded.exam_schedule_json != '{}' THEN excluded.exam_schedule_json ELSE announcements.exam_schedule_json END,
-        search_text=CASE WHEN excluded.search_text != '' THEN excluded.search_text ELSE announcements.search_text END,
+        search_text=CASE
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash)
+            OR excluded.enrichment_version > announcements.enrichment_version
+            OR excluded.positions_json != '[]'
+            OR announcements.positions_json = '[]'
+            OR announcements.search_text = ''
+          THEN excluded.search_text
+          ELSE announcements.search_text
+        END,
+        ocr_text=CASE
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
+          WHEN excluded.ocr_text != '' THEN excluded.ocr_text
+          ELSE announcements.ocr_text
+        END,
+        ocr_hash=CASE
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
+          ELSE announcements.ocr_hash
+        END,
+        ocr_status=CASE
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN 'none'
+          WHEN excluded.ocr_status != 'none' THEN excluded.ocr_status
+          ELSE announcements.ocr_status
+        END,
         geo_version=MAX(announcements.geo_version, excluded.geo_version),
         search_index_version=MAX(announcements.search_index_version, excluded.search_index_version),
         ai_review_json=CASE
-          WHEN (excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
+          WHEN (announcements.content_hash != '' AND excluded.content_hash != '' AND excluded.content_hash != announcements.content_hash) THEN ''
           WHEN excluded.ai_review_json != '' THEN excluded.ai_review_json
           ELSE announcements.ai_review_json
         END`,
@@ -1370,8 +1449,8 @@ export class RadarDatabase {
    */
   getAnnouncementByCoreTitleFingerprint(coreFp: string): Announcement | null {
     if (!coreFp || coreFp.length < 10) return null;
-    const rows = this.execAll('SELECT * FROM announcements WHERE fingerprint LIKE ? LIMIT 1', [
-      `%::${coreFp}`,
+    const rows = this.execAll("SELECT * FROM announcements WHERE fingerprint LIKE ? ESCAPE '\\' LIMIT 1", [
+      `%::${escapeLike(coreFp)}`,
     ]);
     if (!rows.length) return null;
     return this.rowToAnnouncement(rows[0]);
@@ -1482,7 +1561,7 @@ export class RadarDatabase {
     }
     params.push(id);
     this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
-    this.markMutated('normal');
+    this.markMutated('normal', false);
   }
 
   updateEnrichment(
@@ -1506,6 +1585,7 @@ export class RadarDatabase {
       parseState?: Announcement['parseState'];
       contentHash?: string;
       clearAiReview?: boolean;
+      aiEnhanced?: boolean;
     }
   ): void {
     if (this.closed || !this.db || !this.acceptingWrites) return;
@@ -1595,6 +1675,10 @@ export class RadarDatabase {
     if (patch.clearAiReview) {
       fields.push("ai_review_json = ''");
     }
+    if (patch.aiEnhanced !== undefined) {
+      fields.push('ai_enhanced = ?');
+      params.push(patch.aiEnhanced ? 1 : 0);
+    }
 
     // 同步更新 search_text（M03）
     const nextSearchText = buildAnnouncementSearchText({
@@ -1622,7 +1706,7 @@ export class RadarDatabase {
       review ? JSON.stringify(review) : '',
       id,
     ]);
-    this.markMutated('high');
+    this.markMutated('high', false);
   }
 
   getAnnouncementsNeedingEnrichment(limit = 120): Announcement[] {
@@ -1674,12 +1758,64 @@ export class RadarDatabase {
     params.push(id);
     this.db.run(`UPDATE announcements SET ${fields.join(', ')} WHERE id = ?`, params);
 
-    // 与 application_tracker 保持双向一致（仅当开启收藏或标记已报名时自动建立跟踪记录）
+    // 与 application_tracker 保持双向一致：
+    // 1) 标记已报名时仅当尚未进入高阶进度才设为 applied_review（绝不回退 wait_payment/paid_exam/interview）
+    // 2) 开启收藏时自动建 watching；取消收藏时若仅为自动生成的空白 watching 且无星标岗位，一并移除防粘滞
+    const APPLIED_STAGES = new Set(['applied_review', 'wait_payment', 'paid_exam', 'written_done', 'interview']);
     if (patch.isApplied === true) {
-      this.upsertApplicationTrackerInternal(id, { stage: 'applied_review' });
+      const cur = this.getApplicationTracker(id);
+      if (!cur || !APPLIED_STAGES.has(cur.stage)) {
+        this.upsertApplicationTrackerInternal(id, { stage: 'applied_review' });
+      }
+    } else if (patch.isApplied === false) {
+      const cur = this.getApplicationTracker(id);
+      if (cur && APPLIED_STAGES.has(cur.stage)) {
+        const annRows = this.execAll('SELECT is_bookmarked FROM announcements WHERE id = ? LIMIT 1', [id]);
+        const isBookmarkedNow = Boolean(annRows[0]?.is_bookmarked);
+        const savedPosCnt = Number(
+          this.execAll('SELECT COUNT(*) AS c FROM saved_positions WHERE announcement_id = ?', [id])[0]?.c || 0
+        );
+        const ms = cur.manualSchedule || {};
+        const hasManualFields = Boolean(
+          (ms.payEndAt && ms.payEndAt.trim()) ||
+            (ms.admitCardStartAt && ms.admitCardStartAt.trim()) ||
+            (ms.writtenExamAt && ms.writtenExamAt.trim()) ||
+            (ms.interviewAt && ms.interviewAt.trim()) ||
+            (ms.customNote && ms.customNote.trim()) ||
+            (ms.accountHint && ms.accountHint.trim()) ||
+            (Array.isArray(ms.manualOverrides) && ms.manualOverrides.length > 0)
+        );
+        if (isBookmarkedNow || savedPosCnt > 0 || hasManualFields) {
+          this.upsertApplicationTrackerInternal(id, { stage: 'watching' });
+        } else {
+          this.db.run('DELETE FROM application_tracker WHERE announcement_id = ?', [id]);
+        }
+      }
     } else if (patch.isBookmarked === true) {
       const cur = this.getApplicationTracker(id);
       if (!cur) this.upsertApplicationTrackerInternal(id, { stage: 'watching' });
+    } else if (patch.isBookmarked === false) {
+      const cur = this.getApplicationTracker(id);
+      if (cur && cur.stage === 'watching') {
+        const annRows = this.execAll('SELECT is_applied FROM announcements WHERE id = ? LIMIT 1', [id]);
+        const isAppliedNow = Boolean(annRows[0]?.is_applied);
+        const savedPosCnt = Number(
+          this.execAll('SELECT COUNT(*) AS c FROM saved_positions WHERE announcement_id = ?', [id])[0]?.c || 0
+        );
+        const ms = cur.manualSchedule || {};
+        const hasManualFields = Boolean(
+          (ms.payEndAt && ms.payEndAt.trim()) ||
+            (ms.admitCardStartAt && ms.admitCardStartAt.trim()) ||
+            (ms.writtenExamAt && ms.writtenExamAt.trim()) ||
+            (ms.interviewAt && ms.interviewAt.trim()) ||
+            (ms.customNote && ms.customNote.trim()) ||
+            (ms.accountHint && ms.accountHint.trim()) ||
+            (Array.isArray(ms.manualOverrides) && ms.manualOverrides.length > 0)
+        );
+        if (!isAppliedNow && savedPosCnt === 0 && !hasManualFields) {
+          this.db.run('DELETE FROM application_tracker WHERE announcement_id = ?', [id]);
+        }
+      }
     }
 
     return this.markMutated(patch.isRead !== undefined && fields.length === 1 ? 'normal' : 'high', false);
@@ -1809,9 +1945,10 @@ export class RadarDatabase {
       return { saved: false, rev: this.mutationRevision };
     }
     const posKey = position.positionKey || buildPositionKey(position);
+    const legacyKey = buildLegacyPositionKey(position);
     const existing = this.execAll(
-      'SELECT id FROM saved_positions WHERE announcement_id = ? AND position_key = ? LIMIT 1',
-      [announcementId, posKey]
+      'SELECT id FROM saved_positions WHERE announcement_id = ? AND (position_key = ? OR position_key = ?) LIMIT 1',
+      [announcementId, posKey, legacyKey]
     );
     if (existing.length > 0) {
       this.db.run('DELETE FROM saved_positions WHERE id = ?', [String(existing[0].id)]);
@@ -1942,12 +2079,16 @@ export class RadarDatabase {
     ]);
     if (!saved.length) return;
     const byKey = new Map<string, PositionRow>();
+    const byLegacyKey = new Map<string, PositionRow>();
     for (const p of latestPositions) {
-      byKey.set(p.positionKey || buildPositionKey(p), p);
+      const pk = p.positionKey || buildPositionKey(p);
+      byKey.set(pk, p);
+      const lk = buildLegacyPositionKey(p);
+      if (!byLegacyKey.has(lk)) byLegacyKey.set(lk, p);
     }
     for (const row of saved) {
       const key = String(row.position_key);
-      const found = byKey.get(key);
+      const found = byKey.get(key) || byLegacyKey.get(key);
       if (found) {
         this.db.run(
           'UPDATE saved_positions SET snapshot_json = ?, headcount = ?, major = ?, education = ?, stale_warning = 0 WHERE id = ?',
@@ -1986,9 +2127,14 @@ export class RadarDatabase {
         autoSched = {};
       }
       const manual = tracker?.manualSchedule || {};
+      const clearedOverrides = new Set(Array.isArray(manual.manualOverrides) ? manual.manualOverrides : []);
       const pick = (k: keyof ExamSchedule): { val: string | null; isManual: boolean } => {
         const mv = manual[k];
         if (typeof mv === 'string' && mv.trim()) return { val: mv.trim(), isManual: true };
+        // 若用户在日程编辑器里主动清空了某项自动识别日期（记录在 manualOverrides），尊重清空不再回退自动值
+        if (clearedOverrides.has(String(k)) && (mv === '' || mv === null || mv === undefined)) {
+          return { val: null, isManual: true };
+        }
         const av = autoSched[k];
         if (typeof av === 'string' && av.trim()) return { val: av.trim(), isManual: false };
         return { val: null, isManual: false };
@@ -2115,7 +2261,7 @@ export class RadarDatabase {
     if (!this.closed && this.db && this.acceptingWrites) {
       this.setKvRaw('trial_profiles', JSON.stringify(capped));
     }
-    const rev = this.markMutated('high');
+    const rev = this.markMutated('high', false);
     return { preset: saved, list: capped, rev };
   }
 
@@ -2124,7 +2270,7 @@ export class RadarDatabase {
     if (!this.closed && this.db && this.acceptingWrites) {
       this.setKvRaw('trial_profiles', JSON.stringify(next));
     }
-    const rev = this.markMutated('high');
+    const rev = this.markMutated('high', false);
     return { list: next, rev };
   }
 
@@ -2196,23 +2342,36 @@ export class RadarDatabase {
     return this.getCandidateProfile();
   }
 
-  private evaluateWithCache(ann: Announcement, profile: CandidateProfile, dayKey: string) {
+  private getEvalBucket(profile: CandidateProfile, dayKey: string): Map<string, ReturnType<typeof evaluateAnnouncementFit>> {
     const profileHash = crypto
       .createHash('md5')
       .update(JSON.stringify(profile))
       .digest('hex')
       .slice(0, 12);
     const cacheGroupKey = `${profileHash}:${this.contentMatchRevision}:${dayKey}`;
-    if (this.listEvalCacheKey !== cacheGroupKey) {
-      this.listEvalCacheKey = cacheGroupKey;
-      this.listEvalCache.clear();
+    let bucket = this.listEvalBuckets.get(cacheGroupKey);
+    if (!bucket) {
+      // 最多保留 3 个画像桶（本人 + 最近试算档案），防止主模式与试算模式交替查询互相击穿
+      if (this.listEvalBuckets.size >= 3) {
+        const oldestKey = this.listEvalBuckets.keys().next().value;
+        if (oldestKey) this.listEvalBuckets.delete(oldestKey);
+      }
+      bucket = new Map();
+      this.listEvalBuckets.set(cacheGroupKey, bucket);
     }
-    const hit = this.listEvalCache.get(ann.id);
+    return bucket;
+  }
+
+  private evaluateWithBucket(
+    ann: Announcement,
+    profile: CandidateProfile,
+    bucket: Map<string, ReturnType<typeof evaluateAnnouncementFit>>
+  ) {
+    const hit = bucket.get(ann.id);
     if (hit) return hit;
     const ev = evaluateAnnouncementFit(ann, profile);
-    // 防止极端大库缓存无限增长
-    if (this.listEvalCache.size > 15000) this.listEvalCache.clear();
-    this.listEvalCache.set(ann.id, ev);
+    if (bucket.size > 15000) bucket.clear();
+    bucket.set(ann.id, ev);
     return ev;
   }
 
@@ -2268,15 +2427,15 @@ export class RadarDatabase {
         break;
     }
 
-    // 多关键词空格分词 AND 匹配，查询纯净 search_text 列（彻底消除 JSON 键名误命中 P1-11）
+    // 多关键词空格分词 AND 匹配，转义 LIKE 通配符 % / _ 避免误命中
     const tokens = (filter.search || '')
       .trim()
       .split(/\s+/)
       .filter((t) => t.length > 0)
       .slice(0, 6);
     for (const tk of tokens) {
-      const kw = `%${tk}%`;
-      where.push('(search_text LIKE ? OR title LIKE ? OR organization LIKE ?)');
+      const kw = `%${escapeLike(tk)}%`;
+      where.push("(search_text LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR organization LIKE ? ESCAPE '\\')");
       params.push(kw, kw, kw);
     }
 
@@ -2288,9 +2447,13 @@ export class RadarDatabase {
     const profileActive = hasConfiguredProfile(activeProfile);
     const now = new Date();
     const dayKey = formatDateYmd(now);
+    const evalBucket = profileActive ? this.getEvalBucket(activeProfile, dayKey) : null;
 
     let list = this.execAll(sql, params).map((r) => {
-      let full = this.rowToAnnouncement(r, { lightweight: false, trackerMap, savedPosCounts });
+      const rowId = String(r.id);
+      const canSkipFullParse =
+        Boolean(filter.lightweight) && tokens.length === 0 && (!evalBucket || evalBucket.has(rowId));
+      let full = this.rowToAnnouncement(r, { lightweight: canSkipFullParse, trackerMap, savedPosCounts });
       // H09 / P0-01：试算模式下强制剥离主档案全部私人数据
       if (isTrial) {
         full = sanitizeAnnouncementForTrial(full);
@@ -2310,8 +2473,8 @@ export class RadarDatabase {
         full.searchHitPositions = hitCount;
       }
 
-      if (profileActive) {
-        const ev = this.evaluateWithCache(full, activeProfile, dayKey);
+      if (evalBucket) {
+        const ev = this.evaluateWithBucket(full, activeProfile, evalBucket);
         const { positionResults: _omit, ...summary } = ev;
         full.listMatchSummary = summary;
       }
@@ -2473,14 +2636,18 @@ export class RadarDatabase {
       this.execAll('SELECT COUNT(*) AS c FROM saved_positions')[0]?.c || 0
     );
 
-    const healthRows = this.getAllSourceHealth();
-    // O01 修正：仅真正抓到链接的 ok 计入健康，warn（空抓 0 条）与 error 分开统计
+    const allHealthRows = this.getAllSourceHealth();
+    const activeSourceIds = sources.length > 0 ? new Set(sources.map((s) => s.id)) : null;
+    const healthRows = activeSourceIds
+      ? allHealthRows.filter((h) => activeSourceIds.has(h.sourceId))
+      : allHealthRows;
+    // O01 修正：仅真正抓到链接的 ok 计入健康，warn（空抓 0 条）与 error 分开统计，且剔除规则库已下线的孤儿健康行
     const healthySources = healthRows.filter((h) => h.status === 'ok').length;
     const warnSources = healthRows.filter((h) => h.status === 'warn').length;
     const errorSources = healthRows.filter((h) => h.status === 'error').length;
 
     let latestHealthRunAt: string | null = null;
-    for (const h of healthRows) {
+    for (const h of allHealthRows) {
       if (h.lastRunAt && (!latestHealthRunAt || h.lastRunAt > latestHealthRunAt)) {
         latestHealthRunAt = h.lastRunAt;
       }
@@ -2592,13 +2759,13 @@ export class RadarDatabase {
         h.foundCount, h.activeCount, h.errorMessage, h.consecutiveFailures,
       ]
     );
-    this.markMutated('normal');
+    this.markMutated('normal', false);
   }
 
   deleteSourceHealth(sourceId: string): void {
     if (this.closed || !this.db || !this.acceptingWrites) return;
     this.db.run('DELETE FROM source_health WHERE source_id = ?', [sourceId]);
-    this.markMutated('normal');
+    this.markMutated('normal', false);
   }
 
   getSourceHealth(sourceId: string): SourceHealth | null {
@@ -2640,7 +2807,27 @@ export class RadarDatabase {
     const enc = this.getKvRaw(kvKey);
     if (!enc) return '';
     try {
-      return this.secretCrypto.decrypt(enc);
+      const plain = this.secretCrypto.decrypt(enc);
+      // R1-B4：当 safeStorage 恢复可用且库处于可写状态时，将旧版 b64: 自动无感升级为 dpapi: 硬件加密
+      if (
+        plain &&
+        enc.startsWith('b64:') &&
+        this.secretCrypto.isAvailable() &&
+        !this.closed &&
+        this.db &&
+        this.acceptingWrites
+      ) {
+        try {
+          const upgraded = this.secretCrypto.encrypt(plain);
+          if (upgraded.startsWith('dpapi:')) {
+            this.setKvRaw(kvKey, upgraded);
+            this.markMutated('normal', false);
+          }
+        } catch {
+          // ignore best-effort upgrade failure
+        }
+      }
+      return plain;
     } catch {
       return '';
     }
@@ -2705,36 +2892,78 @@ export class RadarDatabase {
     opts?: { priority?: 'normal' | 'high'; invalidateMatchCache?: boolean }
   ): ReturnType<RadarDatabase['getSanitizedSettings']> {
     const cur = this.getSettings();
-    // M01 / P0-03：按规范化协议+主机+端口判断是否跨源，跨源禁止复用旧密钥
+    // M01 / P0-03：按规范化协议+主机+端口判断是否跨源，跨源禁止复用旧密钥（防空格字符串绕过校验）
     let shouldResetAiKey = false;
+    const hasNewAiKey = typeof patch.aiApiKey === 'string' && patch.aiApiKey.trim().length > 0;
     if (patch.aiBaseUrl && patch.aiBaseUrl.trim() !== cur.aiBaseUrl.trim()) {
-      if (!isSameUrlOrigin(cur.aiBaseUrl, patch.aiBaseUrl) && !patch.aiApiKey) {
+      if (!isSameUrlOrigin(cur.aiBaseUrl, patch.aiBaseUrl) && !hasNewAiKey) {
         shouldResetAiKey = true;
       }
     }
 
     const sanitizedPatch = { ...patch };
-    const nextAiKey =
-      typeof patch.aiApiKey === 'string' && patch.aiApiKey.trim()
-        ? patch.aiApiKey.trim()
-        : shouldResetAiKey
-        ? ''
-        : cur.aiApiKey;
+    // R1-B7：参数边界夹紧与安全校验（防 32 位定时器溢出 1ms 死循环 & updateRepo 路径注入）
+    if (sanitizedPatch.autoCrawlIntervalHours !== undefined) {
+      const hrs = Number(sanitizedPatch.autoCrawlIntervalHours);
+      sanitizedPatch.autoCrawlIntervalHours = Number.isFinite(hrs)
+        ? Math.max(0, Math.min(48, Math.round(hrs)))
+        : cur.autoCrawlIntervalHours;
+    }
+    if (sanitizedPatch.concurrency !== undefined) {
+      const conc = Number(sanitizedPatch.concurrency);
+      sanitizedPatch.concurrency = Number.isFinite(conc)
+        ? Math.max(2, Math.min(24, Math.round(conc)))
+        : cur.concurrency;
+    }
+    if (typeof sanitizedPatch.updateRepo === 'string') {
+      const repoTrim = sanitizedPatch.updateRepo.trim();
+      sanitizedPatch.updateRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoTrim)
+        ? repoTrim
+        : cur.updateRepo;
+    }
+    if (typeof sanitizedPatch.customMirrorBase === 'string') {
+      const mirrorTrim = sanitizedPatch.customMirrorBase.trim();
+      if (!mirrorTrim) {
+        sanitizedPatch.customMirrorBase = '';
+      } else {
+        const parsedMirror = parseSafeExternalUrl(mirrorTrim);
+        sanitizedPatch.customMirrorBase =
+          parsedMirror && parsedMirror.protocol === 'https:'
+            ? parsedMirror.toString().replace(/\/+$/, '')
+            : cur.customMirrorBase;
+      }
+    }
+    const nextAiKey = hasNewAiKey
+      ? patch.aiApiKey!.trim()
+      : shouldResetAiKey
+      ? ''
+      : cur.aiApiKey;
     const nextGhToken =
       typeof patch.githubPublishToken === 'string' && patch.githubPublishToken.trim()
         ? patch.githubPublishToken.trim()
         : cur.githubPublishToken;
 
-    // 明文 settings 绝不存密钥
+    // 明文 settings 绝不存密钥，也剔除派生 UI 只读字段
     sanitizedPatch.aiApiKey = '';
     sanitizedPatch.githubPublishToken = '';
 
+    const {
+      hasAiApiKey: _h1,
+      aiApiKeyMasked: _h2,
+      hasGithubPublishToken: _h3,
+      githubPublishTokenMasked: _h4,
+      ...cleanCur
+    } = cur;
     const toStore = {
-      ...cur,
+      ...cleanCur,
       ...sanitizedPatch,
       aiApiKey: '',
       githubPublishToken: '',
     };
+    delete (toStore as Record<string, unknown>).hasAiApiKey;
+    delete (toStore as Record<string, unknown>).aiApiKeyMasked;
+    delete (toStore as Record<string, unknown>).hasGithubPublishToken;
+    delete (toStore as Record<string, unknown>).githubPublishTokenMasked;
 
     if (!this.closed && this.db && this.acceptingWrites) {
       this.setKvRaw('settings', JSON.stringify(toStore));
@@ -2811,9 +3040,11 @@ export class RadarDatabase {
       uiPreferences: s.uiPreferences || {},
     };
     const userAnnouncementStates = this.execAll(
-      `SELECT id, url, title, is_bookmarked, is_applied, is_read, user_note
+      `SELECT id, url, title, city, county, source_id, source_name, source_layer, organization,
+              publish_date, reg_start_at, reg_end_at, reg_raw_text, status, primary_category, categories_json,
+              is_bookmarked, is_applied, is_read, user_note
        FROM announcements
-       WHERE is_bookmarked = 1 OR is_applied = 1 OR user_note != ''`
+       WHERE is_bookmarked = 1 OR is_applied = 1 OR user_note != '' OR id IN (SELECT announcement_id FROM application_tracker)`
     );
     return {
       format: 'qilu-radar-personal-backup-v2',
@@ -2847,21 +3078,15 @@ export class RadarDatabase {
     // P2-04：只读恢复模式导入备份时，先保留原始损坏文件证物，在独立候选库验证完整后再原子切回可写
     const recoveringFromReadOnly = this.recoveryMode && !this.acceptingWrites;
     let prevDb: Database | null = null;
+    let candidateDb: Database | null = null;
     if (recoveringFromReadOnly) {
       if (fs.existsSync(this.dbPath)) {
         const evidencePath = `${this.dbPath}.corrupt-${Date.now()}.bak`;
         fs.copyFileSync(this.dbPath, evidencePath);
       }
       prevDb = this.db;
-      const candidate = new this.SQL.Database();
-      this.db = candidate;
-      try {
-        this.runSchemaAndMigrations(0);
-      } catch (err) {
-        this.db = prevDb;
-        candidate.close();
-        throw err;
-      }
+      candidateDb = new this.SQL.Database();
+      this.db = candidateDb;
     } else if (!this.acceptingWrites) {
       throw new Error('数据库当前不可写');
     }
@@ -2870,130 +3095,249 @@ export class RadarDatabase {
     let restoredPositions = 0;
     let restoredNotes = 0;
 
-    this.runInTransaction(() => {
-      if (data.candidateProfile && typeof data.candidateProfile === 'object') {
-        const norm = normalizeCandidateProfile(data.candidateProfile as Partial<CandidateProfile>);
-        this.setKvRaw('candidate_profile', JSON.stringify(norm));
-        this.cachedProfile = norm;
+    try {
+      if (recoveringFromReadOnly) {
+        this.runSchemaAndMigrations(0);
       }
-      if (Array.isArray(data.trialProfiles)) {
-        this.setKvRaw('trial_profiles', JSON.stringify(data.trialProfiles.slice(0, 12)));
-      }
-      if (data.settings && typeof data.settings === 'object') {
-        const s = data.settings as Partial<typeof DEFAULT_SETTINGS>;
-        const cur = this.getSettings();
-        const merged = {
-          ...cur,
-          favoriteCities: Array.isArray(s.favoriteCities) ? s.favoriteCities : cur.favoriteCities,
-          autoCrawlIntervalHours:
-            typeof s.autoCrawlIntervalHours === 'number' ? s.autoCrawlIntervalHours : cur.autoCrawlIntervalHours,
-          notifyOnUrgentOrNew:
-            typeof s.notifyOnUrgentOrNew === 'boolean' ? s.notifyOnUrgentOrNew : cur.notifyOnUrgentOrNew,
-          minimizeToTrayOnClose:
-            typeof s.minimizeToTrayOnClose === 'boolean' ? s.minimizeToTrayOnClose : cur.minimizeToTrayOnClose,
-          enableLocalOcr: typeof s.enableLocalOcr === 'boolean' ? s.enableLocalOcr : cur.enableLocalOcr,
-          uiPreferences: s.uiPreferences || cur.uiPreferences,
-          aiApiKey: '',
-          githubPublishToken: '',
-        };
-        this.setKvRaw('settings', JSON.stringify(merged));
-      }
-      if (Array.isArray(data.userAnnouncementStates)) {
-        for (const st of data.userAnnouncementStates as Array<Record<string, unknown>>) {
-          const id = String(st.id || '');
-          const url = String(st.url || '');
-          if (!id && !url) continue;
-          this.db.run(
-            `UPDATE announcements
-             SET is_bookmarked = ?, is_applied = ?, is_read = ?, user_note = ?
-             WHERE id = ? OR url = ?`,
-            [
-              st.is_bookmarked ? 1 : 0,
-              st.is_applied ? 1 : 0,
-              st.is_read ? 1 : 0,
-              String(st.user_note || ''),
-              id,
-              url,
-            ]
-          );
-          restoredNotes += 1;
-        }
-      }
-      if (Array.isArray(data.trackers)) {
-        for (const tr of data.trackers as ApplicationTrackerRecord[]) {
-          if (!tr?.announcementId) continue;
-          this.db.run(
-            `INSERT INTO application_tracker (announcement_id, stage, manual_schedule_json, updated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(announcement_id) DO UPDATE SET
-               stage=excluded.stage, manual_schedule_json=excluded.manual_schedule_json, updated_at=excluded.updated_at`,
-            [
-              tr.announcementId,
-              tr.stage || 'watching',
-              JSON.stringify(tr.manualSchedule || {}),
-              tr.updatedAt || new Date().toISOString(),
-            ]
-          );
-          restoredTrackers += 1;
-        }
-      }
-      if (Array.isArray(data.savedPositions)) {
-        for (const sp of data.savedPositions as SavedPositionRecord[]) {
-          if (!sp?.announcementId || !sp?.positionKey) continue;
-          this.db.run(
-            `INSERT OR REPLACE INTO saved_positions (
-              id, announcement_id, position_key, position_code, unit, post_name, headcount,
-              major, education, source_name, snapshot_json, note, stale_warning, saved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              sp.id || `sp_${crypto.randomBytes(6).toString('hex')}`,
-              sp.announcementId,
-              sp.positionKey,
-              sp.positionCode || '',
-              sp.unit || '',
-              sp.postName || '',
-              sp.headcount ?? null,
-              sp.major || '',
-              sp.education || '',
-              sp.sourceName || '',
-              JSON.stringify(sp.snapshot || {}),
-              sp.note || '',
-              sp.staleWarning ? 1 : 0,
-              sp.savedAt || new Date().toISOString(),
-            ]
-          );
-          restoredPositions += 1;
-        }
-      }
-    });
 
-    if (recoveringFromReadOnly) {
-      const candidateBuf = Buffer.from(this.db.export());
-      const verifyDb = new this.SQL.Database(candidateBuf);
-      const ok = this.checkDbIntegrity(verifyDb);
-      verifyDb.close();
-      if (!ok) {
-        const badCand = this.db;
-        if (prevDb) this.db = prevDb;
-        badCand.close();
-        throw new Error('恢复后的数据库完整性自检失败，已保持只读保护并保留原始文件');
-      }
-      this.writeBufferAtomicallySync(candidateBuf);
-      if (prevDb) {
+      this.runInTransaction(() => {
+        if (data.candidateProfile && typeof data.candidateProfile === 'object') {
+          const norm = normalizeCandidateProfile(data.candidateProfile as Partial<CandidateProfile>);
+          this.setKvRaw('candidate_profile', JSON.stringify(norm));
+          this.cachedProfile = norm;
+        }
+        if (Array.isArray(data.trialProfiles)) {
+          const validTrials = (data.trialProfiles as TrialProfilePreset[])
+            .filter((t) => t && typeof t === 'object' && typeof t.id === 'string' && t.id)
+            .slice(0, 12)
+            .map((t) => ({
+              ...t,
+              label: typeof t.label === 'string' ? t.label : '亲友试算',
+              profile: normalizeCandidateProfile(t.profile || {}),
+            }));
+          this.setKvRaw('trial_profiles', JSON.stringify(validTrials));
+        }
+        if (data.settings && typeof data.settings === 'object') {
+          const s = data.settings as Partial<typeof DEFAULT_SETTINGS>;
+          const cur = this.getSettings();
+          const {
+            hasAiApiKey: _h1,
+            aiApiKeyMasked: _h2,
+            hasGithubPublishToken: _h3,
+            githubPublishTokenMasked: _h4,
+            ...cleanCur
+          } = cur;
+          const merged = {
+            ...cleanCur,
+            favoriteCities: Array.isArray(s.favoriteCities)
+              ? s.favoriteCities.filter((c): c is string => typeof c === 'string')
+              : cleanCur.favoriteCities,
+            bypassProxyForDomestic:
+              typeof s.bypassProxyForDomestic === 'boolean'
+                ? s.bypassProxyForDomestic
+                : cleanCur.bypassProxyForDomestic,
+            concurrency:
+              typeof s.concurrency === 'number' && Number.isFinite(s.concurrency)
+                ? Math.max(2, Math.min(24, Math.round(s.concurrency)))
+                : cleanCur.concurrency,
+            autoCheckUpdateOnStart:
+              typeof s.autoCheckUpdateOnStart === 'boolean'
+                ? s.autoCheckUpdateOnStart
+                : cleanCur.autoCheckUpdateOnStart,
+            autoCrawlIntervalHours:
+              typeof s.autoCrawlIntervalHours === 'number' && Number.isFinite(s.autoCrawlIntervalHours)
+                ? Math.max(0, Math.min(48, s.autoCrawlIntervalHours))
+                : cleanCur.autoCrawlIntervalHours,
+            notifyOnUrgentOrNew:
+              typeof s.notifyOnUrgentOrNew === 'boolean' ? s.notifyOnUrgentOrNew : cleanCur.notifyOnUrgentOrNew,
+            minimizeToTrayOnClose:
+              typeof s.minimizeToTrayOnClose === 'boolean'
+                ? s.minimizeToTrayOnClose
+                : cleanCur.minimizeToTrayOnClose,
+            launchAtStartup:
+              typeof s.launchAtStartup === 'boolean' ? s.launchAtStartup : cleanCur.launchAtStartup,
+            enableLocalOcr: typeof s.enableLocalOcr === 'boolean' ? s.enableLocalOcr : cleanCur.enableLocalOcr,
+            uiPreferences:
+              s.uiPreferences && typeof s.uiPreferences === 'object' ? s.uiPreferences : cleanCur.uiPreferences,
+            aiApiKey: '',
+            githubPublishToken: '',
+          };
+          this.setKvRaw('settings', JSON.stringify(merged));
+        }
+        const idRemap = new Map<string, string>();
+        if (Array.isArray(data.userAnnouncementStates)) {
+          const nowIso = new Date().toISOString();
+          for (const st of data.userAnnouncementStates as Array<Record<string, unknown>>) {
+            if (!st || typeof st !== 'object') continue;
+            const id = typeof st.id === 'string' ? st.id.trim() : '';
+            const rawUrl = typeof st.url === 'string' ? st.url.trim() : '';
+            const safeParsedUrl = rawUrl ? parseSafeExternalUrl(rawUrl) : null;
+            const url = safeParsedUrl ? safeParsedUrl.toString() : '';
+            if (!id && !url) continue;
+            const isBookmarked = st.is_bookmarked ? 1 : 0;
+            const isApplied = st.is_applied ? 1 : 0;
+            const isRead = st.is_read ? 1 : 0;
+            const userNote = typeof st.user_note === 'string' ? st.user_note : '';
+
+            // R1-A7：跨机导入先查 URL 匹配到的本地真实 ID，建立 idRemap 防止追踪器与星标岗位变成孤儿记录
+            const existingRow = this.execAll(
+              `SELECT id FROM announcements WHERE id = ? OR (? != '' AND url = ?) LIMIT 1`,
+              [id, rawUrl, rawUrl]
+            )[0];
+            if (existingRow && typeof existingRow.id === 'string') {
+              const localId = String(existingRow.id);
+              if (id && localId !== id) idRemap.set(id, localId);
+              this.db.run(
+                `UPDATE announcements
+                 SET is_bookmarked = ?, is_applied = ?, is_read = ?, user_note = ?
+                 WHERE id = ?`,
+                [isBookmarked, isApplied, isRead, userNote, localId]
+              );
+              if (this.db.getRowsModified() > 0) {
+                restoredNotes += 1;
+              }
+            } else if (id && url) {
+              // 灾备恢复或换机导入：本地尚无该公告记录时先插入轻量占位行（last_checked_at 置 1970 以便下次抓取立即回填正文）
+              const title = typeof st.title === 'string' && st.title.trim() ? st.title.trim() : '已备份收藏公告（等待刷新补全）';
+              const city = typeof st.city === 'string' ? st.city : '省直';
+              const county = typeof st.county === 'string' ? st.county : '';
+              const sourceId = typeof st.source_id === 'string' && st.source_id ? st.source_id : 'backup-restored';
+              const sourceName = typeof st.source_name === 'string' && st.source_name ? st.source_name : '个人备份恢复';
+              const sourceLayer = typeof st.source_layer === 'string' && st.source_layer ? st.source_layer : 'provincial';
+              const organization = typeof st.organization === 'string' ? st.organization : '';
+              const publishDate = typeof st.publish_date === 'string' ? st.publish_date : '';
+              const regStartAt = typeof st.reg_start_at === 'string' ? st.reg_start_at : null;
+              const regEndAt = typeof st.reg_end_at === 'string' ? st.reg_end_at : null;
+              const regRawText = typeof st.reg_raw_text === 'string' ? st.reg_raw_text : '';
+              const status = typeof st.status === 'string' && st.status ? st.status : 'needs_verify';
+              const primaryCategory = typeof st.primary_category === 'string' && st.primary_category ? st.primary_category : 'other';
+              const categoriesJson =
+                typeof st.categories_json === 'string' && st.categories_json ? st.categories_json : JSON.stringify([primaryCategory]);
+              const searchText = buildAnnouncementSearchText({ title, organization, city, county, sourceName });
+              this.db.run(
+                `INSERT OR IGNORE INTO announcements (
+                  id, fingerprint, title, url, source_id, source_name, source_layer,
+                  city, county, organization, publish_date, reg_start_at, reg_end_at,
+                  reg_raw_text, is_rolling, status, categories_json, primary_category, headcount,
+                  summary, is_extended, supplements_json, alt_sources_json,
+                  is_bookmarked, is_read, is_applied, user_note,
+                  first_seen_at, last_checked_at, ai_enhanced,
+                  requirements_json, attachments_json, positions_json, enrichment_version,
+                  ai_review_json, parse_state, content_hash, is_hidden, hide_reason,
+                  exam_schedule_json, search_text, ocr_text, ocr_hash, ocr_status, geo_version, search_index_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, '', 0, '[]', '[]', ?, ?, ?, ?, ?, ?, 0, '{}', '[]', '[]', 0, '', 'pending', '', 0, '', '{}', ?, '', '', 'none', ?, ?)`,
+                [
+                  id, `backup::${id}`, title, url, sourceId, sourceName, sourceLayer,
+                  city, county, organization, publishDate, regStartAt, regEndAt,
+                  regRawText, status, categoriesJson, primaryCategory,
+                  isBookmarked, isRead, isApplied, userNote,
+                  nowIso, '1970-01-01T00:00:00.000Z', searchText, CURRENT_GEO_VERSION, CURRENT_SEARCH_INDEX_VERSION,
+                ]
+              );
+              if (this.db.getRowsModified() > 0) {
+                restoredNotes += 1;
+              }
+            }
+          }
+        }
+        if (Array.isArray(data.trackers)) {
+          for (const tr of data.trackers as ApplicationTrackerRecord[]) {
+            if (!tr || typeof tr.announcementId !== 'string' || !tr.announcementId) continue;
+            const mappedAnnId = idRemap.get(tr.announcementId) ?? tr.announcementId;
+            this.db.run(
+              `INSERT INTO application_tracker (announcement_id, stage, manual_schedule_json, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(announcement_id) DO UPDATE SET
+                 stage=excluded.stage, manual_schedule_json=excluded.manual_schedule_json, updated_at=excluded.updated_at`,
+              [
+                mappedAnnId,
+                typeof tr.stage === 'string' && tr.stage ? tr.stage : 'watching',
+                JSON.stringify(tr.manualSchedule && typeof tr.manualSchedule === 'object' ? tr.manualSchedule : {}),
+                typeof tr.updatedAt === 'string' && tr.updatedAt ? tr.updatedAt : new Date().toISOString(),
+              ]
+            );
+            restoredTrackers += 1;
+          }
+        }
+        if (Array.isArray(data.savedPositions)) {
+          for (const sp of data.savedPositions as SavedPositionRecord[]) {
+            if (!sp || typeof sp.announcementId !== 'string' || !sp.announcementId || typeof sp.positionKey !== 'string' || !sp.positionKey) {
+              continue;
+            }
+            const mappedAnnId = idRemap.get(sp.announcementId) ?? sp.announcementId;
+            this.db.run(
+              `INSERT OR REPLACE INTO saved_positions (
+                id, announcement_id, position_key, position_code, unit, post_name, headcount,
+                major, education, source_name, snapshot_json, note, stale_warning, saved_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                typeof sp.id === 'string' && sp.id ? sp.id : `sp_${crypto.randomBytes(6).toString('hex')}`,
+                mappedAnnId,
+                sp.positionKey,
+                typeof sp.positionCode === 'string' ? sp.positionCode : '',
+                typeof sp.unit === 'string' ? sp.unit : '',
+                typeof sp.postName === 'string' ? sp.postName : '',
+                typeof sp.headcount === 'number' ? sp.headcount : null,
+                typeof sp.major === 'string' ? sp.major : '',
+                typeof sp.education === 'string' ? sp.education : '',
+                typeof sp.sourceName === 'string' ? sp.sourceName : '',
+                JSON.stringify(sp.snapshot && typeof sp.snapshot === 'object' ? sp.snapshot : {}),
+                typeof sp.note === 'string' ? sp.note : '',
+                sp.staleWarning ? 1 : 0,
+                typeof sp.savedAt === 'string' && sp.savedAt ? sp.savedAt : new Date().toISOString(),
+              ]
+            );
+            restoredPositions += 1;
+          }
+        }
+      });
+
+      if (recoveringFromReadOnly) {
+        const candidateBuf = Buffer.from(this.db.export());
+        const verifyDb = new this.SQL.Database(candidateBuf);
+        const ok = this.checkDbIntegrity(verifyDb);
+        verifyDb.close();
+        if (!ok) {
+          throw new Error('恢复后的数据库完整性自检失败，已保持只读保护并保留原始文件');
+        }
+        this.writeBufferAtomicallySync(candidateBuf);
+        // 顺手用已验真的健康库刷新 .bak.1，清理损坏旧滚备
         try {
-          prevDb.close();
+          const bak1 = `${this.dbPath}.bak.1`;
+          const bakTmp = `${bak1}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(bakTmp, candidateBuf);
+          fs.renameSync(bakTmp, bak1);
+        } catch {
+          // ignore backup refresh error
+        }
+        if (prevDb) {
+          try {
+            prevDb.close();
+          } catch {
+            // ignore
+          }
+        }
+        this.recoveryMode = false;
+        this.recoveryMessage = '';
+        this.acceptingWrites = true;
+        this.mutationRevision += 1;
+        this.contentMatchRevision += 1;
+        this.persistedRevision = this.mutationRevision;
+        this.listEvalBuckets.clear();
+        this.getSettings();
+        this.getCandidateProfile();
+        return { restoredTrackers, restoredPositions, restoredNotes, rev: this.mutationRevision };
+      }
+    } catch (err) {
+      if (recoveringFromReadOnly && prevDb) {
+        this.db = prevDb;
+        try {
+          candidateDb?.close();
         } catch {
           // ignore
         }
       }
-      this.recoveryMode = false;
-      this.recoveryMessage = '';
-      this.acceptingWrites = true;
-      this.mutationRevision += 1;
-      this.contentMatchRevision += 1;
-      this.persistedRevision = this.mutationRevision;
-      this.listEvalCache.clear();
-      return { restoredTrackers, restoredPositions, restoredNotes, rev: this.mutationRevision };
+      throw err;
     }
 
     const rev = this.markMutated('high', true);
@@ -3010,7 +3354,7 @@ export class RadarDatabase {
     }
     const cutoff = formatDateYmd(new Date(Date.now() - 90 * 24 * 3600 * 1000));
     const candidates = this.execAll(
-      `SELECT id FROM announcements
+      `SELECT id, title, organization, city, county, source_name, summary FROM announcements
        WHERE status = 'expired'
          AND publish_date != '' AND publish_date < ?
          AND is_bookmarked = 0 AND is_applied = 0
@@ -3022,7 +3366,16 @@ export class RadarDatabase {
     if (!candidates.length) return { prunedCount: 0 };
     this.runInTransaction(() => {
       for (const r of candidates) {
-        this.db.run("UPDATE announcements SET positions_json = '[]', ocr_text = '' WHERE id = ?", [
+        const compactSearch = buildAnnouncementSearchText({
+          title: String(r.title || ''),
+          organization: String(r.organization || ''),
+          city: String(r.city || ''),
+          county: String(r.county || ''),
+          sourceName: String(r.source_name || ''),
+          summary: String(r.summary || ''),
+        });
+        this.db.run("UPDATE announcements SET positions_json = '[]', ocr_text = '', search_text = ? WHERE id = ?", [
+          compactSearch,
           String(r.id),
         ]);
       }

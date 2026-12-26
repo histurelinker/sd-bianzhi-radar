@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDownWideNarrow,
   CheckCheck,
@@ -97,16 +98,44 @@ export const BoardFilterBar: React.FC<Props> = ({
 }) => {
   const [filterOpen, setFilterOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [filterPos, setFilterPos] = useState<{ top: number; left: number }>({ top: 120, left: 80 });
+  const [morePos, setMorePos] = useState<{ top: number; left: number }>({ top: 120, left: 200 });
   const filterRef = useRef<HTMLDivElement>(null);
+  const filterPortalRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLDivElement>(null);
+  const morePortalRef = useRef<HTMLDivElement>(null);
+
+  const updatePopoverPositions = useCallback(() => {
+    const margin = 12;
+    if (filterOpen && filterRef.current) {
+      const rect = filterRef.current.getBoundingClientRect();
+      const popW = Math.min(356, window.innerWidth - margin * 2);
+      const left = Math.max(margin, Math.min(rect.right - popW, window.innerWidth - popW - margin));
+      const top = Math.min(window.innerHeight - 160, Math.round(rect.bottom + 6));
+      setFilterPos({ top, left: Math.round(left) });
+    }
+    if (moreOpen && moreRef.current) {
+      const rect = moreRef.current.getBoundingClientRect();
+      const popW = 192;
+      const left = Math.max(margin, Math.min(rect.right - popW, window.innerWidth - popW - margin));
+      const top = Math.min(window.innerHeight - 140, Math.round(rect.bottom + 6));
+      setMorePos({ top, left: Math.round(left) });
+    }
+  }, [filterOpen, moreOpen]);
+
+  useLayoutEffect(() => {
+    if (!filterOpen && !moreOpen) return;
+    updatePopoverPositions();
+  }, [filterOpen, moreOpen, updatePopoverPositions]);
 
   useEffect(() => {
     if (!filterOpen && !moreOpen) return;
     const onDocDown = (e: MouseEvent) => {
-      if (filterOpen && filterRef.current && !filterRef.current.contains(e.target as Node)) {
+      const t = e.target as Node;
+      if (filterOpen && !filterRef.current?.contains(t) && !filterPortalRef.current?.contains(t)) {
         setFilterOpen(false);
       }
-      if (moreOpen && moreRef.current && !moreRef.current.contains(e.target as Node)) {
+      if (moreOpen && !moreRef.current?.contains(t) && !morePortalRef.current?.contains(t)) {
         setMoreOpen(false);
       }
     };
@@ -116,13 +145,15 @@ export const BoardFilterBar: React.FC<Props> = ({
         setMoreOpen(false);
       }
     };
+    window.addEventListener('resize', updatePopoverPositions);
     document.addEventListener('mousedown', onDocDown);
     document.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('resize', updatePopoverPositions);
       document.removeEventListener('mousedown', onDocDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [filterOpen, moreOpen]);
+  }, [filterOpen, moreOpen, updatePopoverPositions]);
 
   const isTrial = sessionMode === 'trial';
   const regionObj = SHANDONG_REGIONS.find((r) => r.city === city);
@@ -227,144 +258,145 @@ export const BoardFilterBar: React.FC<Props> = ({
             )}
           </button>
 
-          {filterOpen && (
-            <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1.5 w-[356px] max-w-[calc(100vw-24px)] rounded-xl bg-white p-4 z-50 shadow-popover animate-popover space-y-3.5 text-[12px]">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                <span className="font-semibold text-[#0F172A] text-[13px]">地区与编制筛选</span>
-                {activeFilterCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={onResetFilters}
-                    className="text-[12px] text-rose-600 hover:text-rose-700 font-medium cursor-pointer"
-                  >
-                    重置全部
-                  </button>
-                )}
-              </div>
-
-              {/* 省直 + 16 地市 */}
-              <div className="space-y-1.5">
-                <div className="text-[11.5px] font-semibold text-[#5B677A]">省直与 16 地市</div>
-                <div className="flex flex-wrap gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeCity('');
-                      onChangeCounty('');
-                    }}
-                    className={`px-2 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                      !city
-                        ? 'bg-[#1D4ED8] text-white'
-                        : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
-                    }`}
-                  >
-                    全山东
-                  </button>
-                  {ALL_CITIES.map((c) => (
+          {filterOpen &&
+            createPortal(
+              <div
+                ref={filterPortalRef}
+                data-popover-open="true"
+                style={{ top: `${filterPos.top}px`, left: `${filterPos.left}px` }}
+                className="app-no-drag fixed w-[356px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-140px)] overflow-y-auto rounded-xl bg-white p-4 z-[115] shadow-popover animate-popover space-y-3.5 text-[12px]"
+              >
+                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                  <span className="font-semibold text-[#0F172A] text-[13px]">地区与编制筛选</span>
+                  {activeFilterCount > 0 && (
                     <button
-                      key={c}
                       type="button"
-                      onClick={() => {
-                        onChangeCity(city === c ? '' : c);
-                        onChangeCounty('');
-                      }}
-                      className={`px-2 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                        city === c
-                          ? 'bg-[#1D4ED8] text-white'
-                          : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
-                      }`}
+                      onClick={onResetFilters}
+                      className="text-[12px] text-rose-600 hover:text-rose-700 font-medium cursor-pointer"
                     >
-                      {c}
+                      重置全部
                     </button>
-                  ))}
+                  )}
                 </div>
-              </div>
 
-              {/* 区县联动 */}
-              {counties.length > 0 && (
-                <div className="space-y-1.5 pt-2 border-t border-slate-100">
-                  <div className="text-[11.5px] font-semibold text-[#5B677A]">{city}下辖区县</div>
-                  <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto">
+                {/* 省直 + 16 地市 */}
+                <div className="space-y-1.5">
+                  <div className="text-[11.5px] font-semibold text-[#5B677A]">省直与 16 地市</div>
+                  <div className="flex flex-wrap gap-1">
                     <button
                       type="button"
-                      onClick={() => onChangeCounty('')}
-                      className={`px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer ${
-                        !county
+                      onClick={() => onChangeCity('')}
+                      className={`px-2 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        !city
                           ? 'bg-[#1D4ED8] text-white'
                           : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
                       }`}
                     >
-                      全部区县
+                      全山东
                     </button>
-                    {counties.map((ct) => (
+                    {ALL_CITIES.map((c) => (
                       <button
-                        key={ct}
+                        key={c}
                         type="button"
-                        onClick={() => onChangeCounty(county === ct ? '' : ct)}
-                        className={`px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer ${
-                          county === ct
+                        onClick={() => onChangeCity(city === c ? '' : c)}
+                        className={`px-2 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                          city === c
                             ? 'bg-[#1D4ED8] text-white'
                             : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
                         }`}
                       >
-                        {ct}
+                        {c}
                       </button>
                     ))}
                   </div>
                 </div>
-              )}
 
-              {/* 7 类编制 */}
-              <div className="space-y-1.5 pt-2 border-t border-slate-100">
-                <div className="text-[11.5px] font-semibold text-[#5B677A]">编制类型（可多选）</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {ALL_CATEGORIES.map((cat) => {
-                    const active = categories.includes(cat);
-                    const tone = CATEGORY_TONE[cat];
-                    return (
+                {/* 区县联动 */}
+                {counties.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                    <div className="text-[11.5px] font-semibold text-[#5B677A]">{city}下辖区县</div>
+                    <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto">
                       <button
-                        key={cat}
                         type="button"
-                        onClick={() => onToggleCategory(cat)}
-                        className={`px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-                          active
-                            ? `${tone.pillClass} ring-1 ring-current/35`
-                            : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F8F9FB]'
+                        onClick={() => onChangeCounty('')}
+                        className={`px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer ${
+                          !county
+                            ? 'bg-[#1D4ED8] text-white'
+                            : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
                         }`}
                       >
-                        <span className={`w-1.5 h-1.5 rounded-full ${tone.dotClass}`} />
-                        {tone.shortLabel}
+                        全部区县
                       </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* 快捷开关 */}
-              <div className="space-y-2 pt-2.5 border-t border-slate-100">
-                {!isTrial && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#334155] font-medium">
-                      只看未读公告
-                      {stats?.unreadActiveCount ? (
-                        <span className="text-[#5B677A] ml-1 tabular-nums">({stats.unreadActiveCount})</span>
-                      ) : null}
-                    </span>
-                    <Switch size="sm" checked={onlyUnread} onChange={onToggleUnread} ariaLabel="只看未读公告" />
+                      {counties.map((ct) => (
+                        <button
+                          key={ct}
+                          type="button"
+                          onClick={() => onChangeCounty(county === ct ? '' : ct)}
+                          className={`px-2 py-1 rounded-md text-[11.5px] font-medium cursor-pointer ${
+                            county === ct
+                              ? 'bg-[#1D4ED8] text-white'
+                              : 'bg-[#F3F5F8] text-[#334155] hover:bg-slate-200/80'
+                          }`}
+                        >
+                          {ct}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
-                <div className="flex items-center justify-between">
-                  <span className="text-[#334155] font-medium">
-                    只看今日新出
-                    {stats?.todayNewCount ? (
-                      <span className="text-[#5B677A] ml-1 tabular-nums">({stats.todayNewCount})</span>
-                    ) : null}
-                  </span>
-                  <Switch size="sm" checked={onlyTodayNew} onChange={onToggleTodayNew} ariaLabel="只看今日新出" />
+
+                {/* 7 类编制 */}
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <div className="text-[11.5px] font-semibold text-[#5B677A]">编制类型（可多选）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ALL_CATEGORIES.map((cat) => {
+                      const active = categories.includes(cat);
+                      const tone = CATEGORY_TONE[cat];
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => onToggleCategory(cat)}
+                          className={`px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                            active
+                              ? `${tone.pillClass} ring-1 ring-current/35`
+                              : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F8F9FB]'
+                          }`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${tone.dotClass}`} />
+                          {tone.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            </div>
-          )}
+
+                {/* 快捷开关 */}
+                <div className="space-y-2 pt-2.5 border-t border-slate-100">
+                  {!isTrial && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#334155] font-medium">
+                        只看未读公告
+                        {stats?.unreadActiveCount ? (
+                          <span className="text-[#5B677A] ml-1 tabular-nums">({stats.unreadActiveCount})</span>
+                        ) : null}
+                      </span>
+                      <Switch size="sm" checked={onlyUnread} onChange={onToggleUnread} ariaLabel="只看未读公告" />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#334155] font-medium">
+                      只看今日新出
+                      {stats?.todayNewCount ? (
+                        <span className="text-[#5B677A] ml-1 tabular-nums">({stats.todayNewCount})</span>
+                      ) : null}
+                    </span>
+                    <Switch size="sm" checked={onlyTodayNew} onChange={onToggleTodayNew} ariaLabel="只看今日新出" />
+                  </div>
+                </div>
+              </div>,
+              document.body
+            )}
         </div>
 
         {/* 更多批量动作 */}
@@ -386,45 +418,52 @@ export const BoardFilterBar: React.FC<Props> = ({
             <MoreHorizontal className="w-4 h-4" />
           </button>
 
-          {moreOpen && (
-            <div className="absolute right-0 top-full mt-1.5 w-48 rounded-xl bg-white py-1.5 z-50 shadow-popover animate-popover text-[12.5px]">
-              <button
-                type="button"
-                onClick={() => {
-                  setMoreOpen(false);
-                  onStartEnrich();
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer"
+          {moreOpen &&
+            createPortal(
+              <div
+                ref={morePortalRef}
+                data-popover-open="true"
+                style={{ top: `${morePos.top}px`, left: `${morePos.left}px` }}
+                className="app-no-drag fixed w-48 rounded-xl bg-white py-1.5 z-[115] shadow-popover animate-popover text-[12.5px]"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                <span>拆解待解析岗位表</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMoreOpen(false);
-                  onExportExcel();
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                <span>导出当前筛选 Excel</span>
-              </button>
-              {!isTrial && (stats?.unreadActiveCount || 0) > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     setMoreOpen(false);
-                    onMarkAllRead();
+                    onStartEnrich();
                   }}
-                  className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer border-t border-slate-100"
+                  className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer"
                 >
-                  <CheckCheck className="w-3.5 h-3.5 text-[#5B677A]" />
-                  <span>全部在报标为已读</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>拆解待解析岗位表</span>
                 </button>
-              )}
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onExportExcel();
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                  <span>导出当前筛选 Excel</span>
+                </button>
+                {!isTrial && (stats?.unreadActiveCount || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onMarkAllRead();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-[#F3F5F8] text-[#0F172A] flex items-center gap-2 cursor-pointer border-t border-slate-100"
+                  >
+                    <CheckCheck className="w-3.5 h-3.5 text-[#5B677A]" />
+                    <span>全部在报标为已读</span>
+                  </button>
+                )}
+              </div>,
+              document.body
+            )}
         </div>
       </div>
 
@@ -437,10 +476,7 @@ export const BoardFilterBar: React.FC<Props> = ({
               {county ? `·${county}` : ''}
               <button
                 type="button"
-                onClick={() => {
-                  onChangeCity('');
-                  onChangeCounty('');
-                }}
+                onClick={() => onChangeCity('')}
                 className="hover:text-[#1E3A8A] cursor-pointer"
                 aria-label="移除地区筛选"
               >
@@ -467,7 +503,12 @@ export const BoardFilterBar: React.FC<Props> = ({
           {!isTrial && onlyUnread && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F3F5F8] text-[#334155] border border-slate-200/80 text-[11.5px] font-medium">
               只看未读
-              <button type="button" onClick={onToggleUnread} className="text-[#5B677A] hover:text-[#0F172A] cursor-pointer">
+              <button
+                type="button"
+                onClick={onToggleUnread}
+                className="text-[#5B677A] hover:text-[#0F172A] cursor-pointer"
+                aria-label="移除只看未读筛选"
+              >
                 <X className="w-3 h-3" />
               </button>
             </span>
@@ -475,7 +516,12 @@ export const BoardFilterBar: React.FC<Props> = ({
           {onlyTodayNew && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200/80 text-[11.5px] font-medium">
               今日新出
-              <button type="button" onClick={onToggleTodayNew} className="hover:text-emerald-950 cursor-pointer">
+              <button
+                type="button"
+                onClick={onToggleTodayNew}
+                className="hover:text-emerald-950 cursor-pointer"
+                aria-label="移除今日新出筛选"
+              >
                 <X className="w-3 h-3" />
               </button>
             </span>

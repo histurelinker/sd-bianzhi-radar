@@ -101,8 +101,9 @@ export function runIsolatedAttachmentWorker<T>(
   });
 
   return new Promise<T>((resolve, reject) => {
+    const mergedNodePath = [paths.baseNodeModulesPath, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
     const child = spawn(process.execPath, [paths.workerScriptPath], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: mergedNodePath },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -130,7 +131,7 @@ export function runIsolatedAttachmentWorker<T>(
 
     child.stdout.on('data', (c: Buffer) => {
       stdoutBytes += c.length;
-      if (stdoutBytes > 24 * 1024 * 1024) {
+      if (stdoutBytes > 32 * 1024 * 1024) {
         try {
           child.kill('SIGKILL');
         } catch {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,6 +17,7 @@ import { SemanticBadge } from './ui/SemanticBadge';
 
 interface Props {
   refreshNonce: number;
+  todayYmd?: string;
   onOpenAnnouncement: (id: string) => void;
   onJumpToBoard: () => void;
 }
@@ -54,10 +55,11 @@ function extractCompactUnit(title: string, city: string): string {
  */
 export const CalendarView: React.FC<Props> = ({
   refreshNonce,
+  todayYmd: todayYmdProp,
   onOpenAnnouncement,
   onJumpToBoard,
 }) => {
-  const todayYmd = useMemo(() => toYmd(new Date()), []);
+  const todayYmd = todayYmdProp || toYmd(new Date());
   const [events, setEvents] = useState<CalendarEventItem[]>([]);
   const [viewMode, setViewMode] = useState<'month' | 'list'>('month');
   const [selectedYmd, setSelectedYmd] = useState<string>(todayYmd);
@@ -65,9 +67,19 @@ export const CalendarView: React.FC<Props> = ({
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
-    void window.radarApi.getCalendarEvents().then(setEvents);
+    const seq = ++reqSeqRef.current;
+    void window.radarApi
+      .getCalendarEvents()
+      .then((list) => {
+        if (seq !== reqSeqRef.current) return;
+        setEvents(list);
+      })
+      .catch(() => {
+        // ignore transient read error
+      });
   }, [refreshNonce]);
 
   const conflictDays = useMemo(() => {
@@ -228,19 +240,10 @@ export const CalendarView: React.FC<Props> = ({
                     return (
                       <div
                         key={idx}
-                        role={cell.ymd ? 'button' : undefined}
-                        tabIndex={cell.ymd ? 0 : undefined}
-                        aria-label={cell.ymd ? `${cell.ymd}（${dayEvents.length} 项考务）` : undefined}
                         onClick={() => {
                           if (cell.ymd) setSelectedYmd(cell.ymd);
                         }}
-                        onKeyDown={(e) => {
-                          if (cell.ymd && (e.key === 'Enter' || e.key === ' ')) {
-                            e.preventDefault();
-                            setSelectedYmd(cell.ymd);
-                          }
-                        }}
-                        className={`min-h-[96px] p-1.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1D4ED8]/40 ${
+                        className={`min-h-[96px] p-1.5 text-[11.5px] transition-colors ${
                           !cell.ymd
                             ? 'bg-[#FAFBFD]/80'
                             : isSelected
@@ -248,10 +251,17 @@ export const CalendarView: React.FC<Props> = ({
                             : 'bg-white hover:bg-[#F8F9FB] cursor-pointer'
                         }`}
                       >
-                        {cell.day !== null && (
+                        {cell.day !== null && cell.ymd && (
                           <div className="flex items-center justify-between mb-1">
-                            <span
-                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[12px] font-semibold tabular-nums ${
+                            <button
+                              type="button"
+                              aria-label={`${cell.ymd}（${dayEvents.length} 项考务）`}
+                              aria-pressed={isSelected}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedYmd(cell.ymd!);
+                              }}
+                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[12px] font-semibold tabular-nums cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]/45 ${
                                 isToday
                                   ? 'bg-[#1D4ED8] text-white'
                                   : isSelected
@@ -260,7 +270,7 @@ export const CalendarView: React.FC<Props> = ({
                               }`}
                             >
                               {cell.day}
-                            </span>
+                            </button>
                             {hasConf && (
                               <span className="px-1 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">
                                 撞期
@@ -357,6 +367,10 @@ export const CalendarView: React.FC<Props> = ({
                           type="button"
                           onClick={() => {
                             setSelectedYmd(ev.dateYmd);
+                            const m = ev.dateYmd.match(/^(\d{4})-(\d{2})-/);
+                            if (m) {
+                              setCursorDate(new Date(Number(m[1]), Number(m[2]) - 1, 1));
+                            }
                             onOpenAnnouncement(ev.announcementId);
                           }}
                           className="w-full text-left py-2 hover:text-[#1D4ED8] transition-colors cursor-pointer"

@@ -18,6 +18,7 @@ interface Props {
   positionResults: PositionMatchResult[];
   savedPositionKeys: Set<string>;
   sessionMode: SessionMode;
+  profileConfigured?: boolean;
   initialKeyword?: string;
   onClose: () => void;
   onToggleSavePosition: (pos: PositionRow) => Promise<void>;
@@ -35,6 +36,7 @@ export const PositionTableModal: React.FC<Props> = ({
   positionResults,
   savedPositionKeys,
   sessionMode,
+  profileConfigured = true,
   initialKeyword = '',
   onClose,
   onToggleSavePosition,
@@ -110,7 +112,7 @@ export const PositionTableModal: React.FC<Props> = ({
     navigator.clipboard.writeText(text).catch(() => {});
     const k = p.positionKey || String(p.rowIndex);
     setCopiedKey(k);
-    setTimeout(() => setCopiedKey(null), 1600);
+    setTimeout(() => setCopiedKey((cur) => (cur === k ? null : cur)), 1600);
   };
 
   return (
@@ -118,6 +120,7 @@ export const PositionTableModal: React.FC<Props> = ({
       role="dialog"
       aria-modal="true"
       aria-label="完整岗位明细表"
+      data-detail-overlay="true"
       className="fixed inset-x-0 top-[40px] bottom-0 z-50 flex items-center justify-center bg-[#0F172A]/45 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -172,6 +175,7 @@ export const PositionTableModal: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => setKw('')}
+                  aria-label="清空岗位表搜索"
                   className="absolute right-2 top-2 text-[#5B677A] hover:text-[#0F172A] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -179,21 +183,27 @@ export const PositionTableModal: React.FC<Props> = ({
               )}
             </div>
 
-            <SegmentedControl
-              size="xs"
-              value={eligFilter}
-              onChange={(v) => {
-                setEligFilter(v);
-                setVisibleLimit(120);
-              }}
-              options={[
-                { value: 'all', label: '全部', count: counts.total },
-                { value: 'confirmed_eligible', label: '高度匹配', count: counts.confirmed, accent: 'emerald' },
-                { value: 'likely_eligible_check', label: '需自查', count: counts.likely, accent: 'amber' },
-                { value: 'needs_manual_review', label: '核原文', count: counts.manual },
-                { value: 'excluded', label: '偏低/不符', count: counts.excluded, accent: 'rose' },
-              ]}
-            />
+            {profileConfigured ? (
+              <SegmentedControl
+                size="xs"
+                value={eligFilter}
+                onChange={(v) => {
+                  setEligFilter(v);
+                  setVisibleLimit(120);
+                }}
+                options={[
+                  { value: 'all', label: '全部', count: counts.total },
+                  { value: 'confirmed_eligible', label: '高度匹配', count: counts.confirmed, accent: 'emerald' },
+                  { value: 'likely_eligible_check', label: '需自查', count: counts.likely, accent: 'amber' },
+                  { value: 'needs_manual_review', label: '核原文', count: counts.manual },
+                  { value: 'excluded', label: '偏低/不符', count: counts.excluded, accent: 'rose' },
+                ]}
+              />
+            ) : (
+              <span className="text-[12px] text-[#5B677A] bg-[#F3F5F8] px-2.5 py-1 rounded-lg tabular-nums">
+                未填个人条件，展示全部 {counts.total} 个原始岗位
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5">

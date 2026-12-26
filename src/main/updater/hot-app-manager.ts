@@ -6,6 +6,7 @@ import zlib from 'node:zlib';
 import {
   STRICT_SEMVER_RE,
   STRICT_SHA256_RE,
+  TRUSTED_UPDATE_PUBLIC_KEYS,
   sha256Hex,
 } from '../../shared/update-crypto';
 import { compareDotVersions } from '../rules-manager';
@@ -75,6 +76,8 @@ export interface HotAppState {
   badVersions: string[];
   trustedAppSequence: number;
   trustedRulesSequence: number;
+  /** 各已暂存热更版本的 patch-meta.json 摘要钉扎，防本机改写 patch-meta.json 绕过校验 */
+  patchMetaHashes?: Record<string, string>;
   lastError: string | null;
   updatedAt: string;
 }
@@ -127,6 +130,7 @@ function defaultState(compat = RUNTIME_COMPAT_VERSION): HotAppState {
     badVersions: [],
     trustedAppSequence: 0,
     trustedRulesSequence: 0,
+    patchMetaHashes: {},
     lastError: null,
     updatedAt: new Date().toISOString(),
   };
@@ -178,7 +182,8 @@ export function buildHotPatchBuffer(
 
   for (const g of groups) {
     const relList = collectFilesRecursive(g.dir, g.prefix, true, (rel) => {
-      // 壳入口 index.js 永远由 app.asar 底座执行，无需塞入热更包
+      // 壳入口 index.js 永远由 app.asar 底座锁定；update-crypto.js 保留打包以兼容既有 runtimeCompat=2 底座，
+      // 但在新底座运行时通过 Module._resolveFilename 强制重定向到底座受信任副本，彻底阻断信任根篡改
       return rel === 'dist-electron/main/index.js';
     });
     for (const rel of relList) {
@@ -245,17 +250,56 @@ export function installShellNodeModulePathHook(shellAppPath: string, hotRootDir:
 
   const modInternal = Module as unknown as {
     _nodeModulePaths?: (from: string) => string[];
+    _resolveFilename?: (
+      request: string,
+      parent: NodeModule | undefined,
+      isMain: boolean,
+      options?: unknown
+    ) => string;
   };
+  const normalizedHotRoot = path.resolve(hotRootDir).toLowerCase();
+  const normalizedHotPrefix = normalizedHotRoot.endsWith(path.sep)
+    ? normalizedHotRoot
+    : normalizedHotRoot + path.sep;
+  const shellUpdateCryptoPath = path.join(shellAppPath, 'dist-electron', 'shared', 'update-crypto.js');
+
   const origNodeModulePaths = modInternal._nodeModulePaths;
   if (typeof origNodeModulePaths === 'function') {
-    const normalizedHotRoot = path.resolve(hotRootDir).toLowerCase();
     modInternal._nodeModulePaths = function patchedNodeModulePaths(from: string): string[] {
       const list = origNodeModulePaths.call(this, from);
       const resolved = path.resolve(from).toLowerCase();
-      if (resolved.startsWith(normalizedHotRoot) && !list.includes(shellNodeModules)) {
+      if (
+        (resolved === normalizedHotRoot || resolved.startsWith(normalizedHotPrefix)) &&
+        !list.includes(shellNodeModules)
+      ) {
         return [...list, shellNodeModules];
       }
       return list;
+    };
+  }
+
+  // R1-A1：强制把热更目录内所有对 update-crypto 的 require 重定向到底座 app.asar 的不可变信任根
+  const origResolveFilename = modInternal._resolveFilename;
+  if (typeof origResolveFilename === 'function') {
+    modInternal._resolveFilename = function patchedResolveFilename(
+      request: string,
+      parent: NodeModule | undefined,
+      isMain: boolean,
+      options?: unknown
+    ): string {
+      const parentFile = parent?.filename ? path.resolve(parent.filename).toLowerCase() : '';
+      const fromHotDir =
+        parentFile.length > 0 &&
+        (parentFile === normalizedHotRoot || parentFile.startsWith(normalizedHotPrefix));
+      if (
+        fromHotDir &&
+        typeof request === 'string' &&
+        /(?:^|[\\/])update-crypto(?:\.js)?$/i.test(request) &&
+        fs.existsSync(shellUpdateCryptoPath)
+      ) {
+        return shellUpdateCryptoPath;
+      }
+      return origResolveFilename.call(this, request, parent, isMain, options);
     };
   }
 }
@@ -266,12 +310,15 @@ export class HotAppManager {
   readonly statePath: string;
   private confirmedBootIds = new Set<string>();
   private failedBootIds = new Set<string>();
+  private readonly trustedPublicKeys: Readonly<Record<string, string>>;
 
   constructor(
     private readonly userDataDir: string,
     readonly builtinAppVersion: string,
-    readonly runtimeCompat = RUNTIME_COMPAT_VERSION
+    readonly runtimeCompat = RUNTIME_COMPAT_VERSION,
+    trustedPublicKeys: Readonly<Record<string, string>> = TRUSTED_UPDATE_PUBLIC_KEYS
   ) {
+    this.trustedPublicKeys = trustedPublicKeys;
     this.rootDir = path.join(userDataDir, 'hot-app');
     this.versionsDir = path.join(this.rootDir, 'versions');
     this.statePath = path.join(this.rootDir, 'state.json');
@@ -340,6 +387,14 @@ export class HotAppManager {
           typeof raw.trustedRulesSequence === 'number' && Number.isInteger(raw.trustedRulesSequence) && raw.trustedRulesSequence >= 0
             ? raw.trustedRulesSequence
             : 0,
+        patchMetaHashes:
+          raw.patchMetaHashes && typeof raw.patchMetaHashes === 'object' && !Array.isArray(raw.patchMetaHashes)
+            ? Object.fromEntries(
+                Object.entries(raw.patchMetaHashes).filter(
+                  ([k, v]) => STRICT_SEMVER_RE.test(k) && typeof v === 'string' && STRICT_SHA256_RE.test(v)
+                )
+              )
+            : {},
         lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
       };
@@ -351,7 +406,7 @@ export class HotAppManager {
   private writeState(state: HotAppState): void {
     fs.mkdirSync(this.rootDir, { recursive: true });
     state.updatedAt = new Date().toISOString();
-    const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}`;
     const fd = fs.openSync(tmp, 'w');
     try {
       fs.writeSync(fd, JSON.stringify(state, null, 2), 0, 'utf-8');
@@ -359,7 +414,26 @@ export class HotAppManager {
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, this.statePath);
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmp, this.statePath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code || '';
+        const isTransient = code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
+        if (!isTransient || attempt === maxAttempts) {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+        const sab = new SharedArrayBuffer(4);
+        Atomics.wait(new Int32Array(sab), 0, 0, 40 * attempt);
+      }
+    }
   }
 
   getTrustedAppSequence(): number {
@@ -404,7 +478,7 @@ export class HotAppManager {
   }
 
   /**
-   * B02：启动校验热更目录，不仅核对入口文件存在，还强制校验所有已认证入口文件 SHA-256 防止落盘后篡改
+   * B02：启动校验热更目录——核验 keyId 吊销状态、patch-meta.json 钉扎摘要及全部已落盘文件 SHA-256（含渲染器与更新器）
    */
   isVersionDirValid(version: string): boolean {
     if (!STRICT_SEMVER_RE.test(version)) return false;
@@ -417,21 +491,47 @@ export class HotAppManager {
     const metaPath = path.join(dir, 'patch-meta.json');
     if (!fs.existsSync(metaPath)) return false;
     try {
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as Partial<HotAppPatchMeta>;
+      const rawMeta = fs.readFileSync(metaPath, 'utf-8');
+      const state = this.readState();
+      const pinnedMetaHash = state.patchMetaHashes?.[version];
+      if (state.patchMetaHashes && (!pinnedMetaHash || sha256Hex(rawMeta).toLowerCase() !== pinnedMetaHash.toLowerCase())) {
+        return false;
+      }
+      const meta = JSON.parse(rawMeta) as Partial<HotAppPatchMeta>;
       if (meta.version !== version) return false;
       if (meta.runtimeCompat !== this.runtimeCompat) return false;
+      if (meta.keyId && !this.trustedPublicKeys[meta.keyId]) return false;
       if (!meta.sha256 || !STRICT_SHA256_RE.test(meta.sha256)) return false;
       if (!meta.fileHashes || typeof meta.fileHashes !== 'object') return false;
 
+      // 必须包含全部关键入口文件
       for (const reqFile of REQUIRED_PATCH_FILES) {
-        const expectedHash = meta.fileHashes[reqFile];
+        if (!meta.fileHashes[reqFile] || !STRICT_SHA256_RE.test(meta.fileHashes[reqFile])) {
+          return false;
+        }
+      }
+      // 逐一校验所有已记录文件的 SHA-256（覆盖全部渲染器 JS/CSS、主进程/预加载模块与规则库）
+      const trackedSet = new Set<string>(['patch-meta.json']);
+      for (const [relFile, expectedHash] of Object.entries(meta.fileHashes)) {
+        if (!isSafeArchiveRelPath(relFile)) return false;
+        if (relFile === 'dist-electron/main/index.js') {
+          return false;
+        }
         if (!expectedHash || !STRICT_SHA256_RE.test(expectedHash)) {
           return false;
         }
-        const abs = assertPathInsideRoot(dir, path.join(dir, ...reqFile.split('/')));
+        const abs = assertPathInsideRoot(dir, path.join(dir, ...relFile.split('/')));
         if (!fs.existsSync(abs)) return false;
         const actualHash = sha256Hex(fs.readFileSync(abs));
         if (actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+          return false;
+        }
+        trackedSet.add(relFile.toLowerCase());
+      }
+      // R1-A5：全量扫描磁盘目录，拦截任何未登记在 fileHashes 中的游离/投毒文件
+      const diskFiles = collectFilesRecursive(dir, '', true);
+      for (const diskRel of diskFiles) {
+        if (!trackedSet.has(diskRel.toLowerCase())) {
           return false;
         }
       }
@@ -509,14 +609,18 @@ export class HotAppManager {
     const fileHashes: Record<string, string> = {};
     let totalExtractedBytes = 0;
 
+    if (trustMeta?.keyId && !this.trustedPublicKeys[trustMeta.keyId]) {
+      throw new Error(`轻量更新包签名公钥已吊销或不受信任：${trustMeta.keyId}`);
+    }
+    let metaJson = '';
     try {
       for (const [relPath, entry] of entries) {
         if (!isSafeArchiveRelPath(relPath)) {
           throw new Error(`轻量更新包包含非法路径或保留名：${relPath}`);
         }
-        // 禁止热补丁覆盖底座壳或底座验签模块
+        // 禁止热补丁覆盖底座壳入口 index.js（update-crypto.js 保留兼容 runtimeCompat=2，运行时由 _resolveFilename 强绑底座副本）
         if (relPath === 'dist-electron/main/index.js') {
-          throw new Error('安全策略拒绝热补丁包含底座启动器');
+          throw new Error(`安全策略拒绝热补丁包含底座受保护模块：${relPath}`);
         }
         const lower = relPath.toLowerCase();
         if (seenLowerPaths.has(lower)) {
@@ -539,9 +643,8 @@ export class HotAppManager {
 
         fs.mkdirSync(path.dirname(outAbs), { recursive: true });
         fs.writeFileSync(outAbs, contentBuf);
-        if (REQUIRED_PATCH_FILES.includes(relPath) || relPath.endsWith('.js')) {
-          fileHashes[relPath] = sha256Hex(contentBuf);
-        }
+        // 登记全部解包文件的 SHA-256，供每次启动全量完整性复核
+        fileHashes[relPath] = sha256Hex(contentBuf);
       }
 
       const meta: HotAppPatchMeta = {
@@ -554,7 +657,8 @@ export class HotAppManager {
         keyId: trustMeta?.keyId,
         fileHashes,
       };
-      fs.writeFileSync(path.join(tmpDir, 'patch-meta.json'), JSON.stringify(meta, null, 2), 'utf-8');
+      metaJson = JSON.stringify(meta, null, 2);
+      fs.writeFileSync(path.join(tmpDir, 'patch-meta.json'), metaJson, 'utf-8');
 
       if (fs.existsSync(finalDir)) {
         fs.rmSync(finalDir, { recursive: true, force: true });
@@ -572,6 +676,10 @@ export class HotAppManager {
     const state = this.readState();
     state.pendingVersion = archive.version;
     state.bootPhase = 'staged';
+    state.patchMetaHashes = {
+      ...(state.patchMetaHashes || {}),
+      [archive.version]: sha256Hex(metaJson),
+    };
     if (trustMeta?.sequence && trustMeta.sequence > state.trustedAppSequence) {
       state.trustedAppSequence = trustMeta.sequence;
     }
@@ -819,19 +927,23 @@ export class HotAppManager {
     state.activeBootId = nextBootId;
 
     const canRelaunch = state.consecutiveRelaunches <= MAX_CONSECUTIVE_RELAUNCHES;
-    const candidates = [state.lastGoodVersion, state.previousGoodVersion].filter((v) => v !== failedVersion);
-    for (const c of candidates) {
-      if (this.isHotVersionEligible(c, state.badVersions)) {
-        state.activeVersion = c;
-        state.bootPhase = canRelaunch ? 'rollback' : 'safe_mode';
-        this.writeState(state);
-        return {
-          target: this.buildTargetFromVersion(c, false, nextBootId, state.bootPhase),
-          shouldRelaunch: canRelaunch,
-        };
+    // 超过连续重启熔断上限时，绝不再返回任何热更代码，强制退回内置底座 safe_mode
+    if (canRelaunch) {
+      const candidates = [state.lastGoodVersion, state.previousGoodVersion].filter((v) => v !== failedVersion);
+      for (const c of candidates) {
+        if (this.isHotVersionEligible(c, state.badVersions)) {
+          state.activeVersion = c;
+          state.bootPhase = 'rollback';
+          this.writeState(state);
+          return {
+            target: this.buildTargetFromVersion(c, false, nextBootId, 'rollback'),
+            shouldRelaunch: true,
+          };
+        }
       }
     }
 
+    state.activeVersion = null;
     state.bootPhase = canRelaunch ? 'rollback' : 'safe_mode';
     this.writeState(state);
     return {
@@ -844,6 +956,33 @@ export class HotAppManager {
       ),
       shouldRelaunch: canRelaunch,
     };
+  }
+
+  /**
+   * 同步双回退仍失败时直接进入底座安全恢复模式，持久化拉黑失败版本并同步 activeBootId
+   */
+  enterSafeMode(
+    failedVersion: string | null,
+    shellAppPath: string,
+    builtinRulesPath: string,
+    reason?: string
+  ): HotAppBootTarget {
+    const state = this.readState();
+    if (failedVersion && STRICT_SEMVER_RE.test(failedVersion) && !state.badVersions.includes(failedVersion)) {
+      state.badVersions.push(failedVersion);
+    }
+    if (failedVersion && state.lastGoodVersion === failedVersion) state.lastGoodVersion = null;
+    if (failedVersion && state.previousGoodVersion === failedVersion) state.previousGoodVersion = null;
+    state.activeVersion = null;
+    state.pendingVersion = null;
+    state.trialVersion = null;
+    state.trialAttempts = 0;
+    state.bootPhase = 'safe_mode';
+    state.lastError = reason ? reason.slice(0, 500) : '回退版本启动失败，已进入安全恢复模式';
+    const safeBootId = `boot-safe-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    state.activeBootId = safeBootId;
+    this.writeState(state);
+    return this.buildBuiltinTarget(shellAppPath, builtinRulesPath, safeBootId, 'safe_mode', state.lastError);
   }
 
   /**

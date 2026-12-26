@@ -302,7 +302,7 @@ const COUNTY_RAW = [
   ['德州', '庆云县', 'http://www.qingyun.gov.cn/', 'auto'],
   ['德州', '临邑县', 'http://www.linyixian.gov.cn/', 'auto'],
   ['德州', '齐河县', 'http://www.qihe.gov.cn/', 'auto'],
-  ['德州', '平原县', 'http://www.pingyuan.gov.cn/', 'auto'],
+  ['德州', '平原县', 'http://www.zgpingyuan.gov.cn/', 'auto'],
   ['德州', '夏津县', 'http://www.xiajin.gov.cn/', 'auto'],
   ['德州', '武城县', 'http://www.wucheng.gov.cn/', 'auto'],
   ['德州', '乐陵市', 'http://www.laoling.gov.cn/', 'auto'],
@@ -331,7 +331,7 @@ const COUNTY_RAW = [
   ['菏泽', '单县', 'http://www.shanxian.gov.cn/', 'auto'],
   ['菏泽', '成武县', 'http://www.chengwu.gov.cn/', 'auto'],
   ['菏泽', '巨野县', 'http://www.juye.gov.cn/', 'auto'],
-  ['菏泽', '郓城县', 'http://www.yuncheng.gov.cn/', 'auto'],
+  ['菏泽', '郓城县', 'http://www.cnyc.gov.cn/', 'auto'],
   ['菏泽', '鄄城县', 'http://www.juancheng.gov.cn/', 'auto'],
   ['菏泽', '东明县', 'http://www.dongming.gov.cn/', 'auto'],
 ];
@@ -441,7 +441,7 @@ const HOSPITAL_RAW = [
   ['泰安', '泰安市中心医院', 'https://www.taishanhospital.com/', 'auto'],
   ['威海', '威海市立医院', 'https://www.whslyy.com.cn/', 'auto'],
   ['日照', '日照市人民医院', 'https://www.rzph.com/', 'auto'],
-  ['临沂', '临沂市人民医院', 'https://www.lyhospital.com/', 'auto'],
+  ['临沂', '临沂市人民医院', 'https://www.ly120.cn/', 'auto'],
   ['德州', '德州市人民医院（山大齐鲁德州医院）', 'https://www.dzrmyy.com/', 'auto'],
   ['聊城', '聊城市人民医院', 'https://www.lchospital.cn/', 'auto'],
   ['滨州', '滨州医学院附属医院', 'https://www.byfy.cn/', 'auto'],
@@ -632,6 +632,21 @@ const bundle = {
 const outDir = path.join(ROOT, 'resources');
 fs.mkdirSync(outDir, { recursive: true });
 const outFile = path.join(outDir, 'rules-bundle.json');
+const forceOverwrite = process.argv.includes('--force');
+if (fs.existsSync(outFile) && !forceOverwrite) {
+  try {
+    const existing = JSON.parse(fs.readFileSync(outFile, 'utf-8'));
+    if (existing?.version && existing.version !== bundle.version) {
+      console.error(
+        `[build-rules-bundle] 拒绝覆盖更新版的规则库 (${existing.version} > 模板 ${bundle.version})。` +
+          `\n本脚本仅用于初始化历史模板，请直接维护 resources/rules-bundle.json，或传 --force 强制覆盖。`
+      );
+      process.exit(1);
+    }
+  } catch {
+    // fall through if corrupt
+  }
+}
 fs.writeFileSync(outFile, JSON.stringify(bundle, null, 2), 'utf-8');
 
 const byLayer = {};

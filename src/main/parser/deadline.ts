@@ -267,14 +267,15 @@ export function extractRegistrationDeadline(
     if (BLACKLIST_CONTEXT_RE.test(seg) && !ENROLL_ANCHOR_RE.test(seg)) return null;
     const isRollingHere = ROLLING_RE.test(seg) || hasRollingText;
 
-    // 模式 1：明确起止区间
+    // 模式 1：明确起止区间（同样支持跨年 11~12 月发文 → 次年 1~2 月开报）
     const mRange = seg.match(RANGE_RE);
     if (mRange) {
-      const startPt = parseDatePoint(mRange[1], pubYear, null, false);
-      if (startPt) {
+      const parsedStart = parseDatePoint(mRange[1], pubYear, null, false);
+      if (parsedStart) {
+        const startPt = applyCrossYearIfNeeded(parsedStart, mRange[1]);
         let endPt = parseDatePoint(mRange[2], startPt.year, startPt.month, true);
         if (endPt) {
-          if (endPt.year === startPt.year && endPt.month < startPt.month && startPt.month >= 11 && endPt.month <= 2) {
+          if (endPt.year === startPt.year && endPt.month < startPt.month && startPt.month >= 10 && endPt.month <= 3) {
             endPt = { ...endPt, year: startPt.year + 1 };
           }
           const regStartAt = toIsoLocal(startPt);

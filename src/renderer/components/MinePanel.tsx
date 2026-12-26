@@ -54,7 +54,8 @@ export const MinePanel: React.FC<Props> = ({
     { label: '当前年龄', value: age !== null ? `约 ${age} 周岁` : '未填写' },
   ];
 
-  const matchedTotal = (globalFitStats?.confirmedCount || 0) + (globalFitStats?.likelyCheckCount || 0);
+  const confirmedCount = globalFitStats?.confirmedCount || 0;
+  const likelyCheckCount = globalFitStats?.likelyCheckCount || 0;
   const pendingCount = globalFitStats?.pendingCount || 0;
   const filteredTotal = globalFitStats?.filteredTotalCount || 0;
 
@@ -130,19 +131,26 @@ export const MinePanel: React.FC<Props> = ({
                     {active ? `已滤除 ${filteredTotal} 条不符` : '保存条件后生效'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-2 pt-0.5">
-                  <div className="rounded-md bg-white border border-emerald-200/70 px-2.5 py-1.5">
-                    <div className="text-[11px] text-[#5B677A]">明确可报</div>
-                    <div className="text-[17px] font-semibold text-emerald-700 tabular-nums mt-0.5">
-                      {active ? matchedTotal : '-'}
-                      {active && <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">条</span>}
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  <div className="rounded-md bg-white border border-emerald-200/70 px-2 py-1.5">
+                    <div className="text-[11px] text-[#5B677A]">高度匹配</div>
+                    <div className="text-[16px] font-semibold text-emerald-700 tabular-nums mt-0.5">
+                      {active ? confirmedCount : '-'}
+                      {active && <span className="text-[10.5px] font-normal text-[#5B677A] ml-0.5">条</span>}
                     </div>
                   </div>
-                  <div className="rounded-md bg-white border border-amber-200/70 px-2.5 py-1.5">
+                  <div className="rounded-md bg-white border border-sky-200/70 px-2 py-1.5">
+                    <div className="text-[11px] text-[#5B677A]">需自查</div>
+                    <div className="text-[16px] font-semibold text-[#1D4ED8] tabular-nums mt-0.5">
+                      {active ? likelyCheckCount : '-'}
+                      {active && <span className="text-[10.5px] font-normal text-[#5B677A] ml-0.5">条</span>}
+                    </div>
+                  </div>
+                  <div className="rounded-md bg-white border border-amber-200/70 px-2 py-1.5">
                     <div className="text-[11px] text-[#5B677A]">待核原文</div>
-                    <div className="text-[17px] font-semibold text-amber-700 tabular-nums mt-0.5">
+                    <div className="text-[16px] font-semibold text-amber-700 tabular-nums mt-0.5">
                       {active ? pendingCount : '-'}
-                      {active && <span className="text-[11px] font-normal text-[#5B677A] ml-0.5">条</span>}
+                      {active && <span className="text-[10.5px] font-normal text-[#5B677A] ml-0.5">条</span>}
                     </div>
                   </div>
                 </div>

@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  IpcMainInvokeEvent,
   Menu,
   nativeImage,
   net,
@@ -32,7 +35,9 @@ import {
   SourceConfig,
   UiPreferences,
 } from '../shared/types';
+import { formatDateYmd } from '../shared/constants';
 import { evaluateAnnouncementFit, hasConfiguredProfile } from '../shared/matcher';
+import { TRUSTED_UPDATE_PUBLIC_KEYS, verifySignedManifest } from '../shared/update-crypto';
 import { CrawlEngine } from './crawler/engine';
 import {
   BinaryFetchResponse,
@@ -81,6 +86,8 @@ export interface RuntimeLaunchContext {
   isLiveCrawlTest: boolean;
   isStressTest: boolean;
   hotAppManager: HotAppManager;
+  trustedUpdatePublicKeys?: Record<string, string>;
+  verifySignedManifestBase?: typeof verifySignedManifest;
   confirmBootHealthy: (receivedBootId?: string) => boolean;
   markNormalShutdown: () => void;
   reportAsyncBootFailureAndRollback: (reason: string) => boolean;
@@ -97,12 +104,11 @@ function createElectronSecretCrypto(): SecretCryptoAdapter {
     },
     encrypt(plain: string): string {
       if (!plain) return '';
-      try {
-        if (safeStorage.isEncryptionAvailable()) {
-          return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
-        }
-      } catch {
-        // fallback below
+      if (safeStorage.isEncryptionAvailable()) {
+        return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+      }
+      if (process.platform === 'win32') {
+        throw new Error('Windows 系统安全加密服务（DPAPI）当前不可用，拒绝以明文方式保存敏感密钥');
       }
       return `b64:${Buffer.from(plain, 'utf-8').toString('base64')}`;
     },
@@ -113,6 +119,8 @@ function createElectronSecretCrypto(): SecretCryptoAdapter {
           if (safeStorage.isEncryptionAvailable()) {
             return safeStorage.decryptString(Buffer.from(encoded.slice(6), 'base64'));
           }
+          // OS 加密能力暂时不可用时严禁把 dpapi: 密文当明文透传出去
+          return '';
         } catch {
           return '';
         }
@@ -158,6 +166,8 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   let isQuitting = false;
   let shutdownPromise: Promise<void> | null = null;
   let bootConfirmed = false;
+  let rollbackInFlight = false;
+  let pendingInitialMaximize = false;
   let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let db!: RadarDatabase;
@@ -185,13 +195,16 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return;
     }
     await new Promise<void>((resolve) => spaWaitQueue.push(resolve));
-    spaInFlight += 1;
   }
 
   function releaseSpaSlot(): void {
-    spaInFlight = Math.max(0, spaInFlight - 1);
+    // 若有等待者直接交接槽位而不先递减，彻底消灭微任务窗口导致的并发超限竞态
     const next = spaWaitQueue.shift();
-    if (next) next();
+    if (next) {
+      next();
+      return;
+    }
+    spaInFlight = Math.max(0, spaInFlight - 1);
   }
 
   function clearAllTimers(): void {
@@ -266,10 +279,14 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   function restoreAndFocusMainWindow(): void {
     if (isQuitting) return;
     if (!mainWindow || mainWindow.isDestroyed()) {
-      void createMainWindow();
+      void createMainWindow(false);
       return;
     }
     if (!mainWindow.isVisible()) mainWindow.show();
+    if (pendingInitialMaximize) {
+      pendingInitialMaximize = false;
+      if (!mainWindow.isMaximized()) mainWindow.maximize();
+    }
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   }
@@ -354,7 +371,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
    * 注册硬化后的 Electron 网络回退与隐身 SPA 渲染器（零 unhandledRejection、并发<=2、SSRF/权限隔离）
    */
   function setupElectronCrawlerHooks(): void {
-    const netFallback = (url: string, timeoutMs: number): Promise<FetchResponse> => {
+    const MAX_ELECTRON_REDIRECTS = 5;
+    let spaWebRequestHooked = false;
+
+    const netFallback = (url: string, timeoutMs: number, redirectDepth = 0): Promise<FetchResponse> => {
       const t0 = Date.now();
       return new Promise<FetchResponse>((resolve, reject) => {
         try {
@@ -364,7 +384,6 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           return;
         }
         let settled = false;
-        let finalUrl = url;
         const done = (fn: () => void) => {
           if (settled) return;
           settled = true;
@@ -374,7 +393,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
         let req: Electron.ClientRequest;
         try {
-          req = net.request({ method: 'GET', url, redirect: 'follow' });
+          req = net.request({ method: 'GET', url, redirect: 'manual' });
         } catch (e) {
           reject(e);
           return;
@@ -395,19 +414,37 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         );
         req.setHeader('Accept-Language', 'zh-CN,zh;q=0.9');
 
-        req.on('redirect', (_statusCode, _method, redirectUrl) => {
-          if (redirectUrl) {
-            if (!parseSafeExternalUrl(redirectUrl)) {
-              try {
-                req.abort();
-              } catch {
-                // ignore
-              }
-              done(() => reject(new Error('阻止不安全的重定向目标')));
-              return;
-            }
-            finalUrl = redirectUrl;
+        const followNextHop = (rawTarget: string) => {
+          if (redirectDepth >= MAX_ELECTRON_REDIRECTS) {
+            done(() => reject(new Error('重定向次数过多')));
+            return;
           }
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(rawTarget, url).toString();
+            assertPublicHttpUrl(nextUrl, false);
+          } catch (e) {
+            try {
+              req.abort();
+            } catch {
+              // ignore
+            }
+            done(() => reject(e instanceof Error ? e : new Error('阻止不安全的重定向目标')));
+            return;
+          }
+          const remainingMs = Math.max(1500, timeoutMs - (Date.now() - t0));
+          done(() => {
+            try {
+              req.abort();
+            } catch {
+              // ignore
+            }
+            netFallback(nextUrl, remainingMs, redirectDepth + 1).then(resolve, reject);
+          });
+        };
+
+        req.on('redirect', (_statusCode, _method, redirectUrl) => {
+          if (redirectUrl) followNextHop(redirectUrl);
         });
 
         req.on('response', (response) => {
@@ -421,12 +458,37 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
             // ignore malformed headers
           }
 
+          if (status >= 300 && status < 400 && headers.location) {
+            response.on('data', () => {});
+            followNextHop(headers.location);
+            return;
+          }
+
           const chunks: Buffer[] = [];
           let totalBytes = 0;
           const MAX_BYTES = 2 * 1024 * 1024;
           response.on('data', (chunk: Buffer) => {
             totalBytes += chunk.length;
-            if (totalBytes <= MAX_BYTES) chunks.push(chunk);
+            if (totalBytes > MAX_BYTES) {
+              try {
+                req.abort();
+              } catch {
+                // ignore
+              }
+              const buf = Buffer.concat(chunks);
+              const body = decodeBodyBuffer(buf, headers['content-type'] || '', 'auto');
+              done(() =>
+                resolve({
+                  status,
+                  finalUrl: url,
+                  body,
+                  headers,
+                  latencyMs: Date.now() - t0,
+                })
+              );
+              return;
+            }
+            chunks.push(chunk);
           });
           response.on('end', () => {
             const buf = Buffer.concat(chunks);
@@ -434,7 +496,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
             done(() =>
               resolve({
                 status,
-                finalUrl,
+                finalUrl: url,
                 body,
                 headers,
                 latencyMs: Date.now() - t0,
@@ -453,7 +515,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       });
     };
 
-    // 单 Promise 严格封装的隐身 SPA 渲染器：彻底消灭 SPA 渲染超时 unhandledRejection（P1-1 / P1-4）
+    // 单 Promise 严格封装的隐身 SPA 渲染器：彻底消灭 SPA 渲染超时 unhandledRejection（P1-1 / P1-4）并拦截全部子资源 SSRF
     const spaRenderer = async (
       url: string,
       timeoutMs: number,
@@ -465,6 +527,17 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       const t0 = Date.now();
       const spaSession = session.fromPartition('ephemeral-spa', { cache: false });
       spaSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+      if (!spaWebRequestHooked) {
+        spaWebRequestHooked = true;
+        spaSession.webRequest.onBeforeRequest((details, cb) => {
+          const reqUrl = details.url || '';
+          if (reqUrl === 'about:blank' || reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+            cb({ cancel: false });
+            return;
+          }
+          cb({ cancel: !parseSafeExternalUrl(reqUrl) });
+        });
+      }
 
       const win = new BrowserWindow({
         show: false,
@@ -489,8 +562,18 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         targetHost = '';
       }
 
+      const blockedByPolicyRef = { blocked: false, reason: '' };
       win.webContents.on('will-navigate', (ev, navUrl) => {
         if (!parseSafeExternalUrl(navUrl)) {
+          blockedByPolicyRef.blocked = true;
+          blockedByPolicyRef.reason = `安全策略拦截不安全导航: ${navUrl.slice(0, 80)}`;
+          ev.preventDefault();
+        }
+      });
+      win.webContents.on('will-redirect', (ev, navUrl) => {
+        if (!parseSafeExternalUrl(navUrl)) {
+          blockedByPolicyRef.blocked = true;
+          blockedByPolicyRef.reason = `安全策略拦截不安全重定向: ${navUrl.slice(0, 80)}`;
           ev.preventDefault();
         }
       });
@@ -514,11 +597,26 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           let settlePoll: NodeJS.Timeout | null = null;
+          const onDidFailLoad = (_e: Electron.Event, code: number, desc: string, _val: string, isMainFrame: boolean) => {
+            if (!isMainFrame) return;
+            if (code === -3) {
+              if (blockedByPolicyRef.blocked) {
+                finish(new Error(blockedByPolicyRef.reason || '安全策略拦截重定向'));
+              }
+              return;
+            }
+            finish(new Error(`SPA 加载失败 (${code}): ${desc}`));
+          };
           const finish = (err?: Error) => {
             if (settled) return;
             settled = true;
             clearTimeout(hardTimer);
             if (settlePoll) clearTimeout(settlePoll);
+            try {
+              if (!win.isDestroyed()) win.webContents.removeListener('did-fail-load', onDidFailLoad);
+            } catch {
+              // ignore
+            }
             if (err) reject(err);
             else resolve();
           };
@@ -555,10 +653,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
             settlePoll = setTimeout(pollDom, 450);
           });
 
-          win.webContents.once('did-fail-load', (_e, code, desc, _val, isMainFrame) => {
-            if (!isMainFrame || code === -3) return; // 忽略子框架及主动中止 ERR_ABORTED
-            finish(new Error(`SPA 加载失败 (${code}): ${desc}`));
-          });
+          win.webContents.on('did-fail-load', onDidFailLoad);
 
           win.webContents.once('render-process-gone', (_e, details) => {
             finish(new Error(`SPA 渲染进程异常退出 (${details.reason})`));
@@ -566,7 +661,9 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
           win.loadURL(url).catch((e) => {
             const msg = e instanceof Error ? e.message : String(e);
-            if (!/ERR_ABORTED/i.test(msg)) {
+            if (blockedByPolicyRef.blocked) {
+              finish(new Error(blockedByPolicyRef.reason || '安全策略拦截重定向'));
+            } else if (!/ERR_ABORTED/i.test(msg)) {
               finish(new Error(`SPA 导航失败: ${msg}`));
             }
           });
@@ -598,7 +695,8 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       url: string,
       timeoutMs: number,
       maxBytes: number,
-      referer?: string
+      referer?: string,
+      redirectDepth = 0
     ): Promise<BinaryFetchResponse> => {
       const t0 = Date.now();
       return new Promise<BinaryFetchResponse>((resolve, reject) => {
@@ -609,7 +707,6 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           return;
         }
         let settled = false;
-        let finalUrl = url;
         const done = (fn: () => void) => {
           if (settled) return;
           settled = true;
@@ -618,7 +715,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         };
         let req: Electron.ClientRequest;
         try {
-          req = net.request({ method: 'GET', url, redirect: 'follow' });
+          req = net.request({ method: 'GET', url, redirect: 'manual' });
         } catch (e) {
           reject(e);
           return;
@@ -636,19 +733,38 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
         );
         if (referer) req.setHeader('Referer', referer);
-        req.on('redirect', (_s, _m, rUrl) => {
-          if (rUrl) {
-            if (!parseSafeExternalUrl(rUrl)) {
-              try {
-                req.abort();
-              } catch {
-                // ignore
-              }
-              done(() => reject(new Error('阻止不安全的附件重定向')));
-              return;
-            }
-            finalUrl = rUrl;
+
+        const followBinaryHop = (rawTarget: string) => {
+          if (redirectDepth >= MAX_ELECTRON_REDIRECTS) {
+            done(() => reject(new Error('附件重定向次数过多')));
+            return;
           }
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(rawTarget, url).toString();
+            assertPublicHttpUrl(nextUrl, false);
+          } catch (e) {
+            try {
+              req.abort();
+            } catch {
+              // ignore
+            }
+            done(() => reject(e instanceof Error ? e : new Error('阻止不安全的附件重定向')));
+            return;
+          }
+          const remainingMs = Math.max(1500, timeoutMs - (Date.now() - t0));
+          done(() => {
+            try {
+              req.abort();
+            } catch {
+              // ignore
+            }
+            binaryFallback(nextUrl, remainingMs, maxBytes, referer, redirectDepth + 1).then(resolve, reject);
+          });
+        };
+
+        req.on('redirect', (_s, _m, rUrl) => {
+          if (rUrl) followBinaryHop(rUrl);
         });
         req.on('response', (response) => {
           const status = response.statusCode || 0;
@@ -659,6 +775,11 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
             }
           } catch {
             // ignore
+          }
+          if (status >= 300 && status < 400 && headers.location) {
+            response.on('data', () => {});
+            followBinaryHop(headers.location);
+            return;
           }
           const chunks: Buffer[] = [];
           let total = 0;
@@ -679,7 +800,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
             done(() =>
               resolve({
                 status,
-                finalUrl,
+                finalUrl: url,
                 buffer: Buffer.concat(chunks),
                 headers,
                 latencyMs: Date.now() - t0,
@@ -834,8 +955,77 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     }
   }
 
+  function assertDbWritable(): void {
+    if (!db.isWritable()) {
+      throw new Error('数据库当前处于只读恢复模式，无法写入更改；请先恢复备份后再试');
+    }
+  }
+
+  function getTrustedDevServerUrl(): string | null {
+    if (app.isPackaged) return null;
+    const raw = process.env.VITE_DEV_SERVER_URL;
+    if (!raw) return null;
+    try {
+      const u = new URL(raw);
+      const h = u.hostname.toLowerCase();
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && (h === 'localhost' || h === '127.0.0.1' || h === '[::1]')) {
+        return u.toString();
+      }
+    } catch {
+      // ignore invalid dev URL
+    }
+    return null;
+  }
+
+  function isTrustedAppFrameUrl(rawUrl: string): boolean {
+    if (!rawUrl) return false;
+    const devUrl = getTrustedDevServerUrl();
+    if (devUrl) {
+      try {
+        return new URL(rawUrl).origin === new URL(devUrl).origin;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const expected = pathToFileURL(path.resolve(ctx.rendererIndexHtml)).href.toLowerCase();
+      const actual = new URL(rawUrl);
+      if (actual.protocol !== 'file:') return false;
+      const actualBase = `${actual.origin}${actual.pathname}`.toLowerCase();
+      const expectedParsed = new URL(expected);
+      const expectedBase = `${expectedParsed.origin}${expectedParsed.pathname}`.toLowerCase();
+      return actualBase === expectedBase;
+    } catch {
+      return false;
+    }
+  }
+
+  function assertTrustedIpcSender(event: IpcMainInvokeEvent): void {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new Error('主窗口不可用，已拒绝 IPC 调用');
+    }
+    if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('安全策略拒绝非主窗口主框架的 IPC 调用');
+    }
+    const frameUrl = event.senderFrame?.url || '';
+    if (!isTrustedAppFrameUrl(frameUrl)) {
+      logger.warn('ipc.untrusted_sender', frameUrl);
+      throw new Error('安全策略拒绝不受信任来源的 IPC 调用');
+    }
+  }
+
   function registerIpcHandlers(): void {
-    ipcMain.handle('app:get-meta', () => ({
+    const handleIpc = (
+      channel: string,
+      handler: (event: IpcMainInvokeEvent, ...args: any[]) => unknown
+    ): void => {
+      ipcMain.handle(channel, (event, ...args) => {
+        assertTrustedIpcSender(event);
+        return handler(event, ...args);
+      });
+    };
+
+    handleIpc('app:get-meta', () => ({
       bootId: ctx.bootId,
       bootPhase: ctx.bootPhase,
       isTrial: ctx.isTrial,
@@ -854,7 +1044,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     }));
 
     // Stage 2 渲染健康确认（P0-04：先严格核验 bootId 并确认热更管理器接受，再停止看门狗）
-    ipcMain.handle('app:confirm-rendered', (event, receivedBootId?: string) => {
+    handleIpc('app:confirm-rendered', (event, receivedBootId?: string) => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
       if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
         return false;
@@ -874,17 +1064,17 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return accepted;
     });
 
-    ipcMain.handle('app:quit-completely', async () => {
+    handleIpc('app:quit-completely', async () => {
       await gracefulShutdown();
       app.exit(0);
       return true;
     });
 
-    ipcMain.handle('announcements:query', (_, filter: AnnouncementFilter) => {
+    handleIpc('announcements:query', (_, filter: AnnouncementFilter) => {
       return db.queryAnnouncements({ ...filter, lightweight: filter.lightweight !== false });
     });
 
-    ipcMain.handle(
+    handleIpc(
       'announcements:get-detail',
       (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
         const trialPreset = resolveStrictTrialPreset(opts);
@@ -897,9 +1087,9 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle('announcements:stats', () => db.getStats(rulesManager.getSources()));
+    handleIpc('announcements:stats', () => db.getStats(rulesManager.getSources()));
 
-    ipcMain.handle(
+    handleIpc(
       'announcements:global-fit-stats',
       (_, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
         const trialPreset = resolveStrictTrialPreset(opts);
@@ -910,7 +1100,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle(
+    handleIpc(
       'announcements:update-state',
       async (
         _,
@@ -935,7 +1125,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle('announcements:mark-all-read', async (_, sessionMode?: SessionMode) => {
+    handleIpc('announcements:mark-all-read', async (_, sessionMode?: SessionMode) => {
       assertNotTrialWrite(sessionMode);
       if (!db.isWritable()) return { ok: false };
       const rev = db.markAllVisibleRead();
@@ -943,7 +1133,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return { ok: true };
     });
 
-    ipcMain.handle(
+    handleIpc(
       'announcements:export-excel',
       async (_, filter: AnnouncementFilter, onlyQualified = false, selectedIds?: string[]) => {
         const trialPreset = resolveStrictTrialPreset({
@@ -951,24 +1141,40 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           trialProfileId: filter.trialProfileId,
         });
         const activeProfile = trialPreset ? trialPreset.profile : db.getCandidateProfile();
+        const profileActive = hasConfiguredProfile(activeProfile);
 
-        let list = db.queryAnnouncements({ ...filter, lightweight: false }, activeProfile);
-        const effectiveFitMode = filter.fitMode ?? (onlyQualified ? 'qualified' : 'all');
+        let list;
         if (Array.isArray(selectedIds) && selectedIds.length > 0) {
-          const mapById = new Map(list.map((a) => [a.id, a]));
+          // 显式指定 ID 时直查单条（兼容已隐藏的收藏/跟踪公告，不再经过 tab='all' 被误过滤成 0 行）
           list = selectedIds
-            .map((id) => mapById.get(id))
+            .map((id) => {
+              const raw = db.getAnnouncementById(id);
+              if (!raw) return null;
+              const projected = trialPreset ? sanitizeAnnouncementForTrial(raw) : raw;
+              if (profileActive) {
+                const { positionResults: _omit, ...summary } = evaluateAnnouncementFit(projected, activeProfile);
+                projected.listMatchSummary = summary;
+              }
+              return projected;
+            })
             .filter((a): a is NonNullable<typeof a> => Boolean(a));
-        } else if (hasConfiguredProfile(activeProfile) && filter.tab !== 'saved' && effectiveFitMode !== 'all') {
-          list = list.filter((a) => {
-            const st = a.listMatchSummary?.eligibilityStatus;
-            const isOut = st === 'ineligible' || st === 'low_fit';
-            return effectiveFitMode === 'filtered' ? isOut : !isOut;
-          });
+        } else {
+          list = db.queryAnnouncements({ ...filter, lightweight: false }, activeProfile);
+          const effectiveFitMode = filter.fitMode ?? (onlyQualified ? 'qualified' : 'all');
+          if (profileActive && filter.tab !== 'saved' && effectiveFitMode !== 'all') {
+            list = list.filter((a) => {
+              const st = a.listMatchSummary?.eligibilityStatus;
+              const isOut = st === 'ineligible' || st === 'low_fit';
+              return effectiveFitMode === 'filtered' ? isOut : !isOut;
+            });
+          }
         }
+        const safeTrialLabel = trialPreset
+          ? trialPreset.label.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 32)
+          : '';
         const { canceled, filePath } = await dialog.showSaveDialog({
           title: '导出山东在报编制岗位表',
-          defaultPath: `齐鲁编制雷达-${trialPreset ? `试算-${trialPreset.label}-` : ''}${new Date().toISOString().slice(0, 10)}.xlsx`,
+          defaultPath: `齐鲁编制雷达-${safeTrialLabel ? `试算-${safeTrialLabel}-` : ''}${formatDateYmd()}.xlsx`,
           filters: [{ name: 'Excel 表格', extensions: ['xlsx'] }],
         });
         if (canceled || !filePath) return { canceled: true };
@@ -979,8 +1185,8 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     );
 
     // 报考进度状态机、单行岗位收藏与日历（H10）
-    ipcMain.handle('tracker:list', () => db.listApplicationTrackers());
-    ipcMain.handle(
+    handleIpc('tracker:list', () => db.listApplicationTrackers());
+    handleIpc(
       'tracker:upsert',
       async (
         _,
@@ -989,6 +1195,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         sessionMode?: SessionMode
       ) => {
         assertNotTrialWrite(sessionMode);
+        assertDbWritable();
         const { record, rev } = db.upsertApplicationTracker(announcementId, patch);
         await db.waitForPersisted(rev);
         sendToRenderer('data:updated', {});
@@ -996,65 +1203,70 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle('saved-positions:list', (_, announcementId?: string) =>
+    handleIpc('saved-positions:list', (_, announcementId?: string) =>
       db.listSavedPositions(announcementId)
     );
-    ipcMain.handle(
+    handleIpc(
       'saved-positions:toggle',
       async (_, announcementId: string, position: PositionRow, note?: string, sessionMode?: SessionMode) => {
         assertNotTrialWrite(sessionMode);
+        assertDbWritable();
         const res = db.toggleSavedPosition(announcementId, position, note || '');
         await db.waitForPersisted(res.rev);
         sendToRenderer('data:updated', {});
         return { saved: res.saved, record: res.record };
       }
     );
-    ipcMain.handle(
+    handleIpc(
       'saved-positions:update-note',
       async (_, savedPosId: string, note: string, sessionMode?: SessionMode) => {
         assertNotTrialWrite(sessionMode);
+        assertDbWritable();
         const rev = db.updateSavedPositionNote(savedPosId, note);
         await db.waitForPersisted(rev);
         return { ok: true };
       }
     );
 
-    ipcMain.handle('calendar:events', () => db.getCalendarEvents());
+    handleIpc('calendar:events', () => db.getCalendarEvents());
 
     // 本人档案 & 亲友临时试算画像（D4 / H09）
-    ipcMain.handle('profile:get', () => db.getCandidateProfile());
-    ipcMain.handle('profile:save', async (_, patch: Partial<CandidateProfile>) => {
+    handleIpc('profile:get', () => db.getCandidateProfile());
+    handleIpc('profile:save', async (_, patch: Partial<CandidateProfile>) => {
+      assertDbWritable();
       const saved = db.saveCandidateProfile(patch);
       await db.waitForPersisted();
       return saved;
     });
 
-    ipcMain.handle('trial-profiles:list', () => db.listTrialProfiles());
-    ipcMain.handle(
+    handleIpc('trial-profiles:list', () => db.listTrialProfiles());
+    handleIpc(
       'trial-profiles:save',
       async (_, preset: { id?: string; label: string; profile: CandidateProfile }) => {
+        assertDbWritable();
         const res = db.saveTrialProfile(preset);
         await db.waitForPersisted(res.rev);
         return { preset: res.preset, list: res.list };
       }
     );
-    ipcMain.handle('trial-profiles:delete', async (_, id: string) => {
+    handleIpc('trial-profiles:delete', async (_, id: string) => {
+      assertDbWritable();
       const res = db.deleteTrialProfile(id);
       await db.waitForPersisted(res.rev);
       return res.list;
     });
 
     // 后台岗位表自动拆解、本地免费 OCR 与 AI 复核
-    ipcMain.handle('enrich:start', async (_, limit?: number) => {
+    handleIpc('enrich:start', async (_, limit?: number) => {
       void crawler.enrichPendingAnnouncements({ limit: limit ?? 150 }).catch((err) => logger.error('enrich.run', err));
       return crawler.getEnrichProgress();
     });
-    ipcMain.handle('enrich:cancel', () => {
+    handleIpc('enrich:cancel', () => {
       crawler.cancelEnrich();
       return crawler.getEnrichProgress();
     });
-    ipcMain.handle('enrich:progress', () => crawler.getEnrichProgress());
-    ipcMain.handle(
+    handleIpc('enrich:progress', () => crawler.getEnrichProgress());
+    handleIpc(
       'enrich:single',
       async (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
         const trialPreset = resolveStrictTrialPreset(opts);
@@ -1064,10 +1276,10 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle('ocr:probe', async (_, forceReprobe = false) => {
+    handleIpc('ocr:probe', async (_, forceReprobe = false) => {
       return probeLocalOcrCapability(Boolean(forceReprobe));
     });
-    ipcMain.handle(
+    handleIpc(
       'ocr:run',
       async (_, announcementId: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
         const trialPreset = resolveStrictTrialPreset(opts);
@@ -1079,7 +1291,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle(
+    handleIpc(
       'ai:review-eligibility',
       async (_, id: string, opts?: { sessionMode?: SessionMode; trialProfileId?: string }) => {
         const trialPreset = resolveStrictTrialPreset(opts);
@@ -1090,7 +1302,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       }
     );
 
-    ipcMain.handle(
+    handleIpc(
       'ai:test-connection',
       async (_, params: { baseUrl?: string; apiKey?: string; model?: string }) => {
         const cur = db.getSettings();
@@ -1114,35 +1326,44 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     );
 
     // 采集任务
-    ipcMain.handle(
+    handleIpc(
       'crawl:start',
       async (_, opts: { mode: 'full' | 'fast' | 'single'; singleSourceId?: string; onlyCity?: string; ignoreBackoff?: boolean }) => {
         void crawler.run(opts).catch((err) => logger.error('crawl.run', err));
         return crawler.getProgress();
       }
     );
-    ipcMain.handle('crawl:cancel', () => {
+    handleIpc('crawl:run-single', async (_, sourceId: string) => {
+      return crawler.run({
+        mode: 'single',
+        singleSourceId: sourceId,
+        ignoreBackoff: true,
+        skipBackgroundEnrich: true,
+      });
+    });
+    handleIpc('crawl:cancel', () => {
       crawler.cancel();
       return crawler.getProgress();
     });
-    ipcMain.handle('crawl:progress', () => crawler.getProgress());
+    handleIpc('crawl:progress', () => crawler.getProgress());
 
     // 规则与站点健康
-    ipcMain.handle('rules:get-bundle', () => rulesManager.getBundle());
-    ipcMain.handle('rules:get-health', () => db.getAllSourceHealth());
+    handleIpc('rules:get-bundle', () => rulesManager.getBundle());
+    handleIpc('rules:get-health', () => db.getAllSourceHealth());
 
-    ipcMain.handle('rules:upsert-source', (_, src: SourceConfig) => {
+    handleIpc('rules:upsert-source', (_, src: SourceConfig) => {
       assertMaintainerEnabled();
       return rulesManager.upsertSource(src);
     });
 
-    ipcMain.handle('rules:delete-source', (_, sourceId: string) => {
+    handleIpc('rules:delete-source', (_, sourceId: string) => {
       assertMaintainerEnabled();
+      const b = rulesManager.deleteSource(sourceId);
       db.deleteSourceHealth(sourceId);
-      return rulesManager.deleteSource(sourceId);
+      return b;
     });
 
-    ipcMain.handle('rules:export-local', async () => {
+    handleIpc('rules:export-local', async () => {
       assertMaintainerEnabled();
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: '导出网址规则包（维护者本地备份）',
@@ -1156,7 +1377,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     });
 
     // B01/B03：移除任意本地路径读取，仅允许系统文件弹窗或维护者草稿 JSON
-    ipcMain.handle('rules:import-local', async (_, rawJson?: string) => {
+    handleIpc('rules:import-local', async (_, rawJson?: string) => {
       assertMaintainerEnabled();
       let payload = '';
       if (rawJson && rawJson.trim().startsWith('{')) {
@@ -1175,32 +1396,35 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     });
 
     // 设置与密钥（M01：永不返回明文密钥给渲染进程）
-    ipcMain.handle('settings:get', () => db.getSanitizedSettings());
-    ipcMain.handle('settings:save', async (_, patch: Partial<AppSettings>) => {
+    handleIpc('settings:get', () => db.getSanitizedSettings());
+    handleIpc('settings:save', async (_, patch: Partial<AppSettings>) => {
+      assertDbWritable();
       const saved = db.saveSettings(patch);
       rulesManager.setMaintainerMode(Boolean(saved.maintainerMode));
       await db.waitForPersisted();
       scheduleBackgroundTasks();
       return saved;
     });
-    ipcMain.handle(
+    handleIpc(
       'settings:update-secret',
       async (_, kind: 'aiApiKey' | 'githubPublishToken', plainValue: string) => {
+        assertDbWritable();
         const { sanitized, rev } = db.updateSecret(kind, plainValue);
         await db.waitForPersisted(rev);
         return sanitized;
       }
     );
-    ipcMain.handle('settings:save-ui-prefs', (_, patch: Partial<UiPreferences>) => {
+    handleIpc('settings:save-ui-prefs', (_, patch: Partial<UiPreferences>) => {
+      if (!db.isWritable()) return db.getSettings().uiPreferences || {};
       return db.saveUiPreferences(patch);
     });
 
     // 个人数据备份导出 / 导入与脱敏诊断包
-    ipcMain.handle('backup:export', async () => {
+    handleIpc('backup:export', async () => {
       const data = db.exportPersonalBackup();
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: '导出个人档案与报考记录备份',
-        defaultPath: `齐鲁编制雷达-个人备份-${new Date().toISOString().slice(0, 10)}.json`,
+        defaultPath: `齐鲁编制雷达-个人备份-${formatDateYmd()}.json`,
         filters: [{ name: '备份文件', extensions: ['json'] }],
       });
       if (canceled || !filePath) return { canceled: true };
@@ -1209,7 +1433,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       return { canceled: false, filePath };
     });
 
-    ipcMain.handle('backup:import', async () => {
+    handleIpc('backup:import', async () => {
       const { canceled, filePaths } = await dialog.showOpenDialog({
         title: '选择个人备份文件 (.json) 进行恢复',
         filters: [{ name: '备份文件', extensions: ['json'] }],
@@ -1219,11 +1443,12 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       const raw = JSON.parse(fs.readFileSync(filePaths[0], 'utf-8'));
       const res = db.importPersonalBackup(raw);
       await db.waitForPersisted(res.rev);
+      scheduleBackgroundTasks();
       sendToRenderer('data:updated', {});
       return { canceled: false, ...res };
     });
 
-    ipcMain.handle('diagnostics:export', async () => {
+    handleIpc('diagnostics:export', async () => {
       const stats = db.getStats(rulesManager.getSources());
       const ocrCap = await probeLocalOcrCapability(false);
       const diag = logger.buildSanitizedDiagnostics({
@@ -1244,7 +1469,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       });
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: '导出脱敏运行诊断报告（不含隐私与密钥）',
-        defaultPath: `齐鲁编制雷达-诊断报告-${new Date().toISOString().slice(0, 10)}.json`,
+        defaultPath: `齐鲁编制雷达-诊断报告-${formatDateYmd()}.json`,
         filters: [{ name: '诊断报告', extensions: ['json'] }],
       });
       if (canceled || !filePath) return { canceled: true };
@@ -1254,28 +1479,36 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     });
 
     // 三层验签热更新 IPC（B01：只接受版本号校验，从主进程已验签缓存读取 URL/SHA）
-    ipcMain.handle('updater:check-all', async () => {
+    handleIpc('updater:check-all', async () => {
       return checkUpdatesWithSilentPrestage(true);
     });
 
-    ipcMain.handle('updater:apply-rules', async (_, infoOrVersion?: RulesUpdateInfo | string) => {
+    handleIpc('updater:apply-rules', async (_, infoOrVersion?: RulesUpdateInfo | string) => {
       const expectedVer = typeof infoOrVersion === 'string' ? infoOrVersion : infoOrVersion?.latestVersion;
       const res = await updater.applyRulesUpdate(expectedVer);
       sendToRenderer('data:updated', {});
       return res;
     });
 
-    ipcMain.handle('updater:install-app', async (_, info: AppUpdateInfo) => {
-      if (info.updateMode === 'hot_patch') {
-        await updater.stageHotPatch(info.latestVersion, false);
+    handleIpc('updater:install-app', async (_, info: AppUpdateInfo) => {
+      const verified = updater.getLastVerifiedAppUpdate();
+      if (!verified || !verified.hasUpdate) {
+        throw new Error('缺少已验签的更新清单，请重新检查更新');
+      }
+      if (info?.latestVersion && info.latestVersion !== verified.latestVersion) {
+        throw new Error(`更新版本与已验签清单不一致（请求 ${info.latestVersion}，已验签 ${verified.latestVersion}）`);
+      }
+
+      if (verified.updateMode === 'hot_patch') {
+        await updater.stageHotPatch(verified.latestVersion, false);
         sendToRenderer('updater:progress', {
           kind: 'app',
           percent: 100,
-          downloadedBytes: info.patchSizeBytes || 0,
-          totalBytes: info.patchSizeBytes || 0,
+          downloadedBytes: verified.patchSizeBytes || 0,
+          totalBytes: verified.patchSizeBytes || 0,
           mirrorUrl: '',
           stage: 'installing',
-          message: `新版 v${info.latestVersion} 已校验完成，正在重启生效...`,
+          message: `新版 v${verified.latestVersion} 已校验完成，正在重启生效...`,
         });
         setTimeout(() => {
           void gracefulShutdown().then(() => {
@@ -1289,34 +1522,65 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         return { started: true, mode: 'hot_patch' as const, installerPath: '' };
       }
 
-      const installerPath = await updater.downloadAppInstaller(info.latestVersion);
+      const installerPath = await updater.downloadAppInstaller(verified.latestVersion);
+      // 先落盘个人数据并停止抓取，防止 NSIS 强杀进程时与数据库落盘竞争
+      crawler.cancel();
+      crawler.cancelEnrich();
+      try {
+        if (db.isWritable()) await db.waitForPersisted();
+      } catch {
+        // ignore if already flushed or read-only
+      }
       // M02 修复 NSIS /D= 含空格路径问题：windowsVerbatimArguments + 无引号且置于末尾
       const installDir = path.dirname(process.execPath);
       const installArgs = app.isPackaged ? [`/D=${installDir}`] : [];
-      await gracefulShutdown();
       const child = spawn(installerPath, installArgs, {
         detached: true,
         stdio: 'ignore',
         windowsVerbatimArguments: true,
       });
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const t = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }, 1500);
+        child.once('spawn', () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(t);
+            resolve();
+          }
+        });
+        child.once('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(t);
+            reject(new Error(`启动安装程序失败（可能被安全软件拦截）：${err.message}`));
+          }
+        });
+      });
       child.unref();
-      setTimeout(() => app.exit(0), 250);
+      await gracefulShutdown();
+      app.exit(0);
       return { started: true, mode: 'full_installer' as const, installerPath };
     });
 
-    ipcMain.handle('updater:publish-rules', async (_, opts: PublishRulesOptions | string) => {
+    handleIpc('updater:publish-rules', async (_, opts: PublishRulesOptions | string) => {
       assertMaintainerEnabled();
       const normalized: PublishRulesOptions =
         typeof opts === 'string' ? { changelog: opts, rolloutAll: true, forceUpdate: false } : opts;
       return updater.publishCurrentRules(normalized);
     });
 
-    ipcMain.handle('updater:publish-app', async (_, opts: PublishAppOptions) => {
+    handleIpc('updater:publish-app', async (_, opts: PublishAppOptions) => {
       assertMaintainerEnabled();
       return updater.publishAppUpdate(opts);
     });
 
-    ipcMain.handle('shell:open-external', async (_, url: string) => {
+    handleIpc('shell:open-external', async (_, url: string) => {
       const safeUrl = parseSafeExternalUrl(url);
       if (!safeUrl) {
         logger.warn('shell.openExternal.blocked', url);
@@ -1328,23 +1592,43 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
   }
 
   async function triggerTrialRollbackAndRelaunch(reason: string): Promise<void> {
+    if (rollbackInFlight) return;
+    rollbackInFlight = true;
     logger.error('boot.watchdog', reason);
     const shouldRelaunch = ctx.reportAsyncBootFailureAndRollback(reason);
-    if (shouldRelaunch && !IS_SMOKE_TEST) {
-      await gracefulShutdown();
-      const cleanArgs = process.argv.slice(1).filter((a) => !a.startsWith('--smoke') && a !== '--relaunch-wait');
+    if (IS_SMOKE_TEST) return;
+    const cleanArgs = process.argv
+      .slice(1)
+      .filter((a) => !a.startsWith('--smoke') && a !== '--relaunch-wait' && a !== '--hidden-to-tray');
+    await gracefulShutdown();
+    if (shouldRelaunch) {
       app.relaunch({ args: [...cleanArgs, '--relaunch-wait'] });
       app.exit(0);
+      return;
     }
+    if (ctx.isHotLoaded && ctx.bootPhase !== 'safe_mode') {
+      app.relaunch({ args: [...cleanArgs, '--relaunch-wait'] });
+      app.exit(0);
+      return;
+    }
+    try {
+      dialog.showErrorBox(
+        '齐鲁编制雷达启动异常',
+        `软件在安全恢复模式下仍遇到异常，已自动停止重启：\n\n${reason}\n\n请尝试重新安装最新版本或导出诊断报告。`
+      );
+    } catch {
+      // ignore
+    }
+    app.exit(1);
   }
 
-  async function createMainWindow(): Promise<void> {
+  async function createMainWindow(initialHidden = false): Promise<void> {
     const prefs = db.getSettings().uiPreferences || {};
     const savedBounds = prefs.windowBounds;
     const width = Math.max(920, Math.min(2560, savedBounds?.width || 1380));
     const height = Math.max(680, Math.min(1600, savedBounds?.height || 880));
 
-    // P1-02：多显示器工作区越界校验（防止拔掉副屏后窗口留在不可见区域）
+    // P1-02：多显示器工作区越界校验（同时保证顶部 40px 标题栏在屏幕工作区内可拖动）
     let safeX: number | undefined;
     let safeY: number | undefined;
     if (typeof savedBounds?.x === 'number' && typeof savedBounds?.y === 'number') {
@@ -1354,7 +1638,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         return (
           savedBounds.x! + width > wa.x + 80 &&
           savedBounds.x! < wa.x + wa.width - 80 &&
-          savedBounds.y! + height > wa.y + 80 &&
+          savedBounds.y! >= wa.y - 10 &&
           savedBounds.y! < wa.y + wa.height - 60
         );
       });
@@ -1374,7 +1658,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       minHeight: 680,
       backgroundColor: '#F3F5F8',
       title: '齐鲁编制雷达 — 山东考编与国企招聘助手',
-      show: !IS_SMOKE_TEST && !STARTED_HIDDEN_TO_TRAY,
+      show: !IS_SMOKE_TEST && !initialHidden,
       autoHideMenuBar: true,
       ...(isWin
         ? {
@@ -1394,28 +1678,53 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       },
     });
 
-    if (prefs.windowMaximized && !IS_SMOKE_TEST && !STARTED_HIDDEN_TO_TRAY) {
-      mainWindow.maximize();
+    if (prefs.windowMaximized && !IS_SMOKE_TEST) {
+      if (initialHidden) {
+        pendingInitialMaximize = true;
+      } else {
+        mainWindow.maximize();
+      }
     }
 
-    // B03 导航隔离：禁止主窗口跳出本地界面或被拖拽链接劫持
+    // R1-B3：主窗口会话统一拒绝敏感权限并拦截内网/回环字面量 SSRF 请求
+    const mainSession = mainWindow.webContents.session;
+    mainSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+    mainSession.webRequest.onBeforeRequest((details, cb) => {
+      const reqUrl = details.url || '';
+      if (/^(?:file:|devtools:|chrome-devtools:|data:|blob:)/i.test(reqUrl)) {
+        cb({});
+        return;
+      }
+      const devUrl = getTrustedDevServerUrl();
+      if (devUrl) {
+        try {
+          if (new URL(reqUrl).origin === new URL(devUrl).origin) {
+            cb({});
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      cb({ cancel: !parseSafeExternalUrl(reqUrl) });
+    });
+
+    // B03 导航隔离：仅允许当前应用的精确入口页（严禁任意 file:// 拖拽本地 HTML 接管 preload）
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
       const safe = parseSafeExternalUrl(url);
       if (safe) void shell.openExternal(safe.toString());
       return { action: 'deny' };
     });
     mainWindow.webContents.on('will-navigate', (ev, url) => {
-      const devUrl = process.env.VITE_DEV_SERVER_URL;
-      const isLocal = url.startsWith('file://') || (devUrl && url.startsWith(devUrl));
-      if (!isLocal) {
+      if (!isTrustedAppFrameUrl(url)) {
         ev.preventDefault();
         const safe = parseSafeExternalUrl(url);
         if (safe) void shell.openExternal(safe.toString());
       }
     });
 
-    // Stage 2 渲染看门狗：热更试用版若 15s 内未收到主框架渲染确认或渲染器崩溃，自动回滚重启（B04）
-    if (ctx.isTrial && !IS_SMOKE_TEST) {
+    // Stage 2 渲染看门狗：任意外置热更加载（含 trial 与 rollback）若 15s 内未确认或渲染器崩溃，自动回滚重启（B04 / R1-B6）
+    if (ctx.isHotLoaded && !IS_SMOKE_TEST) {
       renderWatchdogTimer = setTimeout(() => {
         if (!bootConfirmed && !isQuitting) {
           void triggerTrialRollbackAndRelaunch('首屏渲染 15 秒超时未确认，疑似白屏');
@@ -1425,7 +1734,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
     mainWindow.webContents.on('render-process-gone', (_ev, details) => {
       logger.error('renderer.gone', details);
-      if (ctx.isTrial && !bootConfirmed && !IS_SMOKE_TEST) {
+      if (ctx.isHotLoaded && !bootConfirmed && !IS_SMOKE_TEST) {
         void triggerTrialRollbackAndRelaunch(`渲染进程异常退出: ${details.reason}`);
       }
     });
@@ -1469,7 +1778,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       mainWindow = null;
     });
 
-    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    const devUrl = getTrustedDevServerUrl();
     if (devUrl) {
       await mainWindow.loadURL(devUrl);
     } else {
@@ -1496,9 +1805,16 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
           `SMOKE_TEST_UNCAUGHT: ${logger.getUncaughtCount()}`,
         ].join('\n');
         console.log(smokeLog);
-        const smokeOutArg = process.argv.find((a) => a.startsWith('--smoke-out='));
+        const allowSmokeOut = !app.isPackaged || process.env.QILU_ALLOW_TEST_FLAGS === '1';
+        const smokeOutArg = allowSmokeOut ? process.argv.find((a) => a.startsWith('--smoke-out=')) : undefined;
         if (smokeOutArg) {
-          fs.writeFileSync(smokeOutArg.slice('--smoke-out='.length), smokeLog, 'utf-8');
+          const outPath = path.resolve(smokeOutArg.slice('--smoke-out='.length));
+          const tmpRoot = path.resolve(os.tmpdir()).toLowerCase();
+          const dataRoot = path.resolve(ctx.userDataDir).toLowerCase();
+          const outLower = outPath.toLowerCase();
+          if (outLower.startsWith(tmpRoot + path.sep) || outLower.startsWith(dataRoot + path.sep)) {
+            fs.writeFileSync(outPath, smokeLog, 'utf-8');
+          }
         }
       } finally {
         await gracefulShutdown();
@@ -1541,10 +1857,13 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       await db.init();
 
       const initSettings = db.getSettings();
+      const baseTrustKeys = ctx.trustedUpdatePublicKeys || TRUSTED_UPDATE_PUBLIC_KEYS;
+      const baseVerifyFn = ctx.verifySignedManifestBase || verifySignedManifest;
       rulesManager = new RulesManager(
         ctx.userDataDir,
         ctx.builtinRulesPath,
-        Boolean(initSettings.maintainerMode)
+        Boolean(initSettings.maintainerMode),
+        { trustedPublicKeys: baseTrustKeys, currentAppVersion: ctx.effectiveAppVersion }
       );
       setupElectronCrawlerHooks();
 
@@ -1563,7 +1882,9 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         () => db.getSettings(),
         (p) => sendToRenderer('updater:progress', p),
         ctx.hotAppManager,
-        ctx.runtimeCompat || RUNTIME_COMPAT_VERSION
+        ctx.runtimeCompat || RUNTIME_COMPAT_VERSION,
+        baseTrustKeys,
+        baseVerifyFn
       );
 
       reminderService = new ReminderService(db, (payload) => {
@@ -1653,7 +1974,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
 
       ensureSystemTray();
       registerIpcHandlers();
-      await createMainWindow();
+      await createMainWindow(STARTED_HIDDEN_TO_TRAY);
 
       if (!IS_SMOKE_TEST) {
         // 系统睡眠唤醒后立即补查一次报考日程提醒与状态重算
@@ -1690,8 +2011,23 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     })
     .catch(async (err) => {
       logger.error('app.whenReady', err);
-      if (ctx.isTrial) {
-        await triggerTrialRollbackAndRelaunch(`主进程初始化失败: ${err instanceof Error ? err.message : String(err)}`);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (ctx.isHotLoaded) {
+        await triggerTrialRollbackAndRelaunch(`主进程初始化失败: ${errMsg}`);
+        return;
       }
+      // 非试用版初始化失败时弹窗告知并干净退出释放单实例锁，杜绝后台隐身僵尸进程锁死桌面图标
+      try {
+        if (!IS_SMOKE_TEST && !IS_LIVE_CRAWL_TEST && !IS_STRESS_TEST) {
+          dialog.showErrorBox(
+            '齐鲁编制雷达启动失败',
+            `软件初始化时遇到异常，无法继续运行：\n\n${errMsg}\n\n请检查数据目录访问权限或关闭占用数据库的程序后重试。`
+          );
+        }
+      } catch {
+        // ignore dialog error
+      }
+      await gracefulShutdown();
+      app.exit(1);
     });
 }

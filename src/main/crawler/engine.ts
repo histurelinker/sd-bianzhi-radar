@@ -53,14 +53,37 @@ import { RadarDatabase } from '../storage/db';
 function makeContentHash(
   title: string,
   lines: string[],
-  attachments: Array<{ url: string; contentSha256?: string }>
+  attachments: Array<{ url: string }>
 ): string {
+  // 仅用页面标题 + 前 80 行正文 + 附件 URL 计算页面内容哈希（不混入下载后才有的 contentSha256，防止每 12h 复查误判内容变更触发无限重拆与清空 AI 复核）
   const attPart = attachments
     .slice(0, 16)
-    .map((a) => `${a.url}#${a.contentSha256 || ''}`)
+    .map((a) => a.url)
     .join('|');
   const payload = `${title}\n${lines.slice(0, 80).join('\n')}\n${attPart}`;
   return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+}
+
+function pickLaterExtendedDeadline(
+  existing: Pick<Announcement, 'isExtended' | 'regEndAt' | 'supplements'>,
+  freshEndAt: string | null
+): { regEndAt: string | null; isExtended: boolean } {
+  let best = freshEndAt;
+  let extended = Boolean(existing.isExtended);
+  const candidates: string[] = [];
+  if (existing.isExtended && existing.regEndAt) candidates.push(existing.regEndAt);
+  for (const s of existing.supplements || []) {
+    if (s.kind === 'extend' && s.detectedNewDeadline) {
+      candidates.push(s.detectedNewDeadline);
+    }
+  }
+  for (const c of candidates) {
+    if (!best || c > best) {
+      best = c;
+      extended = true;
+    }
+  }
+  return { regEndAt: best, isExtended: extended };
 }
 
 function makeProfileHash(profile: unknown): string {
@@ -214,9 +237,11 @@ interface FollowupCandidate {
 export class CrawlEngine {
   private cancelled = false;
   private startingCrawl = false;
+  private crawlPromise: Promise<CrawlProgress> | null = null;
   private enrichCancelled = false;
   private enrichPromise: Promise<EnrichProgress> | null = null;
   private aiQueueRunning = false;
+  private aiRefinementPromise: Promise<void> | null = null;
   private aiNegativeCache = new Set<string>();
   private discoveredFollowups: FollowupCandidate[] = [];
 
@@ -276,11 +301,13 @@ export class CrawlEngine {
 
   async waitForIdle(): Promise<void> {
     this.cancel();
-    if (this.enrichPromise) {
-      try {
-        await this.enrichPromise;
-      } catch {
-        // ignore
+    for (const p of [this.crawlPromise, this.enrichPromise, this.aiRefinementPromise]) {
+      if (p) {
+        try {
+          await p;
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -309,16 +336,25 @@ export class CrawlEngine {
    */
   async run(options: CrawlRunOptions = { mode: 'full' }): Promise<CrawlProgress> {
     if (this.progress.running || this.startingCrawl) return this.getProgress();
+    const execPromise = this.runInternal(options);
+    this.crawlPromise = execPromise.finally(() => {
+      if (this.crawlPromise === execPromise) this.crawlPromise = null;
+    });
+    return this.crawlPromise;
+  }
+
+  private async runInternal(options: CrawlRunOptions = { mode: 'full' }): Promise<CrawlProgress> {
     this.startingCrawl = true;
     this.cancelled = false;
     this.discoveredFollowups = [];
 
+    const enabledCount = this.getSources().filter((s) => s.enabled).length;
     const startingLabel =
       options.mode === 'fast'
         ? '正在启动极速刷新...'
         : options.mode === 'single'
         ? '正在核查单站...'
-        : '正在启动全省 290 站全量巡检...';
+        : `正在启动全省 ${enabledCount || 290} 站全量巡检...`;
 
     // 立即发出 running=true，确保用户在后台拆表暂停等待期也能秒级看到反馈（告别点刷新无反应假象）
     this.emitProgress({
@@ -529,7 +565,7 @@ export class CrawlEngine {
       const { links, httpStatus, latencyMs } = await discoverSourceLinks(
         source,
         settings.bypassProxyForDomestic,
-        { captureFollowups }
+        { captureFollowups, isCancelled: () => this.cancelled }
       );
 
       let activeInSource = 0;
@@ -622,7 +658,9 @@ export class CrawlEngine {
         errorMessage: httpStatus >= 400 ? `HTTP ${httpStatus}` : null,
         consecutiveFailures: httpStatus >= 200 && httpStatus < 400 ? 0 : (prevHealth?.consecutiveFailures || 0) + 1,
       };
-      this.db.upsertSourceHealth(health);
+      if (!this.cancelled) {
+        this.db.upsertSourceHealth(health);
+      }
 
       this.emitProgress({
         completedSources: this.progress.completedSources + 1,
@@ -633,6 +671,7 @@ export class CrawlEngine {
         matchedNewFound: (this.progress.matchedNewFound || 0) + matchedNewInSource,
       });
     } catch (err) {
+      if (this.cancelled) return;
       const msg = err instanceof Error ? err.message : String(err);
       const health: SourceHealth = {
         sourceId: source.id,
@@ -654,6 +693,41 @@ export class CrawlEngine {
     }
   }
 
+  /**
+   * 详情页统一抓取器（支持 SPA / WAF 自动升档隐身浏览器渲染，防止重拆/AI 复核时抓到空壳抹掉已有解析 R2-B3）
+   */
+  private async fetchDetailPage(
+    url: string,
+    source: SourceConfig | undefined,
+    settings: AppSettings,
+    timeoutMs = 8500
+  ): Promise<{ resp: Awaited<ReturnType<typeof smartFetch>>; lines: string[] }> {
+    const fetchOpts = {
+      timeoutMs,
+      bypassProxy: settings.bypassProxyForDomestic,
+      encoding: source?.encoding || ('auto' as const),
+      allowLegacyTls: Boolean(source?.allowLegacyTls),
+      allowHttpFallback: Boolean(source?.allowHttpFallback),
+    };
+    const needSpa = Boolean(source?.requiresBrowser || source?.adapter === 'spa_browser');
+    let resp = needSpa
+      ? await renderSpaPage(url, Math.max(13000, timeoutMs + 4000), Boolean(source?.allowLegacyTls))
+      : await smartFetch(url, fetchOpts);
+    let lines = resp.body ? htmlToStructuredLines(resp.body) : [];
+    if (!needSpa && looksLikeDetailSpaOrWaf(resp.status, resp.body, lines.length)) {
+      try {
+        const spaResp = await renderSpaPage(url, 13000, Boolean(source?.allowLegacyTls));
+        if (spaResp.status >= 200 && spaResp.status < 400 && spaResp.body) {
+          resp = spaResp;
+          lines = htmlToStructuredLines(resp.body);
+        }
+      } catch {
+        // keep original resp
+      }
+    }
+    return { resp, lines };
+  }
+
   private async inspectArticle(
     link: DiscoveredLink,
     source: SourceConfig,
@@ -661,35 +735,7 @@ export class CrawlEngine {
   ): Promise<Announcement | null> {
     try {
       if (isDirectoryIndexUrl(link.url)) return null;
-      const fetchOpts = {
-        timeoutMs: 8500,
-        bypassProxy: settings.bypassProxyForDomestic,
-        encoding: source.encoding || ('auto' as const),
-        allowLegacyTls: Boolean(source.allowLegacyTls),
-        allowHttpFallback: Boolean(source.allowHttpFallback),
-      };
-
-      let resp =
-        source.requiresBrowser || source.adapter === 'spa_browser'
-          ? await renderSpaPage(link.url, 14000, Boolean(source.allowLegacyTls))
-          : await smartFetch(link.url, fetchOpts);
-
-      let lines = resp.body ? htmlToStructuredLines(resp.body) : [];
-      if (
-        !source.requiresBrowser &&
-        source.adapter !== 'spa_browser' &&
-        looksLikeDetailSpaOrWaf(resp.status, resp.body, lines.length)
-      ) {
-        try {
-          const spaResp = await renderSpaPage(link.url, 13000, Boolean(source.allowLegacyTls));
-          if (spaResp.status >= 200 && spaResp.status < 400 && spaResp.body) {
-            resp = spaResp;
-            lines = htmlToStructuredLines(resp.body);
-          }
-        } catch {
-          // keep original resp
-        }
-      }
+      const { resp, lines } = await this.fetchDetailPage(link.url, source, settings, 8500);
 
       if (resp.status < 200 || resp.status >= 400 || !resp.body) return null;
       if (isDirectoryIndexUrl(resp.finalUrl)) return null;
@@ -800,8 +846,16 @@ export class CrawlEngine {
   /**
    * 后台限流 AI 疑难公告截止时间补全（并发 <=2，不阻塞主刷新，带负向缓存）
    */
-  private async runBackgroundAiRefinement(ids: string[]): Promise<void> {
-    if (this.aiQueueRunning || ids.length === 0) return;
+  private runBackgroundAiRefinement(ids: string[]): Promise<void> {
+    if (this.aiQueueRunning || ids.length === 0) return Promise.resolve();
+    const task = this.runBackgroundAiRefinementInternal(ids);
+    this.aiRefinementPromise = task.finally(() => {
+      if (this.aiRefinementPromise === task) this.aiRefinementPromise = null;
+    });
+    return this.aiRefinementPromise;
+  }
+
+  private async runBackgroundAiRefinementInternal(ids: string[]): Promise<void> {
     this.aiQueueRunning = true;
     try {
       const settings = this.getSettings();
@@ -819,16 +873,10 @@ export class CrawlEngine {
 
           try {
             const src = this.findSourceById(item.sourceId);
-            const resp = await smartFetch(item.url, {
-              timeoutMs: 8000,
-              bypassProxy: settings.bypassProxyForDomestic,
-              encoding: src?.encoding || 'auto',
-              allowLegacyTls: Boolean(src?.allowLegacyTls),
-              allowHttpFallback: Boolean(src?.allowHttpFallback),
-            });
+            const { resp, lines } = await this.fetchDetailPage(item.url, src, settings, 8000);
             const plainText =
               resp.status >= 200 && resp.status < 400 && resp.body
-                ? htmlToStructuredLines(resp.body).join('\n')
+                ? lines.join('\n')
                 : [item.summary, item.regRawText, ...(item.requirements?.rawExcerpts || [])].join('\n');
 
             const ai = await refineAmbiguousNoticeWithAI(item.title, plainText, item.publishDate, settings);
@@ -846,6 +894,7 @@ export class CrawlEngine {
               isRolling: newRolling,
               regRawText: item.regRawText + (newEnd ? `（AI 辅助识别截止：${newEnd}）` : ''),
               status: nextStatus,
+              aiEnhanced: true,
             });
           } catch {
             this.aiNegativeCache.add(cacheKey);
@@ -978,17 +1027,11 @@ export class CrawlEngine {
     let nextStatus: Announcement['status'] | undefined;
     let latestLines: string[] = [];
 
-    // 1. 算法版本升级、强制刷新或缺少门槛/日程时，重新抓正文、地市纠偏与网页表格
+    // 1. 算法版本升级、强制刷新或缺少门槛/日程时，重新抓正文、地市纠偏与网页表格（保留 SPA 隐身渲染能力）
     if (forceRefetch || needsParserUpgrade || !requirements || !examSchedule) {
-      const resp = await smartFetch(item.url, {
-        timeoutMs: 9000,
-        bypassProxy: settings.bypassProxyForDomestic,
-        encoding: src?.encoding || 'auto',
-        ...netOpts,
-      });
+      const { resp, lines } = await this.fetchDetailPage(item.url, src, settings, 9000);
       if (resp.status >= 200 && resp.status < 400 && resp.body) {
         bodyFetchedOk = true;
-        const lines = htmlToStructuredLines(resp.body);
         latestLines = lines;
         const plainText = lines.join('\n');
         const htmlPositions = extractHtmlTablesPositions(resp.body);
@@ -1011,10 +1054,11 @@ export class CrawlEngine {
         const dl = extractRegistrationDeadline(lines, item.publishDate);
         if (dl.regEndAt || dl.isRolling || item.status === 'needs_verify') {
           nextRegStartAt = dl.regStartAt ?? item.regStartAt;
-          nextRegEndAt = dl.regEndAt ?? item.regEndAt;
+          const preserved = pickLaterExtendedDeadline(item, dl.regEndAt ?? item.regEndAt);
+          nextRegEndAt = preserved.regEndAt;
           nextRegRawText = dl.regRawText || item.regRawText;
           nextIsRolling = dl.isRolling;
-          nextStatus = dl.status;
+          nextStatus = computeRegistrationStatus(nextRegStartAt, nextRegEndAt, nextIsRolling);
         }
       } else if (!requirements) {
         throw new Error(`拉取正文失败 (HTTP ${resp.status})`);
@@ -1039,6 +1083,11 @@ export class CrawlEngine {
       (a) => a.isPositionTable && a.parseStatus === 'pending'
     );
     let coverage = computeTableCoverage(preparedAttachments, positions, hasTableInBody);
+
+    const prevAttShaByUrl = new Map<string, string>();
+    for (const a of item.attachments || []) {
+      if (a.url && a.contentSha256) prevAttShaByUrl.set(a.url, a.contentSha256);
+    }
 
     if (pendingAtts.length > 0) {
       const attRes = await downloadAndParseAttachments(
@@ -1067,20 +1116,21 @@ export class CrawlEngine {
       }
     }
 
-    // M03：把已下载附件的真实 SHA-256 纳入 contentHash，确保官网原地换表能被及时感知
-    if (latestLines.length > 0 || attachments.some((a) => a.contentSha256)) {
-      contentHash = makeContentHash(
-        item.title,
-        latestLines.length > 0 ? latestLines : item.requirements?.rawExcerpts || [],
-        attachments
-      );
+    // 仅在真正重抓到正文行时更新页面 contentHash；单独检测已下载附件 SHA-256 是否有实质变化（原地换表才清空 AI 复核）
+    if (latestLines.length > 0) {
+      contentHash = makeContentHash(item.title, latestLines, attachments);
     }
+    const attachmentReplaced = attachments.some((a) => {
+      const prevSha = prevAttShaByUrl.get(a.url);
+      return Boolean(prevSha && a.contentSha256 && prevSha !== a.contentSha256);
+    });
 
     if (requirements) {
       requirements = { ...requirements, tableCoverage: coverage };
     }
 
-    const contentChanged = Boolean(item.contentHash && contentHash && item.contentHash !== contentHash);
+    const contentChanged =
+      attachmentReplaced || Boolean(item.contentHash && contentHash && item.contentHash !== contentHash);
     const posAtts = attachments.filter((a) => a.isPositionTable);
     const allPosAttsFailed =
       posAtts.length > 0 &&
@@ -1170,7 +1220,20 @@ export class CrawlEngine {
         if (bin.status < 200 || bin.status >= 400 || bin.buffer.length < 1024) continue;
         const imgHash = crypto.createHash('sha256').update(bin.buffer).digest('hex').slice(0, 16);
         hashParts.push(imgHash);
-        const ocrRes = await runLocalOcrOnImageBuffer(bin.buffer);
+        const ct = (bin.headers['content-type'] || '').toLowerCase();
+        const urlExtMatch = img.url.split('?')[0].match(/\.(webp|png|jpe?g|bmp)$/i);
+        const extHint = ct.includes('webp')
+          ? 'webp'
+          : ct.includes('jpeg') || ct.includes('jpg')
+          ? 'jpg'
+          : ct.includes('bmp')
+          ? 'bmp'
+          : ct.includes('png')
+          ? 'png'
+          : urlExtMatch
+          ? urlExtMatch[1].toLowerCase()
+          : 'png';
+        const ocrRes = await runLocalOcrOnImageBuffer(bin.buffer, extHint);
         if (ocrRes.ok && ocrRes.text.trim()) {
           chunks.push(ocrRes.text.trim());
         }
@@ -1273,15 +1336,9 @@ export class CrawlEngine {
     let plainText = [item.summary, item.regRawText, ...(item.requirements?.rawExcerpts || []), item.ocrText || ''].join('\n');
     try {
       const src = this.findSourceById(item.sourceId);
-      const resp = await smartFetch(item.url, {
-        timeoutMs: 8000,
-        bypassProxy: settings.bypassProxyForDomestic,
-        encoding: src?.encoding || 'auto',
-        allowLegacyTls: Boolean(src?.allowLegacyTls),
-        allowHttpFallback: Boolean(src?.allowHttpFallback),
-      });
+      const { resp, lines } = await this.fetchDetailPage(item.url, src, settings, 8000);
       if (resp.status >= 200 && resp.status < 400 && resp.body) {
-        plainText = `${htmlToStructuredLines(resp.body).join('\n')}\n${item.ocrText || ''}`;
+        plainText = `${lines.join('\n')}\n${item.ocrText || ''}`;
       }
     } catch {
       // fallback to local summary
@@ -1339,16 +1396,27 @@ export class CrawlEngine {
         ? mergeAttachmentsUnion(byUrl.attachments || [], incoming.attachments || [])
         : mergeAttachmentsUnion(incoming.attachments || [], byUrl.attachments || []);
 
+      const preservedExt = pickLaterExtendedDeadline(byUrl, incoming.regEndAt || byUrl.regEndAt);
+      const effectiveStartAt = incoming.regStartAt || byUrl.regStartAt;
+      const effectiveRolling = Boolean(
+        incoming.isRolling || (byUrl.aiEnhanced && !incoming.regEndAt && byUrl.isRolling)
+      );
+      const effectiveStatus =
+        preservedExt.regEndAt || effectiveRolling
+          ? computeRegistrationStatus(effectiveStartAt, preservedExt.regEndAt, effectiveRolling)
+          : incoming.status;
+
       const merged: Announcement = {
         ...byUrl,
         title: incoming.title,
         city: incoming.city || byUrl.city,
         county: incoming.county || byUrl.county,
-        regStartAt: incoming.regStartAt || byUrl.regStartAt,
-        regEndAt: incoming.regEndAt || byUrl.regEndAt,
+        regStartAt: effectiveStartAt,
+        regEndAt: preservedExt.regEndAt,
         regRawText: incoming.regRawText || byUrl.regRawText,
-        isRolling: incoming.isRolling ?? byUrl.isRolling,
-        status: incoming.status,
+        isRolling: effectiveRolling,
+        isExtended: preservedExt.isExtended,
+        status: effectiveStatus,
         categories: incoming.categories,
         primaryCategory: incoming.primaryCategory,
         headcount: incoming.headcount ?? byUrl.headcount,
@@ -1394,6 +1462,17 @@ export class CrawlEngine {
         if (!altSources.some((a) => a.url === byFp!.url)) {
           altSources.push({ name: byFp.sourceName, url: byFp.url });
         }
+        const promotedExt = pickLaterExtendedDeadline(byFp, incoming.regEndAt || byFp.regEndAt);
+        const promotedStart = incoming.regStartAt || byFp.regStartAt;
+        const promotedRolling = Boolean(
+          incoming.isRolling || (byFp.aiEnhanced && !incoming.regEndAt && byFp.isRolling)
+        );
+        const promotedStatus =
+          promotedExt.regEndAt || promotedRolling
+            ? computeRegistrationStatus(promotedStart, promotedExt.regEndAt, promotedRolling)
+            : incoming.regEndAt
+            ? incoming.status
+            : byFp.status;
         const promoted: Announcement = {
           ...byFp,
           url: incoming.url,
@@ -1402,11 +1481,12 @@ export class CrawlEngine {
           sourceId: incoming.sourceId,
           sourceName: incoming.sourceName,
           sourceLayer: incoming.sourceLayer,
-          regStartAt: incoming.regStartAt || byFp.regStartAt,
-          regEndAt: incoming.regEndAt || byFp.regEndAt,
+          regStartAt: promotedStart,
+          regEndAt: promotedExt.regEndAt,
           regRawText: incoming.regRawText || byFp.regRawText,
-          isRolling: incoming.isRolling ?? byFp.isRolling,
-          status: incoming.regEndAt ? incoming.status : byFp.status,
+          isRolling: promotedRolling,
+          isExtended: promotedExt.isExtended,
+          status: promotedStatus,
           examSchedule: incoming.examSchedule?.applyUrl ? incoming.examSchedule : byFp.examSchedule || incoming.examSchedule,
           requirements: incoming.requirements || byFp.requirements,
           attachments: unionAttachments,
@@ -1423,14 +1503,24 @@ export class CrawlEngine {
         if (!altSources.some((a) => a.url === incoming.url)) {
           altSources.push({ name: incoming.sourceName, url: incoming.url });
         }
+        const keptExt = pickLaterExtendedDeadline(byFp, byFp.regEndAt || incoming.regEndAt);
+        const keptStart = byFp.regStartAt || incoming.regStartAt;
+        const keptRolling = Boolean(byFp.isRolling || incoming.isRolling);
+        const keptStatus =
+          keptExt.regEndAt || keptRolling
+            ? computeRegistrationStatus(keptStart, keptExt.regEndAt, keptRolling)
+            : byFp.regEndAt
+            ? byFp.status
+            : incoming.status;
         const kept: Announcement = {
           ...byFp,
           city: byFp.city === '省直' && incoming.city !== '省直' ? incoming.city : byFp.city,
           county: byFp.county || incoming.county,
-          regStartAt: byFp.regStartAt || incoming.regStartAt,
-          regEndAt: byFp.regEndAt || incoming.regEndAt,
-          isRolling: byFp.isRolling || incoming.isRolling,
-          status: byFp.regEndAt ? byFp.status : incoming.status,
+          regStartAt: keptStart,
+          regEndAt: keptExt.regEndAt,
+          isRolling: keptRolling,
+          isExtended: keptExt.isExtended,
+          status: keptStatus,
           examSchedule: byFp.examSchedule?.applyUrl ? byFp.examSchedule : incoming.examSchedule || byFp.examSchedule,
           requirements: byFp.requirements || incoming.requirements,
           attachments: unionAttachments,
@@ -1512,23 +1602,27 @@ export class CrawlEngine {
       return bestScore >= 60 ? bestParent : null;
     };
 
-    // 1. 关联补充延期 & 取消核减（含隐藏记录 P0-8）
+    // 1. 关联补充延期 & 取消核减（含隐藏记录 P0-8；即便已挂载过补充链接，仍校准母公告截止日防止延期丢失）
     for (const sup of supplements) {
       const supStage = classifyNoticeStage(sup.title);
       const bestParent = findBestOriginal(sup.title, sup.organization, sup.city, sup.sourceId, sup.id);
       if (!bestParent) continue;
-      if ((bestParent.supplements || []).some((s) => s.url === sup.url)) continue;
+      const alreadyLinked = (bestParent.supplements || []).some((s) => s.url === sup.url);
+      let modified = false;
 
-      bestParent.supplements = [
-        ...(bestParent.supplements || []),
-        {
-          title: sup.title,
-          url: sup.url,
-          publishDate: sup.publishDate,
-          detectedNewDeadline: supStage === 'supplement_extend' ? sup.regEndAt || undefined : undefined,
-          kind: supStage === 'supplement_extend' ? 'extend' : 'cancel_adjust',
-        },
-      ];
+      if (!alreadyLinked) {
+        bestParent.supplements = [
+          ...(bestParent.supplements || []),
+          {
+            title: sup.title,
+            url: sup.url,
+            publishDate: sup.publishDate,
+            detectedNewDeadline: supStage === 'supplement_extend' ? sup.regEndAt || undefined : undefined,
+            kind: supStage === 'supplement_extend' ? 'extend' : 'cancel_adjust',
+          },
+        ];
+        modified = true;
+      }
 
       if (
         supStage === 'supplement_extend' &&
@@ -1542,8 +1636,9 @@ export class CrawlEngine {
           bestParent.regEndAt,
           bestParent.isRolling
         );
+        modified = true;
       }
-      dirtyParents.add(bestParent.id);
+      if (modified) dirtyParents.add(bestParent.id);
     }
 
     // 2. O02：将本轮捕获的考后通知挂载到用户处于已报名/备考阶段的母公告上

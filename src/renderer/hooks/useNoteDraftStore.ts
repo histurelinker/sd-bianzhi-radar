@@ -5,6 +5,8 @@ export type NoteSaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'readonly';
 
 export interface NoteDraftEntry {
   value: string;
+  /** 本条草稿起草/落盘过程中已知的服务端历史值列表，防止旧 refreshNonce 晚到把刚保存的新内容倒回旧值 */
+  knownServerValues: string[];
   dirty: boolean;
   status: NoteSaveStatus;
   rev: number;
@@ -69,12 +71,21 @@ export function useNoteDraftStore(
   );
 
   const updateDraft = useCallback(
-    (id: string, nextValue: string) => {
+    (id: string, nextValue: string, serverBaseValue = '') => {
       if (sessionRef.current === 'trial') return;
       setEntries((prev) => {
-        const prevRev = prev[id]?.rev || 0;
+        const existing = prev[id];
+        const prevRev = existing?.rev || 0;
+        const prevKnown = existing?.knownServerValues || [];
+        const nextKnown = [...prevKnown];
+        if (!nextKnown.includes(serverBaseValue)) nextKnown.push(serverBaseValue);
+        if (existing && !existing.dirty && existing.status === 'saved' && !nextKnown.includes(existing.value)) {
+          nextKnown.push(existing.value);
+        }
+        const cappedKnown = nextKnown.slice(-6);
         const nextEntry: NoteDraftEntry = {
           value: nextValue,
+          knownServerValues: cappedKnown,
           dirty: true,
           status: 'saving',
           rev: prevRev + 1,
@@ -94,6 +105,13 @@ export function useNoteDraftStore(
     },
     [commitId]
   );
+
+  const clearAll = useCallback(() => {
+    for (const t of timersRef.current.values()) clearTimeout(t);
+    timersRef.current.clear();
+    entriesRef.current = {};
+    setEntries({});
+  }, []);
 
   const flushNote = useCallback(
     async (id: string | null) => {
@@ -118,8 +136,8 @@ export function useNoteDraftStore(
       if (entry.dirty || entry.status === 'saving' || entry.status === 'error' || entry.status === 'readonly') {
         return { value: entry.value, status: entry.status, dirty: entry.dirty };
       }
-      // 已落盘态：若服务端值与已存值一致展示 saved，否则使用最新服务端值
-      if (entry.value === serverValue) {
+      // 已落盘态：只要服务端值与已存值一致，或服务端返回的仍是此前已覆盖的旧快照，都保留最新已保存内容；仅真实外部变更（如备份恢复）才采用 serverValue
+      if (entry.value === serverValue || entry.knownServerValues.includes(serverValue)) {
         return { value: entry.value, status: entry.status, dirty: false };
       }
       return { value: serverValue, status: 'idle', dirty: false };
@@ -146,8 +164,9 @@ export function useNoteDraftStore(
       updateDraft,
       flushNote,
       flushAll,
+      clearAll,
       retryNote: commitId,
     }),
-    [getDraft, updateDraft, flushNote, flushAll, commitId]
+    [getDraft, updateDraft, flushNote, flushAll, clearAll, commitId]
   );
 }

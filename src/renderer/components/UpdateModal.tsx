@@ -21,6 +21,23 @@ function formatPatchSize(bytes?: number): string {
   return `约 ${(bytes / 1048576).toFixed(1)} MB`;
 }
 
+function compareVersionStr(a: string, b: string): number {
+  const [coreA, preA = ''] = a.replace(/^v/i, '').split('-', 2);
+  const [coreB, preB = ''] = b.replace(/^v/i, '').split('-', 2);
+  const pa = coreA.split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = coreB.split('.').map((x) => parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  if (!preA && preB) return 1;
+  if (preA && !preB) return -1;
+  if (preA !== preB) return preA.localeCompare(preB, undefined, { numeric: true });
+  return 0;
+}
+
 /**
  * 右下角精致桌面级更新浮卡（去除土味大紫蓝渐变横幅，保持克制商业质感）
  */
@@ -37,12 +54,18 @@ export const UpdateModal: React.FC<Props> = ({
   if (!open || (!rulesUpdate?.hasUpdate && !appUpdate?.hasUpdate)) return null;
 
   const showAppCard = Boolean(appUpdate?.hasUpdate);
-  const showRulesCard = Boolean(rulesUpdate?.hasUpdate && !showAppCard);
   const isHotPatch = Boolean(showAppCard && appUpdate?.updateMode === 'hot_patch');
   const isStagedReady = Boolean(isHotPatch && appUpdate?.stagedReady);
-  const includesRulesUpgrade = Boolean(
-    showAppCard && (rulesUpdate?.hasUpdate || appUpdate?.includedRulesVersion)
+  // 只有当热更包确实内置了 >= 当前最新 rulesUpdate 版本的规则库时，才合并展示；否则允许用户独立秒更网站清单
+  const appCoversLatestRules = Boolean(
+    showAppCard &&
+      isHotPatch &&
+      appUpdate?.includedRulesVersion &&
+      (!rulesUpdate?.hasUpdate ||
+        compareVersionStr(appUpdate.includedRulesVersion, rulesUpdate.latestVersion) >= 0)
   );
+  const showRulesCard = Boolean(rulesUpdate?.hasUpdate && (!showAppCard || !appCoversLatestRules));
+  const includesRulesUpgrade = appCoversLatestRules;
   const isAnyForce = Boolean(
     (rulesUpdate?.hasUpdate && rulesUpdate.forceUpdate) ||
       (appUpdate?.hasUpdate && appUpdate.forceUpdate)

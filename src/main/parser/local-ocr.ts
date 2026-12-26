@@ -30,7 +30,8 @@ function getSystemPowerShellPath(): string {
 }
 
 /**
- * 清洗 Windows.Media.Ocr 中文识别时在汉字/数字之间自动插入的多余空格（M0 实测验证项）
+ * 清洗 Windows.Media.Ocr 中文识别时在汉字/中文标点之间自动插入的多余空格（M0 实测验证项）
+ * 注意：严禁粘连两个纯数字之间的空格（如 "2026-12-1 8:00" 绝不能粘成 "2026-12-18:00"！）
  */
 export function normalizeWinOcrText(raw: string): string {
   if (!raw) return '';
@@ -38,14 +39,35 @@ export function normalizeWinOcrText(raw: string): string {
     .split(/\r?\n/)
     .map((line) =>
       line
-        // 连续两次清理汉字/数字/中文标点间空格，保留英文单词空格
-        .replace(/([\u4e00-\u9fa5\d：:，,、；;（）()《》\-~～])\s+(?=[\u4e00-\u9fa5\d：:，,、；;（）()《》\-~～])/g, '$1')
-        .replace(/([\u4e00-\u9fa5\d：:，,、；;（）()《》\-~～])\s+(?=[\u4e00-\u9fa5\d：:，,、；;（）()《》\-~～])/g, '$1')
+        // 清理 汉字/标点 与 汉字/数字/标点 间空格，以及 冒号两侧数字空格（17 : 00 -> 17:00），保留数字与数字间的日期时间分隔空格
+        .replace(/([\u4e00-\u9fa5：，、；（）《》\-~～])\s+(?=[\u4e00-\u9fa5\d：，、；（）《》\-~～])/g, '$1')
+        .replace(/([\u4e00-\u9fa5：，、；（）《》\-~～])\s+(?=[\u4e00-\u9fa5\d：，、；（）《》\-~～])/g, '$1')
+        .replace(/(\d)\s+(?=[\u4e00-\u9fa5：，、；（）《》])/g, '$1')
+        .replace(/(\d)\s*([:：])\s*(\d)/g, '$1$2$3')
         .replace(/\s{2,}/g, ' ')
         .trim()
     )
     .filter(Boolean)
     .join('\n');
+}
+
+function cleanupStaleOcrSlices(): void {
+  try {
+    const tmpDir = os.tmpdir();
+    const cutoff = Date.now() - 3600 * 1000;
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!name.startsWith('qilu-ocr-slice-') && !name.startsWith('qilu-ocr-')) continue;
+      const full = path.join(tmpDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs < cutoff) fs.unlinkSync(full);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function runOcrScriptArgs(args: string[], timeoutMs: number): Promise<Record<string, unknown>> {
@@ -112,7 +134,10 @@ export async function probeLocalOcrCapability(forceReprobe = false): Promise<Ocr
     maxImageDimension: typeof res.maxImageDimension === 'number' ? res.maxImageDimension : undefined,
     reason: typeof res.reason === 'string' ? res.reason : undefined,
   };
-  cachedCapability = info;
+  // 冷启动瞬时超时或进程执行异常不永久锁死缓存，允许下次自动重试
+  if (info.available || (info.reason !== 'timeout' && info.reason !== 'exec_failed')) {
+    cachedCapability = info;
+  }
   return info;
 }
 
@@ -147,12 +172,39 @@ export async function runLocalOcrOnImageBuffer(
     return { ok: false, text: '', imageSha256, reason: cap.reason || 'ocr_unavailable' };
   }
 
-  const cleanExt = /^(png|jpg|jpeg|bmp|webp)$/i.test(extHint) ? extHint.toLowerCase() : 'png';
+  const isWebpMagic =
+    imgBuf.length >= 12 &&
+    imgBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    imgBuf.subarray(8, 12).toString('ascii') === 'WEBP';
+  const cleanExt = isWebpMagic
+    ? 'webp'
+    : /^(png|jpg|jpeg|bmp|webp)$/i.test(extHint)
+    ? extHint.toLowerCase()
+    : 'png';
 
   const task = async (): Promise<LocalOcrResult> => {
-    const tmpFile = path.join(os.tmpdir(), `qilu-ocr-${process.pid}-${crypto.randomBytes(6).toString('hex')}.${cleanExt}`);
+    cleanupStaleOcrSlices();
+    // GDI+ 不支持 WebP，如 Electron 运行时可用则先无损转 PNG 再交给 win-ocr.ps1
+    let effectiveBuf = imgBuf;
+    let effectiveExt = cleanExt;
+    if (cleanExt === 'webp') {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { nativeImage } = require('electron');
+        if (nativeImage) {
+          const img = nativeImage.createFromBuffer(imgBuf);
+          if (!img.isEmpty()) {
+            effectiveBuf = img.toPNG();
+            effectiveExt = 'png';
+          }
+        }
+      } catch {
+        // fall through to raw file
+      }
+    }
+    const tmpFile = path.join(os.tmpdir(), `qilu-ocr-${process.pid}-${crypto.randomBytes(6).toString('hex')}.${effectiveExt}`);
     try {
-      await fs.promises.writeFile(tmpFile, imgBuf);
+      await fs.promises.writeFile(tmpFile, effectiveBuf);
       const res = await runOcrScriptArgs(['-FilePath', tmpFile], 18000);
       if (!res.ok || typeof res.text !== 'string') {
         return {
