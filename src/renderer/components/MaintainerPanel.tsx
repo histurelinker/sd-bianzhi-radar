@@ -52,7 +52,7 @@ const EMPTY_FORM: SourceConfig = {
 
 function suggestNextPatch(ver: string): string {
   const parts = ver.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
-  if (parts.length < 3) return '2.1.1';
+  if (parts.length < 3) return '2.2.1';
   return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
 }
 
@@ -355,7 +355,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                     versionDirtyRef.current = true;
                     setNextAppVersion(e.target.value);
                   }}
-                  placeholder="2.1.1"
+                  placeholder="2.2.1"
                   className="w-24 h-8 rounded-lg border border-slate-200 bg-[#F8F9FB] focus:bg-white px-2.5 text-[12.5px] font-mono focus:outline-none focus:border-[#1D4ED8]"
                 />
                 <input

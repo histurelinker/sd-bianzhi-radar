@@ -995,7 +995,7 @@ export default function App() {
     }
   }, [currentFilter, profileActive, filters.fitMode, showToast]);
 
-  const appVersion = meta?.appVersion || '2.1.1';
+  const appVersion = meta?.appVersion || '2.2.0';
 
   if (meta && (meta.bootPhase === 'safe_mode' || meta.dbRecoveryMode) && !ignoreSafeMode) {
     return (
