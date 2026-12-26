@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
-  "sequence": 3,
-  "version": "2.1.1",
-  "publishedAt": "2026-12-26T15:34:00.328Z",
-  "changelog": "v2.1.1 稳定性与精准度全面升级：优化跨年报名与考务时间识别，修复专业括号限定、学历年龄放宽及区县户籍匹配误差；升级 PDF/Word 岗位表离线拆解与长图识图稳定性，修复窄屏抽屉切换与个人备忘保存偶发异常；优化阶段化考务提醒逻辑并进一步提升连接安全性与安装包体积。",
+  "sequence": 4,
+  "version": "2.2.0",
+  "publishedAt": "2026-12-26T17:13:54.527Z",
+  "changelog": "v2.2.0 界面与交互体验全面升级：新增深色护眼主题（支持跟随系统且冷启动无白闪）与紧凑高密列表模式；公告列表全面升级流畅滚动体验，优化未读对比与信息防截断；详情页与大屏岗位表自动聚焦可报岗位、合并重复报名提示并自动隐藏空白年龄列；个人条件新增教育部专业目录与 6 位代码实时联想及底部常驻保存条；报考日历新增待补录考务提醒与节点筛选，我的报考支持点击顶部卡片一键筛选并实时显示截止倒计时。",
   "installerFileName": "QiluBianzhiRadar-Setup-2.1.1-x64.exe",
   "installerVersion": "2.1.1",
   "sha256": "6ec4cb056c722e3a0ad48102ab25581a097cb2b1cb9ee2aa899228aa0e6e0d4c",
@@ -11,12 +11,12 @@
   "releaseTag": "v2.1.1",
   "runtimeCompat": 2,
   "hotPatch": {
-    "version": "2.1.1",
+    "version": "2.2.0",
     "runtimeCompat": 2,
-    "fileName": "QiluBianzhiRadar-Patch-2.1.1.json.gz",
-    "releaseTag": "v2.1.1",
-    "sha256": "aa446d6fee6b62bb6c6b78b005f1bc73cb0063bec266783246a12bad07dd8fff",
-    "sizeBytes": 444628,
+    "fileName": "QiluBianzhiRadar-Patch-2.2.0.json.gz",
+    "releaseTag": "v2.2.0",
+    "sha256": "fedf1395bfd4b879c942b930531acc93a7d438afd725bb96f40faac7f1ff88a4",
+    "sizeBytes": 456800,
     "rulesVersion": "2026.12.20.1"
   },
   "rolloutAll": true,
@@ -25,6 +25,6 @@
     "algorithm": "ed25519",
     "keyId": "qilu-root-2026-v1",
     "purpose": "app_manifest",
-    "signature": "ZSs6tgll34SyYzWBMQm5gPnLmARr5wi8Y+waUtOCSn8Zo3ovXg7XkuJrYZonItCcmhqDg+aQacJgyiJ0BKk9AA=="
+    "signature": "R+L4UEbEJfELMIjMl8DtqhGijDRDsV7i0Yb8R5LjpXkVOScXv5/KeMelmcAO8WX6zBtx54l/eVczAw///Xh1Aw=="
   }
 }
