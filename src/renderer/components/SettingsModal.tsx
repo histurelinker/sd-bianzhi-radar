@@ -8,11 +8,14 @@ import {
   KeyRound,
   Loader2,
   MapPin,
+  Monitor,
+  Moon,
   RefreshCw,
   Save,
   ScanText,
   Shield,
   Sparkles,
+  Sun,
   Wrench,
   X,
 } from 'lucide-react';
@@ -30,6 +33,10 @@ interface Props {
   appVersion: string;
   rulesVersion: string;
   totalSources?: number;
+  themeMode: 'light' | 'system' | 'dark';
+  density: 'standard' | 'compact';
+  onChangeTheme: (theme: 'light' | 'system' | 'dark') => void;
+  onChangeDensity: (density: 'standard' | 'compact') => void;
   onClose: () => void;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
   onCheckUpdateNow: () => Promise<void>;
@@ -72,6 +79,10 @@ export const SettingsModal: React.FC<Props> = ({
   appVersion,
   rulesVersion,
   totalSources,
+  themeMode,
+  density,
+  onChangeTheme,
+  onChangeDensity,
   onClose,
   onSave,
   onCheckUpdateNow,
@@ -264,7 +275,7 @@ export const SettingsModal: React.FC<Props> = ({
   });
 
   const navItems: Array<{ key: SettingsSectionKey; label: string; icon: React.ReactNode }> = [
-    { key: 'general', label: '重点关注城市', icon: <MapPin className="w-4 h-4" /> },
+    { key: 'general', label: '外观与城市', icon: <MapPin className="w-4 h-4" /> },
     { key: 'guardian', label: '守护与刷新', icon: <Bell className="w-4 h-4" /> },
     { key: 'backup', label: '识图与备份', icon: <ScanText className="w-4 h-4" /> },
     { key: 'ai', label: 'AI 复核助手', icon: <Sparkles className="w-4 h-4" /> },
@@ -338,7 +349,71 @@ export const SettingsModal: React.FC<Props> = ({
 
           <div className="flex-1 overflow-y-auto p-6 space-y-5 text-[12.5px]">
             {section === 'general' && (
-              <div className="space-y-4">
+              <div className="space-y-5">
+                {/* 外观主题与阅读密度（点击即时生效并自动记忆） */}
+                <div className="space-y-3 pb-4 border-b border-slate-100">
+                  <div>
+                    <h3 className="text-[14px] font-semibold text-[#0F172A]">外观主题与列表密度</h3>
+                    <p className="text-[12px] text-[#5B677A] mt-0.5">
+                      即时生效并自动记住，夜间刷公告可随时切至深色护眼模式。
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] font-medium text-[#334155]">界面主题</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([
+                          { key: 'light', label: '浅色', icon: <Sun className="w-3.5 h-3.5" /> },
+                          { key: 'system', label: '跟随系统', icon: <Monitor className="w-3.5 h-3.5" /> },
+                          { key: 'dark', label: '深色护眼', icon: <Moon className="w-3.5 h-3.5" /> },
+                        ] as const).map((opt) => {
+                          const active = themeMode === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => onChangeTheme(opt.key)}
+                              className={`h-8 px-2 rounded-lg border text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8] font-semibold'
+                                  : 'bg-white border-slate-200/90 text-[#334155] hover:bg-[#F8F9FB]'
+                              }`}
+                            >
+                              {opt.icon}
+                              <span>{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] font-medium text-[#334155]">列表信息密度</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {([
+                          { key: 'standard', label: '标准舒适' },
+                          { key: 'compact', label: '紧凑高密' },
+                        ] as const).map((opt) => {
+                          const active = density === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => onChangeDensity(opt.key)}
+                              className={`h-8 px-2.5 rounded-lg border text-[12px] font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8] font-semibold'
+                                  : 'bg-white border-slate-200/90 text-[#334155] hover:bg-[#F8F9FB]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <div>
                   <h3 className="text-[14px] font-semibold text-[#0F172A]">重点关注地市</h3>
                   <p className="text-[12px] text-[#5B677A] mt-0.5">

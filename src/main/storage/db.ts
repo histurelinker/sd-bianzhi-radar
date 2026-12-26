@@ -2995,7 +2995,14 @@ export class RadarDatabase {
 
   saveUiPreferences(patch: Partial<UiPreferences>): UiPreferences {
     const cur = this.getSettings().uiPreferences || {};
-    const merged: UiPreferences = { ...cur, ...patch };
+    const cleanPatch: Partial<UiPreferences> = { ...patch };
+    if (cleanPatch.theme !== undefined && !['light', 'system', 'dark'].includes(cleanPatch.theme)) {
+      delete cleanPatch.theme;
+    }
+    if (cleanPatch.density !== undefined && !['standard', 'compact'].includes(cleanPatch.density)) {
+      delete cleanPatch.density;
+    }
+    const merged: UiPreferences = { ...cur, ...cleanPatch };
     this.saveSettings({ uiPreferences: merged }, { priority: 'normal', invalidateMatchCache: false });
     return merged;
   }

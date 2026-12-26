@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   Download,
   Edit3,
   Plus,
@@ -69,6 +70,8 @@ export const MaintainerPanel: React.FC<Props> = ({
 }) => {
   const [layerFilter, setLayerFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'default' | 'error_first' | 'latency_desc' | 'found_desc' | 'failures_desc'>('default');
+  const [onlySlow, setOnlySlow] = useState(false);
   const [kw, setKw] = useState('');
   const [editing, setEditing] = useState<SourceConfig | null>(null);
 
@@ -122,33 +125,69 @@ export const MaintainerPanel: React.FC<Props> = ({
     let err = 0;
     let enabledErr = 0;
     let idle = 0;
+    let slowCount = 0;
+    let errTimeout = 0;
+    let errHttp = 0;
+    let errNetwork = 0;
     for (const s of sources) {
-      const st = healthMap.get(s.id)?.status || 'idle';
+      const h = healthMap.get(s.id);
+      const st = h?.status || 'idle';
+      if ((h?.latencyMs || 0) >= 3000) slowCount++;
       if (st === 'ok') ok++;
       else if (st === 'warn') warn++;
       else if (st === 'error') {
         err++;
         if (s.enabled) enabledErr++;
+        const msg = (h?.errorMessage || '').toLowerCase();
+        if (/超时|timeout|aborted/.test(msg)) errTimeout++;
+        else if (/http\s*[45]\d\d/.test(msg)) errHttp++;
+        else errNetwork++;
       } else idle++;
     }
-    return { ok, warn, err, enabledErr, idle };
+    return { ok, warn, err, enabledErr, idle, slowCount, errTimeout, errHttp, errNetwork };
   }, [sources, healthMap]);
 
-  const filtered = sources.filter((s) => {
-    if (layerFilter && s.layer !== layerFilter) return false;
-    const st = healthMap.get(s.id)?.status || 'idle';
-    if (statusFilter && st !== statusFilter) return false;
-    if (kw.trim()) {
-      const q = kw.trim().toLowerCase();
-      return (
-        s.name.toLowerCase().includes(q) ||
-        s.city.toLowerCase().includes(q) ||
-        (s.county || '').toLowerCase().includes(q) ||
-        s.url.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const filtered = useMemo(() => {
+    const base = sources.filter((s) => {
+      if (layerFilter && s.layer !== layerFilter) return false;
+      const h = healthMap.get(s.id);
+      const st = h?.status || 'idle';
+      if (statusFilter && st !== statusFilter) return false;
+      if (onlySlow && (h?.latencyMs || 0) < 3000) return false;
+      if (kw.trim()) {
+        const q = kw.trim().toLowerCase();
+        return (
+          s.name.toLowerCase().includes(q) ||
+          s.city.toLowerCase().includes(q) ||
+          (s.county || '').toLowerCase().includes(q) ||
+          s.url.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+    if (sortBy === 'default') return base;
+    const statusRank: Record<string, number> = { error: 0, warn: 1, idle: 2, ok: 3 };
+    return [...base].sort((a, b) => {
+      const ha = healthMap.get(a.id);
+      const hb = healthMap.get(b.id);
+      if (sortBy === 'error_first') {
+        const ra = statusRank[ha?.status || 'idle'] ?? 2;
+        const rb = statusRank[hb?.status || 'idle'] ?? 2;
+        if (ra !== rb) return ra - rb;
+        return (hb?.consecutiveFailures || 0) - (ha?.consecutiveFailures || 0);
+      }
+      if (sortBy === 'latency_desc') {
+        return (hb?.latencyMs ?? -1) - (ha?.latencyMs ?? -1);
+      }
+      if (sortBy === 'found_desc') {
+        return (hb?.foundCount ?? -1) - (ha?.foundCount ?? -1);
+      }
+      if (sortBy === 'failures_desc') {
+        return (hb?.consecutiveFailures || 0) - (ha?.consecutiveFailures || 0);
+      }
+      return 0;
+    });
+  }, [sources, healthMap, layerFilter, statusFilter, onlySlow, kw, sortBy]);
 
   const handleSaveForm = async () => {
     if (!editing || !editing.name.trim() || !editing.url.trim()) return;
@@ -404,7 +443,7 @@ export const MaintainerPanel: React.FC<Props> = ({
               size="sm"
               value={statusFilter}
               onChange={setStatusFilter}
-              className="w-48"
+              className="w-44"
               options={[
                 { value: '', label: '全部体检状态' },
                 { value: 'ok', label: `正常抓到公告 (${summary.ok})` },
@@ -413,6 +452,35 @@ export const MaintainerPanel: React.FC<Props> = ({
                 { value: 'idle', label: `尚未测试 (${summary.idle})` },
               ]}
             />
+
+            <SelectMenu
+              size="sm"
+              value={sortBy}
+              onChange={(v) => setSortBy(v as typeof sortBy)}
+              icon={<ArrowUpDown className="w-3.5 h-3.5" />}
+              className="w-40"
+              options={[
+                { value: 'default', label: '默认排序' },
+                { value: 'error_first', label: '异常站点优先' },
+                { value: 'failures_desc', label: '连续失败最多' },
+                { value: 'latency_desc', label: '响应耗时最长' },
+                { value: 'found_desc', label: '抓到公告最多' },
+              ]}
+            />
+
+            {(summary.slowCount > 0 || onlySlow) && (
+              <button
+                type="button"
+                onClick={() => setOnlySlow((v) => !v)}
+                className={`h-8 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer transition-colors tabular-nums ${
+                  onlySlow
+                    ? 'bg-[#EEF3FF] border-[#1D4ED8] text-[#1D4ED8]'
+                    : 'bg-white border-slate-200 text-[#475569] hover:bg-[#F3F5F8]'
+                }`}
+              >
+                慢站点 ≥3s ({summary.slowCount})
+              </button>
+            )}
 
             {summary.enabledErr > 0 && (
               <button
@@ -446,6 +514,24 @@ export const MaintainerPanel: React.FC<Props> = ({
             )}
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#5B677A] tabular-nums">
+            {summary.err > 0 && (
+              <>
+                <span>当前异常分布：</span>
+                <span className="px-2 py-0.5 rounded-md bg-rose-50 border border-rose-200/80 text-rose-700">
+                  超时 {summary.errTimeout}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200/80 text-amber-800">
+                  HTTP 4xx/5xx {summary.errHttp}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[#475569]">
+                  TLS / 连接异常 {summary.errNetwork}
+                </span>
+              </>
+            )}
+            <span className="ml-auto">当前筛选命中 {filtered.length} / {sources.length} 站</span>
+          </div>
+
           {/* 监控源列表 */}
           <div className="rounded-xl border border-slate-200/85 bg-white overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div className="overflow-x-auto">
@@ -456,12 +542,46 @@ export const MaintainerPanel: React.FC<Props> = ({
                     <th className="px-3 py-2.5 w-[34%]">站点名称与网址</th>
                     <th className="px-3 py-2.5 w-[17%]">地区 / 层级</th>
                     <th className="px-3 py-2.5 w-[13%]">适配器</th>
-                    <th className="px-3 py-2.5 w-[24%]">健康状态</th>
+                    <th className="px-3 py-2.5 w-[24%]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((cur) =>
+                            cur === 'error_first' ? 'latency_desc' : cur === 'latency_desc' ? 'found_desc' : 'error_first'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 hover:text-[#1D4ED8] cursor-pointer"
+                        title="点击切换按异常优先 / 耗时 / 条数排序"
+                      >
+                        <span>健康状态</span>
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
                     <th className="px-3 py-2.5 w-[108px] text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/70">
-                  {filtered.map((s) => {
+                  {filtered.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 px-6 text-center text-[13px] text-[#5B677A]">
+                        <div>当前筛选条件下暂无匹配站点</div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLayerFilter('');
+                            setStatusFilter('');
+                            setOnlySlow(false);
+                            setKw('');
+                            setSortBy('default');
+                          }}
+                          className="mt-2.5 h-7 px-3 rounded-lg bg-[#EEF3FF] text-[#1D4ED8] text-[12px] font-medium cursor-pointer"
+                        >
+                          重置全部筛选
+                        </button>
+                      </td>
+                    </tr>
+                  ) : (
+                  filtered.map((s) => {
                     const h = healthMap.get(s.id);
                     const st = h?.status || 'idle';
                     const badgeClass =
@@ -571,7 +691,7 @@ export const MaintainerPanel: React.FC<Props> = ({
                         </td>
                       </tr>
                     );
-                  })}
+                  }))}
                 </tbody>
               </table>
             </div>

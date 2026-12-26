@@ -19,6 +19,7 @@ interface Props {
   item: Announcement;
   selected: boolean;
   sessionMode: SessionMode;
+  density?: 'standard' | 'compact';
   nowMs: number;
   todayYmd: string;
   onSelect: (id: string) => void;
@@ -58,9 +59,11 @@ function formatCompactCountdown(
  * - 右侧快捷收藏与原文图标固定占位防跳动（建议二），兼容键盘聚焦操作
  */
 export const AnnouncementRow: React.FC<Props> = React.memo(
-  ({ item, selected, sessionMode, nowMs, onSelect, onToggleBookmark, onOpenExternal }) => {
+  ({ item, selected, sessionMode, density = 'standard', nowMs, onSelect, onToggleBookmark, onOpenExternal }) => {
     const isTrial = sessionMode === 'trial';
+    const isCompact = density === 'compact';
     const isUnread = !isTrial && !item.isRead && item.status !== 'expired';
+    const isReadMuted = !isTrial && item.isRead && !selected;
     const isTodayNew = isTimestampLocalToday(item.firstSeenAt, new Date(nowMs));
 
     const statusTone = getStatusTone(item.status);
@@ -80,8 +83,10 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
         data-announcement-id={item.id}
         aria-current={selected ? 'true' : undefined}
         onClick={() => onSelect(item.id)}
-        className={`group relative px-4 py-3 border-b border-slate-200/75 transition-colors cursor-pointer ${
-          selected ? 'bg-[#EEF3FF]/85' : 'bg-white hover:bg-[#F7F9FC]'
+        className={`group relative border-b border-slate-200/75 transition-colors cursor-pointer ${
+          isCompact ? 'px-3.5 py-2' : 'px-4 py-3'
+        } ${
+          selected ? 'bg-[#EEF3FF]/85' : isReadMuted ? 'bg-[#FAFBFD]/65 hover:bg-[#F7F9FC]' : 'bg-white hover:bg-[#F7F9FC]'
         }`}
       >
         {/* 左侧 3px 竖向状态指示条 */}
@@ -177,27 +182,33 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
           </div>
         </div>
 
-        {/* 第 2 行：高可读 2 行净标题（按钮语义与右侧快捷图标平级，消除交互嵌套） */}
-        <h3 className="mt-1.5">
+        {/* 第 2 行：高可读净标题（拉开未读与已读视觉权重，紧凑模式单行省屏） */}
+        <h3 className={isCompact ? 'mt-1' : 'mt-1.5'}>
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               onSelect(item.id);
             }}
-            className={`w-full text-left text-[13.5px] leading-[1.45] line-clamp-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:underline ${
-              isUnread
+            className={`w-full text-left leading-[1.45] transition-colors cursor-pointer focus-visible:outline-none focus-visible:underline ${
+              isCompact ? 'text-[13px] line-clamp-1' : 'text-[13.5px] line-clamp-2'
+            } ${
+              selected
                 ? 'font-semibold text-[#0F172A]'
-                : 'font-medium text-[#334155]'
-            } ${selected ? 'text-[#0F172A]' : 'group-hover:text-[#1D4ED8]'}`}
+                : isUnread
+                ? 'font-semibold text-[#0F172A] group-hover:text-[#1D4ED8]'
+                : isReadMuted
+                ? 'font-normal text-[#475569] group-hover:text-[#1D4ED8]'
+                : 'font-medium text-[#334155] group-hover:text-[#1D4ED8]'
+            }`}
           >
             {item.title}
           </button>
         </h3>
 
-        {/* 第 3 行：唯一强语义决策结论 + 1个核心岗位/元数亮点 */}
-        <div className="mt-2 flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+        {/* 第 3 行：唯一强语义决策结论 + 1个核心岗位/元数亮点（严控 flex min-w-0 杜绝字符硬截断与右侧招录数贴撞） */}
+        <div className={`${isCompact ? 'mt-1.5' : 'mt-2'} flex items-center justify-between gap-2.5 min-w-0`}>
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
             {eligStatus !== 'unset' && (
               <SemanticBadge
                 tone={eligTone}
@@ -218,19 +229,22 @@ export const AnnouncementRow: React.FC<Props> = React.memo(
                 命中 {item.searchHitPositions} 岗
               </span>
             ) : topPos ? (
-              <span className="text-[12px] text-[#475569] truncate">
+              <span className="text-[12px] text-[#475569] truncate min-w-0">
                 {topPos.postName || topPos.unit}
                 {topPos.headcount ? ` (${topPos.headcount}人)` : ''}
               </span>
             ) : firstSoftReminder ? (
-              <span className="inline-flex items-center gap-1 text-[11.5px] text-amber-800 truncate">
+              <span
+                className="inline-flex items-center gap-1 min-w-0 max-w-full text-[11.5px] text-amber-800"
+                title={firstSoftReminder.label}
+              >
                 <AlertCircle className="w-3 h-3 shrink-0 text-amber-600" />
-                {firstSoftReminder.label}
+                <span className="truncate">{firstSoftReminder.label}</span>
               </span>
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2 text-[11.5px] text-[#5B677A] shrink-0 tabular-nums">
+          <div className="flex items-center gap-2 text-[11.5px] text-[#5B677A] shrink-0 tabular-nums pl-1">
             {item.headcount ? <span>招{item.headcount}人</span> : null}
             {posCount > 0 ? <span>{posCount}岗</span> : null}
           </div>

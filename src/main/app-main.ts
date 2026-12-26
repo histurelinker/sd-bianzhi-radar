@@ -11,6 +11,7 @@ import {
   IpcMainInvokeEvent,
   Menu,
   nativeImage,
+  nativeTheme,
   net,
   Notification,
   powerMonitor,
@@ -1025,6 +1026,34 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       });
     };
 
+    handleIpc('app:set-theme-overlay', (_ev, isDark: boolean, themeMode?: 'light' | 'system' | 'dark') => {
+      try {
+        if (themeMode === 'light' || themeMode === 'system' || themeMode === 'dark') {
+          nativeTheme.themeSource = themeMode;
+        } else {
+          nativeTheme.themeSource = Boolean(isDark) ? 'dark' : 'light';
+        }
+      } catch {
+        // ignore
+      }
+      const dark = themeMode === 'system' ? nativeTheme.shouldUseDarkColors : Boolean(isDark);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          mainWindow.setBackgroundColor(dark ? '#0B1220' : '#F3F5F8');
+          if (process.platform === 'win32' && typeof mainWindow.setTitleBarOverlay === 'function') {
+            mainWindow.setTitleBarOverlay({
+              color: dark ? '#0B1220' : '#F3F5F8',
+              symbolColor: dark ? '#CBD5E1' : '#475569',
+              height: 40,
+            });
+          }
+        } catch {
+          // ignore unsupported platform overlay
+        }
+      }
+      return dark;
+    });
+
     handleIpc('app:get-meta', () => ({
       bootId: ctx.bootId,
       bootPhase: ctx.bootPhase,
@@ -1649,6 +1678,16 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
     }
 
     const isWin = process.platform === 'win32';
+    const initialThemeMode = prefs.theme === 'dark' || prefs.theme === 'system' ? prefs.theme : 'light';
+    try {
+      nativeTheme.themeSource = initialThemeMode;
+    } catch {
+      // ignore
+    }
+    const initialDark =
+      initialThemeMode === 'dark' || (initialThemeMode === 'system' && nativeTheme.shouldUseDarkColors);
+    const initialBg = initialDark ? '#0B1220' : '#F3F5F8';
+    const initialSymbol = initialDark ? '#CBD5E1' : '#475569';
     mainWindow = new BrowserWindow({
       x: safeX,
       y: safeY,
@@ -1656,7 +1695,7 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
       height,
       minWidth: 920,
       minHeight: 680,
-      backgroundColor: '#F3F5F8',
+      backgroundColor: initialBg,
       title: '齐鲁编制雷达 — 山东考编与国企招聘助手',
       show: !IS_SMOKE_TEST && !initialHidden,
       autoHideMenuBar: true,
@@ -1664,8 +1703,8 @@ export function startRadarApp(ctx: RuntimeLaunchContext): void {
         ? {
             titleBarStyle: 'hidden' as const,
             titleBarOverlay: {
-              color: '#F3F5F8',
-              symbolColor: '#475569',
+              color: initialBg,
+              symbolColor: initialSymbol,
               height: 40,
             },
           }

@@ -18,6 +18,7 @@ import {
   expandUserMajors,
   matchMajorRequirement,
   normalizeMajorToken,
+  searchMoeMajors,
 } from '../shared/major-taxonomy';
 import {
   assertPathInsideRoot,
@@ -852,4 +853,47 @@ test('v2.1.1 专业目录与资格匹配：代码隔离、括号排除/仅限、
   });
   const evalCet = evaluateAnnouncementFit(annCet, cet6Profile);
   assert.notEqual(evalCet.positionResults[0].eligibilityStatus, 'ineligible');
+});
+
+test('v2.2.0 专业联想检索与外观偏好持久化：支持代码/简称/大类/全角括号联想、重名去重与主题密度白名单校验', async () => {
+  const byCode = searchMoeMajors('080902', 6);
+  assert.ok(byCode.some((x) => x.name === '软件工程' && x.code === '080902'));
+
+  const byPrefixedCode = searchMoeMajors('B080902', 6);
+  assert.ok(byPrefixedCode.some((x) => x.name === '软件工程'));
+
+  const byFullWidthParen = searchMoeMajors('法律（非法学）', 6);
+  assert.ok(byFullWidthParen.some((x) => x.name.includes('法律') && x.name.includes('非法学')));
+
+  // 重名多代码专业按专业名去重，避免下拉出现多个重复“软件工程”
+  const dedupedSw = searchMoeMajors('软件工程', 8);
+  assert.equal(dedupedSw.filter((x) => x.name === '软件工程').length, 1);
+
+  const byAlias = searchMoeMajors('MBA', 6);
+  assert.ok(byAlias.some((x) => x.name === '工商管理'));
+
+  const byCategory = searchMoeMajors('计算机类', 6);
+  assert.ok(byCategory.some((x) => x.name === '计算机类' && x.isCategory));
+
+  assert.equal(searchMoeMajors('   ', 6).length, 0);
+
+  const dir = makeTempDir('qilu-prefs-v220-');
+  const db = new RadarDatabase(path.join(dir, 'radar.db'), SQL_WASM);
+  await db.init();
+  try {
+    const saved = db.saveUiPreferences({ theme: 'dark', density: 'compact' });
+    assert.equal(saved.theme, 'dark');
+    assert.equal(saved.density, 'compact');
+
+    // 非法枚举值必须被忽略，不能污染已保存偏好
+    const afterBad = db.saveUiPreferences({
+      theme: 'hacker' as unknown as 'dark',
+      density: 'huge' as unknown as 'compact',
+    });
+    assert.equal(afterBad.theme, 'dark');
+    assert.equal(afterBad.density, 'compact');
+    await db.flushAndCloseAsync();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

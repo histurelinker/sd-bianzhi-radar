@@ -6,8 +6,10 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   CandidateProfile,
@@ -20,7 +22,7 @@ import {
   UniversityTier,
 } from '@shared/types';
 import { SHANDONG_REGIONS } from '@shared/shandong-regions';
-import { expandUserMajors } from '@shared/major-taxonomy';
+import { expandUserMajors, searchMoeMajors } from '@shared/major-taxonomy';
 import { calculateAgeYears, DEFAULT_CANDIDATE_PROFILE } from '@shared/matcher';
 import { SelectMenu } from './ui/SelectMenu';
 import { Switch } from './ui/Switch';
@@ -34,6 +36,7 @@ interface Props {
     onClick: () => void;
   };
   showPauseAndReset?: boolean;
+  stickyFooter?: boolean;
   onSave: (next: CandidateProfile) => Promise<void>;
 }
 
@@ -98,10 +101,17 @@ export const ProfileFormBody: React.FC<Props> = ({
   submitLabel = '保存并立即筛一遍',
   secondaryAction,
   showPauseAndReset = true,
+  stickyFooter = false,
   onSave,
 }) => {
   const [form, setForm] = useState<CandidateProfile>(profile);
-  const [majorsInput, setMajorsInput] = useState('');
+  const [selectedMajors, setSelectedMajors] = useState<string[]>(profile.majors || []);
+  const [majorQuery, setMajorQuery] = useState('');
+  const [majorDropdownOpen, setMajorDropdownOpen] = useState(false);
+  const [majorHighlightIdx, setMajorHighlightIdx] = useState(-1);
+  const [majorLimitHint, setMajorLimitHint] = useState('');
+  const majorBoxRef = useRef<HTMLDivElement>(null);
+  const majorComposingRef = useRef(false);
   const [customCertInput, setCustomCertInput] = useState('');
   const [excludeInput, setExcludeInput] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -116,7 +126,10 @@ export const ProfileFormBody: React.FC<Props> = ({
     if (lastTokenRef.current === initToken) return;
     lastTokenRef.current = initToken;
     setForm(profile);
-    setMajorsInput((profile.majors || []).join('、'));
+    setSelectedMajors((profile.majors || []).slice(0, 3));
+    setMajorQuery('');
+    setMajorLimitHint('');
+    setMajorDropdownOpen(false);
     setExcludeInput((profile.excludeKeywords || []).join('、'));
     const hasAdv = Boolean(
       profile.workYears !== null ||
@@ -131,16 +144,89 @@ export const ProfileFormBody: React.FC<Props> = ({
     setShowAdvanced(hasAdv);
   }, [initToken, profile]);
 
-  const allMajorTokens = useMemo(
-    () =>
-      majorsInput
-        .split(/[、,，;；/|\s]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 2),
-    [majorsInput]
-  );
-  const parsedMajors = useMemo(() => allMajorTokens.slice(0, 3), [allMajorTokens]);
-  const extraMajorCount = Math.max(0, allMajorTokens.length - 3);
+  useEffect(() => {
+    if (!majorDropdownOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (majorBoxRef.current && !majorBoxRef.current.contains(e.target as Node)) {
+        setMajorDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [majorDropdownOpen]);
+
+  const majorSuggestions = useMemo(() => {
+    if (selectedMajors.length >= 3) return [];
+    const q = majorQuery.trim();
+    if (!q) return [];
+    return searchMoeMajors(q, 8).filter((s) => !selectedMajors.includes(s.name));
+  }, [majorQuery, selectedMajors]);
+
+  // 合并已选标签与输入框尚未按回车的文本，确保直接点保存也不会漏掉正在输入的专业
+  const parsedMajors = useMemo(() => {
+    const pending = majorQuery
+      .split(/[、,，;；/|]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    const merged = [...selectedMajors];
+    for (const p of pending) {
+      if (!merged.includes(p)) merged.push(p);
+    }
+    return merged.slice(0, 3);
+  }, [selectedMajors, majorQuery]);
+
+  const commitMajorsFromText = (raw: string) => {
+    const tokens = raw
+      .split(/[、,，;；/|]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    if (!tokens.length) return;
+    const next = [...selectedMajors];
+    let overflow = 0;
+    for (const tok of tokens) {
+      if (next.includes(tok)) continue;
+      if (next.length >= 3) {
+        overflow += 1;
+        continue;
+      }
+      next.push(tok);
+    }
+    setSelectedMajors(next);
+    setMajorQuery('');
+    setMajorDropdownOpen(false);
+    setMajorLimitHint(
+      overflow > 0
+        ? '最多支持同时填 3 个主专业；若是跨专业考研，可在下方「更多选填条件」添加前置学历。'
+        : ''
+    );
+  };
+
+  const addMajorChip = (name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    if (selectedMajors.includes(clean)) {
+      setMajorQuery('');
+      setMajorDropdownOpen(false);
+      setMajorHighlightIdx(-1);
+      return;
+    }
+    if (selectedMajors.length >= 3) {
+      setMajorDropdownOpen(false);
+      setMajorHighlightIdx(-1);
+      setMajorLimitHint('最多支持同时填 3 个主专业，请先删掉一个再添加，或在下方添加前置学历。');
+      return;
+    }
+    setSelectedMajors((prev) => [...prev, clean]);
+    setMajorQuery('');
+    setMajorDropdownOpen(false);
+    setMajorHighlightIdx(-1);
+    setMajorLimitHint('');
+  };
+
+  const removeMajorChip = (name: string) => {
+    setSelectedMajors((prev) => prev.filter((m) => m !== name));
+    setMajorLimitHint('');
+  };
 
   const excludeTokenSet = useMemo(
     () =>
@@ -152,6 +238,73 @@ export const ProfileFormBody: React.FC<Props> = ({
       ),
     [excludeInput]
   );
+
+  const isDirty = useMemo(() => {
+    const allowPrior = form.education === 'master' || form.education === 'doctor';
+    const curPrior = allowPrior ? (form.priorEducations || []).filter((pe) => pe.major.trim().length >= 2) : [];
+    const basePrior =
+      profile.education === 'master' || profile.education === 'doctor'
+        ? (profile.priorEducations || []).filter((pe) => pe.major.trim().length >= 2)
+        : [];
+    const curGradYear =
+      form.gradStatus === 'fresh_current' || form.gradStatus === 'fresh_grace' ? form.gradYear : null;
+    const baseGradYear =
+      profile.gradStatus === 'fresh_current' || profile.gradStatus === 'fresh_grace' ? profile.gradYear : null;
+
+    const snapA = JSON.stringify({
+      education: form.education,
+      professionalTitle: form.professionalTitle,
+      fullTime: form.fullTime,
+      hasDegree: form.hasDegree,
+      majors: parsedMajors,
+      birthYearMonth: form.birthYearMonth,
+      gradStatus: form.gradStatus,
+      gradYear: curGradYear,
+      politicalStatus: form.politicalStatus,
+      workYears: form.workYears,
+      certificates: form.certificates,
+      hukouCity: form.hukouCity,
+      hukouCounty: form.hukouCounty || '',
+      originCity: form.originCity || '',
+      gender: form.gender,
+      universityTier: form.universityTier || '',
+      firstDegreeFullTime: Boolean(form.firstDegreeFullTime),
+      specialIdentities: form.specialIdentities || [],
+      priorEducations: curPrior,
+      excludeKeywords: [...excludeTokenSet].slice(0, 12),
+    });
+    const snapB = JSON.stringify({
+      education: profile.education,
+      professionalTitle: profile.professionalTitle,
+      fullTime: profile.fullTime,
+      hasDegree: profile.hasDegree,
+      majors: (profile.majors || []).slice(0, 3),
+      birthYearMonth: profile.birthYearMonth,
+      gradStatus: profile.gradStatus,
+      gradYear: baseGradYear,
+      politicalStatus: profile.politicalStatus,
+      workYears: profile.workYears,
+      certificates: profile.certificates,
+      hukouCity: profile.hukouCity,
+      hukouCounty: profile.hukouCounty || '',
+      originCity: profile.originCity || '',
+      gender: profile.gender,
+      universityTier: profile.universityTier || '',
+      firstDegreeFullTime: Boolean(profile.firstDegreeFullTime),
+      specialIdentities: profile.specialIdentities || [],
+      priorEducations: basePrior,
+      excludeKeywords: (profile.excludeKeywords || []).slice(0, 12),
+    });
+    return snapA !== snapB;
+  }, [form, parsedMajors, excludeTokenSet, profile]);
+
+  const handleRevertDraft = () => {
+    setForm(profile);
+    setSelectedMajors((profile.majors || []).slice(0, 3));
+    setMajorQuery('');
+    setMajorLimitHint('');
+    setExcludeInput((profile.excludeKeywords || []).join('、'));
+  };
 
   const expandedMajors = useMemo(() => expandUserMajors(parsedMajors), [parsedMajors]);
   const computedAge = useMemo(() => calculateAgeYears(form.birthYearMonth), [form.birthYearMonth]);
@@ -249,7 +402,9 @@ export const ProfileFormBody: React.FC<Props> = ({
       const empty = { ...DEFAULT_CANDIDATE_PROFILE };
       await onSave(empty);
       setForm(empty);
-      setMajorsInput('');
+      setSelectedMajors([]);
+      setMajorQuery('');
+      setMajorLimitHint('');
       setExcludeInput('');
     } catch {
       // error toast already surfaced by parent
@@ -346,21 +501,185 @@ export const ProfileFormBody: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* 3. 所学专业 */}
-      <section className="space-y-2 pt-4 border-t border-slate-100">
-        <div className="font-semibold text-[#0F172A] text-[13.5px]">
-          3. 所学专业
-          <span className="ml-2 text-[12px] font-normal text-[#5B677A]">支持填 1～3 个或 6 位专业代码</span>
+      {/* 3. 所学专业（教育部标准目录实时联想 + 标签胶囊，兼容自由输入与顿号粘贴） */}
+      <section className="space-y-2.5 pt-4 border-t border-slate-100">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-semibold text-[#0F172A] text-[13.5px]">
+            3. 所学专业
+            <span className="ml-2 text-[12px] font-normal text-[#5B677A]">
+              输入关键词或 6 位代码联想选择，最多 3 个
+            </span>
+          </div>
+          {selectedMajors.length > 0 && (
+            <span className="text-[11.5px] text-[#5B677A] tabular-nums">{selectedMajors.length} / 3</span>
+          )}
         </div>
-        <input
-          value={majorsInput}
-          onChange={(e) => setMajorsInput(e.target.value)}
-          placeholder="例如：软件工程、会计学、法律(非法学)、工商管理..."
-          className="w-full h-10 rounded-xl border border-slate-200/95 bg-white px-3.5 text-[13.5px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/15 focus:border-[#1D4ED8] transition-all"
-        />
-        {extraMajorCount > 0 && (
+
+        <div ref={majorBoxRef} className="relative" data-popover-open={majorDropdownOpen && majorSuggestions.length > 0 ? 'true' : undefined}>
+          <div className="min-h-[42px] rounded-xl border border-slate-200/95 bg-white px-2.5 py-1.5 flex flex-wrap items-center gap-1.5 focus-within:ring-2 focus-within:ring-[#1D4ED8]/15 focus-within:border-[#1D4ED8] transition-all">
+            {selectedMajors.map((m) => (
+              <span
+                key={m}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EEF3FF] border border-blue-200/80 text-[#1D4ED8] text-[12.5px] font-medium"
+              >
+                <span>{m}</span>
+                <button
+                  type="button"
+                  onClick={() => removeMajorChip(m)}
+                  aria-label={`移除专业 ${m}`}
+                  className="p-0.5 rounded hover:bg-blue-200/60 text-[#1D4ED8] cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+            <div className="flex-1 min-w-[180px] flex items-center gap-1.5 px-1">
+              <Search className="w-3.5 h-3.5 text-[#5B677A] shrink-0" />
+              <input
+                value={majorQuery}
+                onCompositionStart={() => {
+                  majorComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  majorComposingRef.current = false;
+                  const val = e.currentTarget.value;
+                  if (/[、,，;；]/.test(val)) {
+                    const validToks = val
+                      .split(/[、,，;；/|]+/)
+                      .map((s) => s.trim())
+                      .filter((s) => s.length >= 2);
+                    if (validToks.length > 0) {
+                      commitMajorsFromText(val);
+                      return;
+                    }
+                  }
+                  if (selectedMajors.length < 3 && val.trim()) {
+                    setMajorDropdownOpen(true);
+                    setMajorHighlightIdx(-1);
+                  }
+                }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (selectedMajors.length >= 3 && val.trim()) {
+                    setMajorQuery(val);
+                    setMajorDropdownOpen(false);
+                    setMajorLimitHint('最多支持同时填 3 个主专业，请先删掉一个再添加，或在下方添加前置学历。');
+                    return;
+                  }
+                  if (!majorComposingRef.current && /[、,，;；]/.test(val)) {
+                    const validToks = val
+                      .split(/[、,，;；/|]+/)
+                      .map((s) => s.trim())
+                      .filter((s) => s.length >= 2);
+                    if (validToks.length > 0) {
+                      commitMajorsFromText(val);
+                      return;
+                    }
+                  }
+                  setMajorQuery(val);
+                  setMajorDropdownOpen(Boolean(val.trim()) && selectedMajors.length < 3);
+                  setMajorHighlightIdx(-1);
+                }}
+                onFocus={() => {
+                  if (majorQuery.trim() && selectedMajors.length < 3) setMajorDropdownOpen(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || majorComposingRef.current) return;
+                  if (e.key === 'Backspace' && !majorQuery && selectedMajors.length > 0) {
+                    removeMajorChip(selectedMajors[selectedMajors.length - 1]);
+                    return;
+                  }
+                  if (e.key === 'ArrowDown' && majorSuggestions.length > 0) {
+                    e.preventDefault();
+                    setMajorDropdownOpen(true);
+                    setMajorHighlightIdx((i) => (i + 1) % majorSuggestions.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp' && majorSuggestions.length > 0) {
+                    e.preventDefault();
+                    setMajorHighlightIdx((i) => (i <= 0 ? majorSuggestions.length - 1 : i - 1));
+                    return;
+                  }
+                  if (e.key === 'Escape' && majorDropdownOpen && majorSuggestions.length > 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMajorDropdownOpen(false);
+                    setMajorHighlightIdx(-1);
+                    return;
+                  }
+                  if (e.key === 'Enter' && majorQuery.trim()) {
+                    e.preventDefault();
+                    if (majorDropdownOpen && majorHighlightIdx >= 0 && majorSuggestions[majorHighlightIdx]) {
+                      addMajorChip(majorSuggestions[majorHighlightIdx].name);
+                    } else {
+                      commitMajorsFromText(majorQuery);
+                    }
+                  }
+                }}
+                placeholder={
+                  selectedMajors.length === 0
+                    ? '搜专业名或代码，如：软件工程、会计学、080902、法律(非法学)...'
+                    : selectedMajors.length < 3
+                    ? '继续搜索添加第 2 / 3 个专业，回车确认...'
+                    : '已选满 3 个专业'
+                }
+                aria-label="搜索或输入所学专业"
+                className="w-full h-7 bg-transparent text-[13px] text-[#0F172A] placeholder:text-[#5B677A] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {majorDropdownOpen && majorSuggestions.length > 0 && (
+            <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-xl bg-white border border-slate-200/90 shadow-popover animate-popover overflow-hidden">
+              <div
+                role="listbox"
+                aria-label="教育部专业目录联想结果"
+                className="max-h-56 overflow-y-auto py-1.5"
+              >
+                {majorSuggestions.map((sug, idx) => {
+                  const isHi = idx === majorHighlightIdx;
+                  return (
+                    <button
+                      key={`${sug.name}-${sug.code}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isHi}
+                      onMouseEnter={() => setMajorHighlightIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        addMajorChip(sug.name);
+                      }}
+                      className={`w-full text-left px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px] transition-colors cursor-pointer ${
+                        isHi ? 'bg-[#EEF3FF] text-[#1D4ED8]' : 'text-[#0F172A] hover:bg-[#F3F5F8]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-medium truncate">{sug.name}</span>
+                        {sug.isCategory && (
+                          <span className="px-1.5 py-[1px] rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-medium shrink-0">
+                            大类
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 text-[11.5px] text-[#5B677A] shrink-0">
+                        <span className="font-mono tabular-nums">{sug.code}</span>
+                        <span className="truncate max-w-[120px]">{sug.category}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="px-3.5 py-1.5 bg-[#FAFBFD] border-t border-slate-100 text-[11px] text-[#5B677A] flex items-center justify-between gap-2">
+                <span>↑↓ 选择目录项 · Enter 直接添加输入内容</span>
+                <span className="shrink-0">Esc 收起</span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {majorLimitHint && (
           <div className="text-[11.5px] text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-3 py-1.5">
-            最多支持同时填 3 个主专业，已取前 3 个（忽略其余 {extraMajorCount} 个）；若是跨专业考研，可在下方「更多选填条件」添加前置学历。
+            {majorLimitHint}
           </div>
         )}
         {parsedMajors.length > 0 ? (
@@ -370,12 +689,12 @@ export const ProfileFormBody: React.FC<Props> = ({
               <span className="font-semibold">教育部专业大类自动关联：</span>
               {expandedMajors.displayLabels.length > 0
                 ? `除精确匹配「${parsedMajors.join(' / ')}」，还会自动匹配「${expandedMajors.displayLabels.join('、')}」及“不限专业”岗位，绝不串到其他兄弟专业。`
-                : `已记录「${parsedMajors.join(' / ')}」及“不限专业”岗位；若名称生僻，可将所属大类用顿号附在后面。`}
+                : `已记录「${parsedMajors.join(' / ')}」及“不限专业”岗位；若名称生僻，可将所属大类一并加入。`}
             </div>
           </div>
         ) : (
           <p className="text-[12px] text-[#5B677A]">
-            内置教育部 2026 本科与研究生专业目录（含代码），直接填写毕业证上的专业全称即可。
+            内置教育部 2026 本科与研究生专业目录（含 4/6 位代码），直接搜索点选或按回车添加毕业证上的专业全称即可。
           </p>
         )}
       </section>
@@ -779,9 +1098,31 @@ export const ProfileFormBody: React.FC<Props> = ({
         )}
       </section>
 
-      {/* 底部操作条 */}
-      <div className="pt-4 border-t border-slate-200/85 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      {/* 底部操作条（MinePanel 内粘底固定，首屏即可随时保存并提示未保存修改） */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 ${
+          stickyFooter
+            ? 'sticky bottom-0 z-20 -mx-6 -mb-6 mt-6 px-6 py-3.5 rounded-b-xl bg-white/95 backdrop-blur-sm border-t border-slate-200/90 shadow-[0_-4px_16px_rgba(15,23,42,0.05)]'
+            : 'pt-4 border-t border-slate-200/85'
+        }`}
+      >
+        <div className="flex items-center gap-2 flex-wrap">
+          {isDirty && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200/90 text-amber-800 text-[11.5px] font-medium">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+              有未保存的修改
+            </span>
+          )}
+          {isDirty && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleRevertDraft}
+              className="h-8 px-2.5 rounded-lg hover:bg-slate-100 text-[#475569] text-[12px] font-medium cursor-pointer"
+            >
+              还原
+            </button>
+          )}
           {showPauseAndReset && profile.enabled && (
             <button
               type="button"

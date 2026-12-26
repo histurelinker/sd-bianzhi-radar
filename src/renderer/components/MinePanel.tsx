@@ -63,7 +63,7 @@ export const MinePanel: React.FC<Props> = ({
     <div className="flex-1 min-h-0 flex flex-col bg-[#F8F9FB] overflow-hidden">
       <PageHeader
         title="我的报考条件"
-        subtitle="所有个人条件仅保存在本机，保存后自动重算全山东岗位匹配；帮亲友查岗位请点左下角「本人档案」切至亲友试算模式。"
+        subtitle="条件仅保存在本机并自动重算全山东岗位匹配；帮亲友试算请点左下角「本人档案」切换。"
         badge={
           <span
             className={`px-2 py-0.5 rounded-md border text-[11.5px] font-medium ${
@@ -218,6 +218,7 @@ export const MinePanel: React.FC<Props> = ({
               initToken={initToken}
               submitLabel="保存条件并重筛全库"
               showPauseAndReset={true}
+              stickyFooter={true}
               onSave={onSaveProfile}
             />
           </div>

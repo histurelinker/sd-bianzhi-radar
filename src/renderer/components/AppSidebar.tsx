@@ -7,11 +7,13 @@ import {
   Clock,
   Inbox,
   MessageCircle,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Radar,
   Settings,
   Sparkles,
+  Sun,
   UserCheck,
   Users,
   Wrench,
@@ -40,6 +42,8 @@ interface Props {
   activeTrialPreset: TrialProfilePreset | null;
   trialPresets: TrialProfilePreset[];
   hasPendingUpdate: boolean;
+  resolvedDark: boolean;
+  onToggleDarkTheme: () => void;
   onChangeView: (view: MainView) => void;
   onSelectSmartView: (smart: SmartViewKey) => void;
   onSwitchToMainProfile: () => void;
@@ -65,6 +69,8 @@ export const AppSidebar: React.FC<Props> = ({
   activeTrialPreset,
   trialPresets,
   hasPendingUpdate,
+  resolvedDark,
+  onToggleDarkTheme,
   onChangeView,
   onSelectSmartView,
   onSwitchToMainProfile,
@@ -415,6 +421,16 @@ export const AppSidebar: React.FC<Props> = ({
           >
             <Settings className="w-4 h-4 text-[#5B677A] shrink-0" />
             {!collapsed && <span>软件设置</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleDarkTheme}
+            title={resolvedDark ? '切换为浅色明亮主题' : '切换为深色护眼主题'}
+            aria-label={resolvedDark ? '切换为浅色明亮主题' : '切换为深色护眼主题'}
+            className="h-8 w-8 rounded-lg text-[#5B677A] hover:text-[#0F172A] hover:bg-black/[0.045] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            {resolvedDark ? <Sun className="w-4 h-4 text-amber-500" /> : <Moon className="w-4 h-4" />}
           </button>
 
           {hasPendingUpdate && (

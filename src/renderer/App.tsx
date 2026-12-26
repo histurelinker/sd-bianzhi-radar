@@ -49,8 +49,6 @@ import { useLayoutPrefs } from './hooks/useLayoutPrefs';
 import { useNoteDraftStore } from './hooks/useNoteDraftStore';
 import { useKeyboardNavigation } from './hooks/useKeyboardNavigation';
 
-const PAGE_CHUNK = 50;
-
 interface BoardFilterState {
   tab: NonNullable<AnnouncementFilter['tab']>;
   city: string;
@@ -123,7 +121,6 @@ export default function App() {
 
   const [rawList, setRawList] = useState<Announcement[]>([]);
   const [loadingList, setLoadingList] = useState(true);
-  const [visibleCount, setVisibleCount] = useState(PAGE_CHUNK);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectionSource, setSelectionSource] = useState<'auto' | 'user' | 'notification' | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -131,6 +128,13 @@ export default function App() {
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgress>(IDLE_CRAWL);
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgress>(IDLE_ENRICH);
   const [refreshMode, setRefreshMode] = useState<RefreshMode>('fast');
+  const [themeMode, setThemeMode] = useState<'light' | 'system' | 'dark'>('light');
+  const [systemPrefersDark, setSystemPrefersDark] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+  const [density, setDensity] = useState<'standard' | 'compact'>('standard');
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [trialModalOpen, setTrialModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -162,12 +166,23 @@ export default function App() {
   }, []);
 
   const persistUiPrefs = useCallback((patch: Partial<UiPreferences>) => {
-    if (!prefsHydratedRef.current || sessionModeRef.current === 'trial') return;
+    if (!prefsHydratedRef.current) return;
+    // 设备级外观与布局偏好（主题/密度/侧栏宽度）允许在亲友试算模式下同步持久化；筛选态仍严格隔离（P1-4）
+    const isTrial = sessionModeRef.current === 'trial';
+    const effectivePatch: Partial<UiPreferences> = isTrial
+      ? {
+          ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
+          ...(patch.density !== undefined ? { density: patch.density } : {}),
+          ...(patch.sidebarCollapsed !== undefined ? { sidebarCollapsed: patch.sidebarCollapsed } : {}),
+          ...(patch.listPaneWidth !== undefined ? { listPaneWidth: patch.listPaneWidth } : {}),
+        }
+      : patch;
+    if (Object.keys(effectivePatch).length === 0) return;
     setSettings((prev) => ({
       ...prev,
-      uiPreferences: { ...(prev.uiPreferences || {}), ...patch },
+      uiPreferences: { ...(prev.uiPreferences || {}), ...effectivePatch },
     }));
-    void window.radarApi.saveUiPreferences(patch).catch(() => {});
+    void window.radarApi.saveUiPreferences(effectivePatch).catch(() => {});
   }, []);
 
   const layout = useLayoutPrefs(activeView, persistUiPrefs);
@@ -180,6 +195,57 @@ export default function App() {
     []
   );
   const noteStore = useNoteDraftStore(sessionMode, persistNoteApi);
+
+  const resolvedDark = themeMode === 'dark' || (themeMode === 'system' && systemPrefersDark);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // 仅在 bootstrap 完成回填偏好后再同步 DOM 与 Win11 原生标题栏配色，杜绝冷启动深色模式白闪（P1-4）
+  useEffect(() => {
+    if (!bootReady) return;
+    document.documentElement.dataset.theme = resolvedDark ? 'dark' : 'light';
+    void window.radarApi
+      .setTitleBarTheme?.(resolvedDark, themeMode)
+      .then((actualDark) => {
+        if (themeMode === 'system' && typeof actualDark === 'boolean') {
+          setSystemPrefersDark(actualDark);
+        }
+      })
+      .catch(() => {});
+  }, [bootReady, resolvedDark, themeMode]);
+
+  useEffect(() => {
+    if (!bootReady) return;
+    document.documentElement.dataset.density = density;
+  }, [bootReady, density]);
+
+  const handleChangeTheme = useCallback(
+    (nextTheme: 'light' | 'system' | 'dark') => {
+      setThemeMode(nextTheme);
+      persistUiPrefs({ theme: nextTheme });
+    },
+    [persistUiPrefs]
+  );
+
+  const handleToggleDarkTheme = useCallback(() => {
+    const nextTheme = resolvedDark ? 'light' : 'dark';
+    setThemeMode(nextTheme);
+    persistUiPrefs({ theme: nextTheme });
+  }, [resolvedDark, persistUiPrefs]);
+
+  const handleChangeDensity = useCallback(
+    (nextDensity: 'standard' | 'compact') => {
+      setDensity(nextDensity);
+      persistUiPrefs({ density: nextDensity });
+    },
+    [persistUiPrefs]
+  );
 
   const activeTrialPreset = useMemo(() => {
     if (sessionMode !== 'trial' || !activeTrialId) return null;
@@ -283,6 +349,13 @@ export default function App() {
       window.radarApi.listSavedPositions(),
     ]);
     setSettings(cfg);
+    const restoredPrefs = cfg.uiPreferences || {};
+    if (restoredPrefs.theme === 'light' || restoredPrefs.theme === 'system' || restoredPrefs.theme === 'dark') {
+      setThemeMode(restoredPrefs.theme);
+    }
+    if (restoredPrefs.density === 'standard' || restoredPrefs.density === 'compact') {
+      setDensity(restoredPrefs.density);
+    }
     setProfile(prof);
     setProfileInitToken((n) => n + 1);
     setTrialPresets(trials);
@@ -329,6 +402,12 @@ export default function App() {
       });
       if (prefs.refreshMode === 'fast' || prefs.refreshMode === 'full') {
         setRefreshMode(prefs.refreshMode);
+      }
+      if (prefs.theme === 'light' || prefs.theme === 'system' || prefs.theme === 'dark') {
+        setThemeMode(prefs.theme);
+      }
+      if (prefs.density === 'standard' || prefs.density === 'compact') {
+        setDensity(prefs.density);
       }
       prefsHydratedRef.current = true;
       setBootReady(true);
@@ -438,7 +517,6 @@ export default function App() {
       .then((list) => {
         if (seq !== reqSeqRef.current) return;
         setRawList(list);
-        if (filterChanged) setVisibleCount(PAGE_CHUNK);
         setLoadingList(false);
       })
       .catch((err) => {
@@ -514,10 +592,6 @@ export default function App() {
     }
   }, [activeView, layout.detailMode, loadingList, displayList, selectedId, selectionSource]);
 
-  const visibleItems = useMemo(
-    () => displayList.slice(0, visibleCount),
-    [displayList, visibleCount]
-  );
   const allDisplayIds = useMemo(() => displayList.map((i) => i.id), [displayList]);
 
   // 显式用户选择公告（点击或键盘上下键）：先 flush 旧笔记，再唯一执行标读（P0-02）
@@ -609,15 +683,8 @@ export default function App() {
       setSelectedId(null);
       setSelectionSource(null);
     },
-    onNavigateItem: (nextId, nextIndex) => {
-      if (nextIndex >= visibleCount) {
-        setVisibleCount(Math.min(displayList.length, nextIndex + PAGE_CHUNK));
-      }
+    onNavigateItem: (nextId) => {
       handleUserSelectAnnouncement(nextId);
-      requestAnimationFrame(() => {
-        const el = document.querySelector(`[data-announcement-id="${CSS.escape(nextId)}"]`);
-        el?.scrollIntoView({ block: 'nearest' });
-      });
     },
   });
 
@@ -1046,6 +1113,8 @@ export default function App() {
             activeTrialPreset={activeTrialPreset}
             trialPresets={trialPresets}
             hasPendingUpdate={hasPendingUpdate}
+            resolvedDark={resolvedDark}
+            onToggleDarkTheme={handleToggleDarkTheme}
             onChangeView={handleChangeView}
             onSelectSmartView={handleSelectSmartView}
             onSwitchToMainProfile={handleSwitchToMain}
@@ -1108,16 +1177,17 @@ export default function App() {
               onlyTodayNew={filters.onlyTodayNew}
               sortBy={filters.sortBy}
               fitMode={filters.fitMode}
+              keyword={filters.keyword}
+              activeTrialId={activeTrialId}
               profileActive={profileActive}
               sessionMode={sessionMode}
               rawCount={rawList.length}
               qualifiedCount={qualifiedCount}
               filteredOutCount={filteredOutCount}
               displayList={displayList}
-              visibleItems={visibleItems}
-              visibleCount={visibleCount}
               loadingList={loadingList}
               selectedId={selectedId}
+              density={density}
               nowMs={nowMs}
               todayYmd={todayYmd}
               detailMode={layout.detailMode}
@@ -1160,7 +1230,6 @@ export default function App() {
               onSelectAnnouncement={handleUserSelectAnnouncement}
               onToggleBookmark={handleToggleBookmarkVoid}
               onOpenExternal={handleOpenExternal}
-              onLoadMore={() => setVisibleCount((n) => Math.min(displayList.length, n + PAGE_CHUNK))}
               detailSlot={detailPaneNode}
             />
           )}
@@ -1168,6 +1237,7 @@ export default function App() {
           {activeView === 'tracker' && (
             <MyTrackerView
               refreshNonce={refreshNonce}
+              nowMs={nowMs}
               onOpenAnnouncement={handleOpenDrawerFromSubView}
               onJumpToBoard={() => handleChangeView('board')}
               onDataChanged={() => setRefreshNonce((n) => n + 1)}
@@ -1330,6 +1400,10 @@ export default function App() {
         appVersion={appVersion}
         rulesVersion={meta?.rulesVersion || bundle?.version || '-'}
         totalSources={bundle?.sources.length ?? stats?.totalSources}
+        themeMode={themeMode}
+        density={density}
+        onChangeTheme={handleChangeTheme}
+        onChangeDensity={handleChangeDensity}
         onClose={() => setSettingsOpen(false)}
         onSave={async (patch) => {
           try {
@@ -1369,9 +1443,9 @@ export default function App() {
         onInstallApp={() => void handleInstallApp()}
       />
 
-      {/* 底部轻量 Toast */}
+      {/* 顶部居中轻量悬浮 Toast（彻底避开右上角官网/收藏按钮、底部弹窗行及右下角更新卡 P1-3） */}
       {toast && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 animate-fade-in">
+        <div className="fixed top-[48px] left-1/2 -translate-x-1/2 z-[90] animate-fade-in pointer-events-auto">
           <div className="flex items-center gap-2 rounded-xl bg-[#0F172A]/95 text-white px-4 py-2 text-[12.5px] font-medium shadow-modal border border-white/10">
             <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span>{toast}</span>

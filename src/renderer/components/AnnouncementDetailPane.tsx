@@ -211,6 +211,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   const detailReqSeqRef = useRef(0);
   const activeAnnIdRef = useRef<string | null>(announcementId);
   activeAnnIdRef.current = announcementId;
+  const userPickedPosTabForIdRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const isTrial = sessionMode === 'trial';
@@ -222,6 +223,7 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
   // 切换公告时重置局部视图状态，防止旧弹窗/旧灯箱串到新公告（与顶栏搜索关键词解耦）
   useEffect(() => {
     setPosEligTab('all');
+    userPickedPosTabForIdRef.current = null;
     setTableModalOpen(false);
     setLightboxUrl(null);
     setEditingSchedule(false);
@@ -364,6 +366,28 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
     }
     return { total: rows.length, confirmed, likely, manual, excluded };
   }, [displayPositionResults]);
+
+  // 智能聚焦：已设条件且存在可报岗与被排除岗混排时，默认定位到「高度匹配」或「需自查」；
+  // 若条件被清空或用户在自动聚焦状态下输入表内搜索词，自动回落「全部」避免锁死搜索结果（P1-8）
+  useEffect(() => {
+    if (!profileConfigured) {
+      setPosEligTab('all');
+      return;
+    }
+    if (!item) return;
+    if (userPickedPosTabForIdRef.current === item.id) return;
+    if (posSearch.trim()) {
+      setPosEligTab('all');
+      return;
+    }
+    if (posCounts.confirmed > 0 && posCounts.excluded > 0) {
+      setPosEligTab('confirmed_eligible');
+    } else if (posCounts.confirmed === 0 && posCounts.likely > 0 && posCounts.excluded > 0) {
+      setPosEligTab('likely_eligible_check');
+    } else {
+      setPosEligTab('all');
+    }
+  }, [item?.id, profileConfigured, posCounts.confirmed, posCounts.likely, posCounts.excluded, posSearch]);
 
   const filteredPreviewRows = useMemo(() => {
     const tokens = posSearch
@@ -736,9 +760,15 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                 {item.title}
               </h2>
 
-              {item.summary && (
-                <p className="text-[13px] text-[#475569] leading-relaxed">{item.summary}</p>
-              )}
+              {(() => {
+                // 剔除与下方“报名时间”专属卡片重复的报名日期短语（兼容无竖线单段摘要）
+                const dedupedSummary = (item.summary || '')
+                  .replace(/(?:^|\s*[|｜]\s*)(?:未识别到明确报名日期.*|报名(?:时间|截止).*|长期有效.*|招满即止.*)$/u, '')
+                  .trim();
+                return dedupedSummary ? (
+                  <p className="text-[13px] text-[#475569] leading-relaxed">{dedupedSummary}</p>
+                ) : null;
+              })()}
 
               {/* 核心时间与链接条 */}
               <div className="rounded-xl bg-[#F8F9FB] border border-slate-200/85 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
@@ -1052,7 +1082,10 @@ export const AnnouncementDetailPane: React.FC<Props> = ({
                       <SegmentedControl
                         size="xs"
                         value={posEligTab}
-                        onChange={setPosEligTab}
+                        onChange={(nextTab) => {
+                          if (item) userPickedPosTabForIdRef.current = item.id;
+                          setPosEligTab(nextTab);
+                        }}
                         options={[
                           { value: 'all', label: '全部', count: posCounts.total },
                           { value: 'confirmed_eligible', label: '高度匹配', count: posCounts.confirmed, accent: 'emerald' },

@@ -48,7 +48,7 @@ export const Switch: React.FC<Props> = ({
       } ${checked ? 'bg-[#1D4ED8]' : 'bg-slate-300/90 hover:bg-slate-400/80'}`}
     >
       <span
-        className={`pointer-events-none inline-block rounded-full bg-white shadow-[0_1px_2px_rgba(15,23,42,0.22)] transition-transform duration-150 ${thumbCls}`}
+        className={`switch-thumb pointer-events-none inline-block rounded-full bg-white shadow-[0_1px_2px_rgba(15,23,42,0.22)] transition-transform duration-150 ${thumbCls}`}
       />
     </button>
   );

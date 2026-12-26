@@ -502,6 +502,8 @@ export interface UiPreferences {
   sortBy?: AnnouncementFilter['sortBy'];
   fitMode?: 'qualified' | 'all' | 'filtered';
   refreshMode?: 'fast' | 'full';
+  theme?: 'light' | 'system' | 'dark';
+  density?: 'standard' | 'compact';
   filterCollapsed?: boolean;
   sidebarCollapsed?: boolean;
   listPaneWidth?: number;

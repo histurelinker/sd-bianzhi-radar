@@ -15,6 +15,7 @@ import {
   ApplicationTrackerRecord,
   SavedPositionRecord,
 } from '@shared/types';
+import { parseLocalDateTimeMs } from '@shared/constants';
 import { STAGE_TONE } from '../design/semantic';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
@@ -24,6 +25,7 @@ import { SemanticBadge } from './ui/SemanticBadge';
 
 interface Props {
   refreshNonce: number;
+  nowMs?: number;
   onOpenAnnouncement: (id: string) => void;
   onJumpToBoard: () => void;
   onDataChanged: () => void;
@@ -43,13 +45,29 @@ const ALL_STAGE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '__clear__', label: '移除报考进度' },
 ];
 
+function formatTrackerCountdown(regEndAt: string | null | undefined, nowMs: number): { text: string; urgent: boolean } | null {
+  if (!regEndAt) return null;
+  const endMs = parseLocalDateTimeMs(regEndAt);
+  if (endMs === null) return null;
+  const diff = endMs - nowMs;
+  if (diff <= 0) return { text: '已截止', urgent: false };
+  const hours = Math.floor(diff / 3_600_000);
+  if (hours < 1) return { text: `剩 ${Math.max(1, Math.floor(diff / 60_000))} 分`, urgent: true };
+  if (hours < 48) return { text: `剩 ${hours} 小时`, urgent: true };
+  const days = Math.ceil(diff / (24 * 3_600_000));
+  return { text: `剩 ${days} 天`, urgent: days <= 3 };
+}
+
 export const MyTrackerView: React.FC<Props> = ({
   refreshNonce,
+  nowMs,
   onOpenAnnouncement,
   onJumpToBoard,
   onDataChanged,
 }) => {
+  const effectiveNowMs = nowMs ?? Date.now();
   const [subTab, setSubTab] = useState<'trackers' | 'positions'>('trackers');
+  const [stageFilter, setStageFilter] = useState<'all' | 'wait_payment' | 'active' | 'plan'>('all');
   const [trackers, setTrackers] = useState<ApplicationTrackerRecord[]>([]);
   const [annMap, setAnnMap] = useState<Map<string, Announcement>>(new Map());
   const [savedPositions, setSavedPositions] = useState<SavedPositionRecord[]>([]);
@@ -193,26 +211,78 @@ export const MyTrackerView: React.FC<Props> = ({
               {errorMsg}
             </div>
           )}
-          {/* 4 格轻量 KPI 汇总条 */}
+          {/* 4 格可交互 KPI 筛选条 */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <div className="text-[12px] text-[#5B677A]">初审通过待缴费</div>
+            <button
+              type="button"
+              onClick={() => {
+                setStageFilter((cur) => (subTab === 'trackers' && cur === 'wait_payment' ? 'all' : 'wait_payment'));
+                setSubTab('trackers');
+              }}
+              className={`text-left rounded-xl bg-white border px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all cursor-pointer ${
+                subTab === 'trackers' && stageFilter === 'wait_payment'
+                  ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
+                  : 'border-slate-200/85 hover:border-[#1D4ED8]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[12px] text-[#5B677A]">
+                <span>初审通过待缴费</span>
+                {subTab === 'trackers' && stageFilter === 'wait_payment' && (
+                  <span className="text-[10.5px] text-[#1D4ED8] font-medium">已筛选</span>
+                )}
+              </div>
               <div className={`text-[22px] font-semibold mt-1 tabular-nums ${kpi.waitPay > 0 ? 'text-orange-700' : 'text-[#0F172A]'}`}>
                 {kpi.waitPay}
               </div>
-            </div>
-            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <div className="text-[12px] text-[#5B677A]">正在推进 / 备考</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStageFilter((cur) => (subTab === 'trackers' && cur === 'active' ? 'all' : 'active'));
+                setSubTab('trackers');
+              }}
+              className={`text-left rounded-xl bg-white border px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all cursor-pointer ${
+                subTab === 'trackers' && stageFilter === 'active'
+                  ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
+                  : 'border-slate-200/85 hover:border-[#1D4ED8]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[12px] text-[#5B677A]">
+                <span>正在推进 / 备考</span>
+                {subTab === 'trackers' && stageFilter === 'active' && (
+                  <span className="text-[10.5px] text-[#1D4ED8] font-medium">已筛选</span>
+                )}
+              </div>
               <div className="text-[22px] font-semibold text-[#1D4ED8] mt-1 tabular-nums">{kpi.active}</div>
-            </div>
-            <div className="rounded-xl bg-white border border-slate-200/85 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-              <div className="text-[12px] text-[#5B677A]">备料拟报 / 关注</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStageFilter((cur) => (subTab === 'trackers' && cur === 'plan' ? 'all' : 'plan'));
+                setSubTab('trackers');
+              }}
+              className={`text-left rounded-xl bg-white border px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all cursor-pointer ${
+                subTab === 'trackers' && stageFilter === 'plan'
+                  ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
+                  : 'border-slate-200/85 hover:border-[#1D4ED8]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[12px] text-[#5B677A]">
+                <span>备料拟报 / 关注</span>
+                {subTab === 'trackers' && stageFilter === 'plan' && (
+                  <span className="text-[10.5px] text-[#1D4ED8] font-medium">已筛选</span>
+                )}
+              </div>
               <div className="text-[22px] font-semibold text-[#0F172A] mt-1 tabular-nums">{kpi.plan}</div>
-            </div>
+            </button>
             <button
               type="button"
               onClick={() => setSubTab('positions')}
-              className="text-left rounded-xl bg-white border border-slate-200/85 hover:border-[#1D4ED8]/40 px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors cursor-pointer"
+              className={`text-left rounded-xl bg-white border px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all cursor-pointer ${
+                subTab === 'positions'
+                  ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
+                  : 'border-slate-200/85 hover:border-[#1D4ED8]/40'
+              }`}
             >
               <div className="text-[12px] text-[#5B677A]">已星标细分岗位</div>
               <div className="text-[22px] font-semibold text-amber-700 mt-1 tabular-nums">{kpi.savedPos}</div>
@@ -233,81 +303,128 @@ export const MyTrackerView: React.FC<Props> = ({
               />
             ) : (
               <div className="space-y-5">
-                {STAGE_GROUPS.map((grp) => {
-                  const items = trackers.filter((t) => grp.stages.includes(t.stage));
-                  if (items.length === 0) return null;
-                  return (
-                    <section key={grp.title} className="space-y-2">
-                      <h2 className="text-[12.5px] font-semibold text-[#475569] px-1 tabular-nums">
-                        {grp.title} · {items.length}
-                      </h2>
-                      <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-visible">
-                        {items.map((tr) => {
-                          const ann = annMap.get(tr.announcementId);
-                          const stageTone = STAGE_TONE[tr.stage];
-                          return (
-                            <div
-                              key={tr.announcementId}
-                              className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-[#FAFBFD] transition-colors"
-                            >
-                              <div
-                                className="min-w-0 flex-1 cursor-pointer"
-                                onClick={() => onOpenAnnouncement(tr.announcementId)}
-                              >
-                                <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                                  <SemanticBadge tone={stageTone} />
-                                  {ann && (
-                                    <span className="text-[#475569] font-medium">
-                                      {ann.city}
-                                      {ann.county ? `·${ann.county}` : ''}
-                                    </span>
-                                  )}
-                                  {ann?.regEndAt && (
-                                    <span className="text-rose-700 font-medium tabular-nums">
-                                      报名截止 {ann.regEndAt}
-                                    </span>
-                                  )}
-                                  {(() => {
-                                    const ov = new Set(tr.manualSchedule?.manualOverrides || []);
-                                    const writtenAt =
-                                      tr.manualSchedule?.writtenExamAt ||
-                                      (!ov.has('writtenExamAt') ? ann?.examSchedule?.writtenExamAt : null);
-                                    return writtenAt ? (
-                                      <span className="text-[#1D4ED8] font-medium tabular-nums">
-                                        笔试 {writtenAt}
-                                      </span>
-                                    ) : null;
-                                  })()}
-                                </div>
-                                <div className="text-[14px] font-semibold text-[#0F172A] mt-1.5 hover:text-[#1D4ED8] transition-colors">
-                                  {ann?.title || `公告 ${tr.announcementId}`}
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-2 shrink-0">
-                                <SelectMenu
-                                  size="xs"
-                                  value={tr.stage}
-                                  onChange={(v) => void handleChangeStage(tr.announcementId, v)}
-                                  options={ALL_STAGE_OPTIONS}
-                                  className="w-44"
-                                  align="right"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenAnnouncement(tr.announcementId)}
-                                  className="h-7 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF3FF] hover:border-blue-200 hover:text-[#1D4ED8] text-[#334155] text-[12px] font-medium cursor-pointer transition-colors"
-                                >
-                                  查看详情
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
+                {(() => {
+                  const visibleTrackers = trackers.filter((t) => {
+                    if (stageFilter === 'wait_payment') return t.stage === 'wait_payment';
+                    if (stageFilter === 'active') {
+                      return ['wait_payment', 'applied_review', 'paid_exam', 'written_done', 'interview'].includes(t.stage);
+                    }
+                    if (stageFilter === 'plan') return ['preparing', 'watching'].includes(t.stage);
+                    return true;
+                  });
+                  if (visibleTrackers.length === 0) {
+                    return (
+                      <div className="rounded-xl bg-white border border-slate-200/85 p-8 text-center space-y-2">
+                        <div className="text-[13px] text-[#5B677A]">当前筛选阶段暂无公告记录</div>
+                        <button
+                          type="button"
+                          onClick={() => setStageFilter('all')}
+                          className="h-7 px-3 rounded-lg bg-[#EEF3FF] text-[#1D4ED8] text-[12px] font-medium cursor-pointer"
+                        >
+                          查看全部进度 ({trackers.length})
+                        </button>
                       </div>
-                    </section>
-                  );
-                })}
+                    );
+                  }
+                  return STAGE_GROUPS.map((grp) => {
+                    const items = visibleTrackers.filter((t) => grp.stages.includes(t.stage));
+                    if (items.length === 0) return null;
+                    return (
+                      <section key={grp.title} className="space-y-2">
+                        <h2 className="text-[12.5px] font-semibold text-[#475569] px-1 tabular-nums">
+                          {grp.title} · {items.length}
+                        </h2>
+                        <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-visible">
+                          {items.map((tr) => {
+                            const ann = annMap.get(tr.announcementId);
+                            const stageTone = STAGE_TONE[tr.stage];
+                            const cd = formatTrackerCountdown(ann?.regEndAt, effectiveNowMs);
+                            return (
+                              <div
+                                key={tr.announcementId}
+                                className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-[#FAFBFD] transition-colors"
+                              >
+                                <div
+                                  className="min-w-0 flex-1 cursor-pointer"
+                                  onClick={() => onOpenAnnouncement(tr.announcementId)}
+                                >
+                                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                                    <SemanticBadge tone={stageTone} />
+                                    {ann && (
+                                      <span className="text-[#475569] font-medium">
+                                        {ann.city}
+                                        {ann.county ? `·${ann.county}` : ''}
+                                      </span>
+                                    )}
+                                    {cd && (
+                                      <span
+                                        className={`px-1.5 py-[1px] rounded text-[11px] font-semibold tabular-nums ${
+                                          cd.urgent
+                                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                            : 'bg-slate-100 text-[#475569]'
+                                        }`}
+                                      >
+                                        {cd.text}
+                                      </span>
+                                    )}
+                                    {ann?.regEndAt && (
+                                      <span className="text-rose-700 font-medium tabular-nums">
+                                        报名截止 {ann.regEndAt}
+                                      </span>
+                                    )}
+                                    {(() => {
+                                      const ov = new Set(tr.manualSchedule?.manualOverrides || []);
+                                      const writtenAt =
+                                        tr.manualSchedule?.writtenExamAt ||
+                                        (!ov.has('writtenExamAt') ? ann?.examSchedule?.writtenExamAt : null);
+                                      return writtenAt ? (
+                                        <span className="text-[#1D4ED8] font-medium tabular-nums">
+                                          笔试 {writtenAt}
+                                        </span>
+                                      ) : null;
+                                    })()}
+                                  </div>
+                                  <div className="text-[14px] font-semibold text-[#0F172A] mt-1.5 hover:text-[#1D4ED8] transition-colors">
+                                    {ann?.title || `公告 ${tr.announcementId}`}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <SelectMenu
+                                    size="xs"
+                                    value={tr.stage}
+                                    onChange={(v) => void handleChangeStage(tr.announcementId, v)}
+                                    options={ALL_STAGE_OPTIONS}
+                                    className="w-40"
+                                    align="right"
+                                  />
+                                  {ann?.url && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void window.radarApi.openExternal(ann.url)}
+                                      className="h-7 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-[#F3F5F8] text-[#475569] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                      title="打开官方原文"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5" />
+                                      原文
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenAnnouncement(tr.announcementId)}
+                                    className="h-7 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF3FF] hover:border-blue-200 hover:text-[#1D4ED8] text-[#334155] text-[12px] font-medium cursor-pointer transition-colors"
+                                  >
+                                    查看详情
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    );
+                  });
+                })()}
               </div>
             )
           ) : savedPositions.length === 0 ? (

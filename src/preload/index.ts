@@ -50,6 +50,7 @@ export interface AppMetaInfo {
 export interface RadarBridgeApi {
   getMeta: () => Promise<AppMetaInfo>;
   confirmRendered: (bootId?: string) => Promise<boolean>;
+  setTitleBarTheme: (isDark: boolean, themeMode?: 'light' | 'system' | 'dark') => Promise<boolean>;
   quitCompletely: () => Promise<boolean>;
   queryAnnouncements: (filter: AnnouncementFilter) => Promise<Announcement[]>;
   getAnnouncementDetail: (
@@ -197,6 +198,7 @@ export interface RadarBridgeApi {
 const api: RadarBridgeApi = {
   getMeta: () => ipcRenderer.invoke('app:get-meta'),
   confirmRendered: (bootId) => ipcRenderer.invoke('app:confirm-rendered', bootId),
+  setTitleBarTheme: (isDark, themeMode) => ipcRenderer.invoke('app:set-theme-overlay', Boolean(isDark), themeMode),
   quitCompletely: () => ipcRenderer.invoke('app:quit-completely'),
   queryAnnouncements: (filter) => ipcRenderer.invoke('announcements:query', filter),
   getAnnouncementDetail: (id, opts) => ipcRenderer.invoke('announcements:get-detail', id, opts),

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, Copy, Download, Search, Star, X } from 'lucide-react';
 import {
   Announcement,
@@ -48,8 +48,14 @@ export const PositionTableModal: React.FC<Props> = ({
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
+  const userPickedEligRef = useRef(false);
 
   const isTrial = sessionMode === 'trial';
+
+  const hasAnyAge = useMemo(
+    () => positionResults.some((r) => Boolean(r.position.age && r.position.age.trim() && r.position.age.trim() !== '-')),
+    [positionResults]
+  );
 
   const counts = useMemo(() => {
     let confirmed = 0;
@@ -65,6 +71,34 @@ export const PositionTableModal: React.FC<Props> = ({
     }
     return { total: positionResults.length, confirmed, likely, manual, excluded };
   }, [positionResults]);
+
+  useEffect(() => {
+    if (!open) return;
+    userPickedEligRef.current = false;
+    setKw(initialKeyword);
+    setVisibleLimit(120);
+  }, [open, announcement.id, initialKeyword]);
+
+  // 智能默认聚焦可报岗位；若条件关闭或用户在自动聚焦态下输入搜索词，自动回落「全部」避免误藏结果（P1-8）
+  useEffect(() => {
+    if (!open) return;
+    if (!profileConfigured) {
+      setEligFilter('all');
+      return;
+    }
+    if (userPickedEligRef.current) return;
+    if (kw.trim()) {
+      setEligFilter('all');
+      return;
+    }
+    if (counts.confirmed > 0 && counts.excluded > 0) {
+      setEligFilter('confirmed_eligible');
+    } else if (counts.confirmed === 0 && counts.likely > 0 && counts.excluded > 0) {
+      setEligFilter('likely_eligible_check');
+    } else {
+      setEligFilter('all');
+    }
+  }, [open, announcement.id, profileConfigured, counts.confirmed, counts.likely, counts.excluded, kw]);
 
   const rows = useMemo(() => {
     const tokens = kw
@@ -188,6 +222,7 @@ export const PositionTableModal: React.FC<Props> = ({
                 size="xs"
                 value={eligFilter}
                 onChange={(v) => {
+                  userPickedEligRef.current = true;
                   setEligFilter(v);
                   setVisibleLimit(120);
                 }}
@@ -223,25 +258,57 @@ export const PositionTableModal: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* 商业级高密度数据表格 */}
+        {/* 商业级高密度数据表格（全空年龄列自动隐藏，把横向空间让给专业要求与判断依据） */}
         <div className="flex-1 overflow-auto">
-          <table className="w-full text-left border-collapse text-[12.5px] min-w-[1120px]">
+          <table className={`w-full text-left border-collapse text-[12.5px] ${hasAnyAge ? 'min-w-[1100px]' : 'min-w-[1020px]'}`}>
             <thead className="sticky top-0 bg-[#F3F5F8] text-[#475569] font-semibold z-10 border-b border-slate-200/90">
               <tr>
                 <th className="py-2.5 px-3 w-[72px]">操作</th>
-                <th className="py-2.5 px-2 w-[48px] text-center">行号</th>
+                <th className="py-2.5 px-2 w-[44px] text-center">#</th>
                 <th className="py-2.5 px-3 w-[104px]">资格结论</th>
                 <th className="py-2.5 px-3 w-[180px]">招聘单位</th>
                 <th className="py-2.5 px-3 w-[160px]">岗位名称 / 代码</th>
                 <th className="py-2.5 px-2 w-[56px] text-center">人数</th>
                 <th className="py-2.5 px-3 w-[112px]">学历 / 学位</th>
-                <th className="py-2.5 px-3 min-w-[280px]">专业要求</th>
-                <th className="py-2.5 px-2 w-[78px]">年龄</th>
-                <th className="py-2.5 px-3 min-w-[180px]">其他条件与判断依据</th>
+                <th className="py-2.5 px-3 min-w-[300px]">专业要求</th>
+                {hasAnyAge && <th className="py-2.5 px-2 w-[82px]">年龄</th>}
+                <th className="py-2.5 px-3 min-w-[200px]">其他条件与判断依据</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/70">
-              {rows.slice(0, visibleLimit).map((r, i) => {
+              {rows.length === 0 ? (
+                <tr>
+                  <td colSpan={hasAnyAge ? 10 : 9} className="py-12 px-6 text-center text-[13px] text-[#5B677A] bg-white">
+                    <div>当前筛选条件下暂无匹配岗位</div>
+                    {(kw.trim() || eligFilter !== 'all') && (
+                      <div className="mt-2.5 flex items-center justify-center gap-2">
+                        {eligFilter !== 'all' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              userPickedEligRef.current = true;
+                              setEligFilter('all');
+                            }}
+                            className="h-7 px-3 rounded-lg bg-[#EEF3FF] text-[#1D4ED8] text-[12px] font-medium cursor-pointer"
+                          >
+                            查看全部 {counts.total} 岗
+                          </button>
+                        )}
+                        {kw.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => setKw('')}
+                            className="h-7 px-3 rounded-lg border border-slate-200 bg-white text-[#475569] text-[12px] font-medium cursor-pointer"
+                          >
+                            清空搜索词
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ) : (
+              rows.slice(0, visibleLimit).map((r, i) => {
                 const p = r.position;
                 const pKey = p.positionKey || String(p.rowIndex);
                 const isSaved = !isTrial && savedPositionKeys.has(pKey);
@@ -333,7 +400,7 @@ export const PositionTableModal: React.FC<Props> = ({
                         );
                       })()}
                     </td>
-                    <td className="py-2.5 px-2 text-[#475569] tabular-nums">{p.age || '-'}</td>
+                    {hasAnyAge && <td className="py-2.5 px-2 text-[#475569] tabular-nums">{p.age || '-'}</td>}
                     <td className="py-2.5 px-3 space-y-1">
                       {(() => {
                         const rowKey = `${pKey}-${i}-other`;
@@ -374,7 +441,7 @@ export const PositionTableModal: React.FC<Props> = ({
                     </td>
                   </tr>
                 );
-              })}
+              }))}
             </tbody>
           </table>
 

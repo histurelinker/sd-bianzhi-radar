@@ -6,9 +6,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Edit3,
   List,
 } from 'lucide-react';
-import { CalendarEventItem } from '@shared/types';
+import { Announcement, CalendarEventItem } from '@shared/types';
 import { CALENDAR_EVENT_TONE } from '../design/semantic';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
@@ -61,6 +62,9 @@ export const CalendarView: React.FC<Props> = ({
 }) => {
   const todayYmd = todayYmdProp || toYmd(new Date());
   const [events, setEvents] = useState<CalendarEventItem[]>([]);
+  const [savedNotices, setSavedNotices] = useState<Announcement[]>([]);
+  const [eventTypeFilter, setEventTypeFilter] = useState<'all' | 'reg_end' | 'pay_end' | 'admit_card' | 'exam'>('all');
+  const [showAllUnscheduled, setShowAllUnscheduled] = useState(false);
   const [viewMode, setViewMode] = useState<'month' | 'list'>('month');
   const [selectedYmd, setSelectedYmd] = useState<string>(todayYmd);
   const [cursorDate, setCursorDate] = useState(() => {
@@ -71,20 +75,41 @@ export const CalendarView: React.FC<Props> = ({
 
   useEffect(() => {
     const seq = ++reqSeqRef.current;
-    void window.radarApi
-      .getCalendarEvents()
-      .then((list) => {
+    void Promise.all([
+      window.radarApi.getCalendarEvents(),
+      window.radarApi.queryAnnouncements({ tab: 'saved', lightweight: true }),
+    ])
+      .then(([list, saved]) => {
         if (seq !== reqSeqRef.current) return;
         setEvents(list);
+        setSavedNotices(saved);
       })
       .catch(() => {
         // ignore transient read error
       });
   }, [refreshNonce]);
 
+  const filteredEvents = useMemo(() => {
+    if (eventTypeFilter === 'all') return events;
+    if (eventTypeFilter === 'exam') {
+      return events.filter((e) => e.eventType === 'written_exam' || e.eventType === 'interview');
+    }
+    return events.filter((e) => e.eventType === eventTypeFilter);
+  }, [events, eventTypeFilter]);
+
+  const unscheduledNotices = useMemo(() => {
+    const scheduledIds = new Set(events.map((e) => e.announcementId));
+    return savedNotices.filter(
+      (a) =>
+        !scheduledIds.has(a.id) &&
+        a.trackerStage !== 'dropped' &&
+        a.trackerStage !== 'rejected'
+    );
+  }, [events, savedNotices]);
+
   const conflictDays = useMemo(() => {
     const map = new Map<string, CalendarEventItem[]>();
-    for (const ev of events) {
+    for (const ev of filteredEvents) {
       if (ev.hasConflict) {
         const arr = map.get(ev.dateYmd) || [];
         arr.push(ev);
@@ -92,17 +117,17 @@ export const CalendarView: React.FC<Props> = ({
       }
     }
     return [...map.entries()];
-  }, [events]);
+  }, [filteredEvents]);
 
   const byDay = useMemo(() => {
     const map = new Map<string, CalendarEventItem[]>();
-    for (const ev of events) {
+    for (const ev of filteredEvents) {
       const arr = map.get(ev.dateYmd) || [];
       arr.push(ev);
       map.set(ev.dateYmd, arr);
     }
     return map;
-  }, [events]);
+  }, [filteredEvents]);
 
   const calendarCells = useMemo(() => {
     const y = cursorDate.getFullYear();
@@ -122,9 +147,51 @@ export const CalendarView: React.FC<Props> = ({
 
   const selectedDayEvents = useMemo(() => byDay.get(selectedYmd) || [], [byDay, selectedYmd]);
   const upcomingEvents = useMemo(
-    () => events.filter((e) => e.dateYmd >= todayYmd).slice(0, 8),
-    [events, todayYmd]
+    () => filteredEvents.filter((e) => e.dateYmd >= todayYmd).slice(0, 8),
+    [filteredEvents, todayYmd]
   );
+
+  const unscheduledCardNode =
+    unscheduledNotices.length > 0 ? (
+      <div className="rounded-xl bg-amber-50/70 border border-amber-200/85 p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[12.5px] font-semibold text-amber-900 tabular-nums">
+            待补录考务日期（{unscheduledNotices.length} 篇）
+          </div>
+          {unscheduledNotices.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setShowAllUnscheduled((v) => !v)}
+              className="text-[11.5px] text-[#1D4ED8] hover:underline font-medium cursor-pointer"
+            >
+              {showAllUnscheduled ? '收起' : `展开全部 ${unscheduledNotices.length} 篇`}
+            </button>
+          )}
+        </div>
+        <p className="text-[11.5px] text-amber-800/90 leading-relaxed">
+          以下已关注公告尚未识别出明确时间，点击即可快速补录缴费或笔试日期并自动开启托盘提醒：
+        </p>
+        <div className="space-y-1.5">
+          {(showAllUnscheduled ? unscheduledNotices : unscheduledNotices.slice(0, 6)).map((ann) => (
+            <button
+              key={ann.id}
+              type="button"
+              onClick={() => onOpenAnnouncement(ann.id)}
+              className="w-full text-left rounded-lg bg-white border border-amber-200/80 hover:border-[#1D4ED8]/50 px-3 py-2 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-[#0F172A] truncate">{ann.title}</div>
+                <div className="text-[11px] text-[#5B677A] mt-0.5">{ann.city}</div>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EEF3FF] text-[#1D4ED8] text-[11px] font-medium shrink-0">
+                <Edit3 className="w-3 h-3" />
+                补录
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#F8F9FB] overflow-hidden">
@@ -132,14 +199,30 @@ export const CalendarView: React.FC<Props> = ({
         title="报考日程日历"
         subtitle="自动汇总你收藏与报考中的报名截止、缴费、打印准考证及笔面试日期；多场考试撞期时自动标红预警。"
         actions={
-          <SegmentedControl
-            value={viewMode}
-            onChange={setViewMode}
-            options={[
-              { value: 'month', label: '月历视图', icon: <CalendarDays className="w-3.5 h-3.5" /> },
-              { value: 'list', label: '时间轴', count: events.length, icon: <List className="w-3.5 h-3.5" /> },
-            ]}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {events.length > 0 && (
+              <SegmentedControl
+                size="xs"
+                value={eventTypeFilter}
+                onChange={setEventTypeFilter}
+                options={[
+                  { value: 'all', label: '全部', count: events.length },
+                  { value: 'reg_end', label: '报名' },
+                  { value: 'pay_end', label: '缴费' },
+                  { value: 'admit_card', label: '准考证' },
+                  { value: 'exam', label: '笔面试' },
+                ]}
+              />
+            )}
+            <SegmentedControl
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: 'month', label: '月历视图', icon: <CalendarDays className="w-3.5 h-3.5" /> },
+                { value: 'list', label: '时间轴', count: filteredEvents.length, icon: <List className="w-3.5 h-3.5" /> },
+              ]}
+            />
+          </div>
         }
       />
 
@@ -171,7 +254,7 @@ export const CalendarView: React.FC<Props> = ({
             </div>
           )}
 
-          {events.length === 0 ? (
+          {events.length === 0 && unscheduledNotices.length === 0 ? (
             <EmptyState
               icon={<Clock className="w-6 h-6" />}
               title="当前日历还没有待办考务节点"
@@ -394,34 +477,58 @@ export const CalendarView: React.FC<Props> = ({
                     </div>
                   )}
                 </div>
+
+                {unscheduledCardNode}
               </div>
             </div>
           ) : (
-            <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-              {events.map((ev) => (
-                <button
-                  key={ev.id}
-                  type="button"
-                  onClick={() => onOpenAnnouncement(ev.announcementId)}
-                  className={`w-full text-left px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[#FAFBFD] transition-colors cursor-pointer ${
-                    ev.hasConflict ? 'bg-rose-50/45' : ''
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <SemanticBadge tone={CALENDAR_EVENT_TONE[ev.eventType]} text={ev.label} />
-                    <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[#0F172A] truncate">{ev.title}</div>
-                      <div className="text-[12px] text-[#5B677A] mt-0.5">
-                        {ev.city} · {ev.isManual ? '手动维护' : '自动识别'}
-                        {ev.hasConflict ? ' · 当日多场考试撞期' : ''}
+            <div className="space-y-4">
+              {filteredEvents.length === 0 ? (
+                <div className="rounded-xl bg-white border border-slate-200/85 p-8 text-center text-[12.5px] text-[#5B677A] space-y-2">
+                  <div>
+                    {eventTypeFilter !== 'all'
+                      ? '当前筛选类型下暂无已排期日程，可切回「全部」查看。'
+                      : '已关注的公告尚未录入具体考试日期，可在下方一键补录后自动排入时间轴。'}
+                  </div>
+                  {eventTypeFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setEventTypeFilter('all')}
+                      className="h-7 px-3 rounded-lg bg-[#EEF3FF] text-[#1D4ED8] text-[12px] font-medium cursor-pointer"
+                    >
+                      显示全部类型 ({events.length})
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl bg-white border border-slate-200/85 divide-y divide-slate-200/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                  {filteredEvents.map((ev) => (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      onClick={() => onOpenAnnouncement(ev.announcementId)}
+                      className={`w-full text-left px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[#FAFBFD] transition-colors cursor-pointer ${
+                        ev.hasConflict ? 'bg-rose-50/45' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <SemanticBadge tone={CALENDAR_EVENT_TONE[ev.eventType]} text={ev.label} />
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-semibold text-[#0F172A] truncate">{ev.title}</div>
+                          <div className="text-[12px] text-[#5B677A] mt-0.5">
+                            {ev.city} · {ev.isManual ? '手动维护' : '自动识别'}
+                            {ev.hasConflict ? ' · 当日多场考试撞期' : ''}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
-                  <div className="text-[13px] font-semibold font-mono text-[#0F172A] tabular-nums shrink-0">
-                    {ev.dateTime}
-                  </div>
-                </button>
-              ))}
+                      <div className="text-[13px] font-semibold font-mono text-[#0F172A] tabular-nums shrink-0">
+                        {ev.dateTime}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {unscheduledCardNode}
             </div>
           )}
         </div>

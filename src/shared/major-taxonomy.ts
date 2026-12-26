@@ -106,6 +106,94 @@ export interface ExpandedMajorProfile {
   lawLawOnly?: boolean;
 }
 
+export interface MajorSuggestion {
+  name: string;
+  code: string;
+  category: string;
+  discipline: string;
+  isCategory?: boolean;
+}
+
+/**
+ * 面向前端「我的条件」的专业联想检索：支持专业全称（兼容全/半角括号）、简称（如 MBA/会计）、专业大类及带字母前缀的 4/6 位国标代码，并按专业名去重
+ */
+export function searchMoeMajors(rawQuery: string, limit = 10): MajorSuggestion[] {
+  const q = (rawQuery || '')
+    .trim()
+    .replace(/（/g, '(')
+    .replace(/）/g, ')');
+  if (!q) return [];
+  const qLower = q.toLowerCase();
+  const qCodeProbe = qLower.replace(/^[a-z](?=\d{2,6}$)/, '');
+  const qUpper = q.toUpperCase();
+  const aliasTarget = MAJOR_ALIAS_MAP[qUpper] || MAJOR_ALIAS_MAP[q] || '';
+
+  const bestByName = new Map<string, { score: number; item: MajorSuggestion }>();
+
+  const pushCandidate = (score: number, item: MajorSuggestion) => {
+    const key = `${item.name.replace(/（/g, '(').replace(/）/g, ')')}::${item.isCategory ? 'cat' : 'maj'}`;
+    const existing = bestByName.get(key);
+    if (!existing || score > existing.score) {
+      bestByName.set(key, { score, item });
+    }
+  };
+
+  for (const entry of MAJOR_TAXONOMY) {
+    // 1. 具体专业（含官方 6 位代码）
+    const items = entry.majorItems && entry.majorItems.length > 0
+      ? entry.majorItems
+      : entry.majors.map((name) => ({ name, code: entry.code }));
+
+    for (const mi of items) {
+      const nameNorm = mi.name.replace(/（/g, '(').replace(/）/g, ')');
+      const nameLower = nameNorm.toLowerCase();
+      const codeLower = (mi.code || '').toLowerCase();
+      let sc = 0;
+      if (nameLower === qLower || (aliasTarget && mi.name === aliasTarget)) sc = 100;
+      else if (codeLower === qCodeProbe) sc = 98;
+      else if (nameLower.startsWith(qLower)) sc = 85;
+      else if (codeLower.startsWith(qCodeProbe) && qCodeProbe.length >= 2) sc = 80;
+      else if (nameLower.includes(qLower)) sc = 65;
+      else if (aliasTarget && mi.name.includes(aliasTarget)) sc = 62;
+      if (sc > 0) {
+        pushCandidate(sc, {
+          name: mi.name,
+          code: mi.code || entry.code,
+          category: entry.category,
+          discipline: entry.discipline,
+        });
+      }
+    }
+
+    // 2. 一级专业类（4 位代码）
+    const catLower = entry.category.replace(/（/g, '(').replace(/）/g, ')').toLowerCase();
+    const catCodeLower = entry.code.toLowerCase();
+    let catSc = 0;
+    if (catLower === qLower) catSc = 92;
+    else if (catCodeLower === qCodeProbe) catSc = 90;
+    else if (catLower.startsWith(qLower)) catSc = 72;
+    else if (entry.categoryAliases.some((a) => a.toLowerCase().includes(qLower))) catSc = 58;
+    else if (catLower.includes(qLower)) catSc = 55;
+    if (catSc > 0) {
+      pushCandidate(catSc, {
+        name: entry.category,
+        code: entry.code,
+        category: `${entry.discipline}门类`,
+        discipline: entry.discipline,
+        isCategory: true,
+      });
+    }
+  }
+
+  return [...bestByName.values()]
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.item.name.length - b.item.name.length;
+    })
+    .slice(0, limit)
+    .map((s) => s.item);
+}
+
 /**
  * 提取文本中的 4~6 位教育部专业代码（兼容 B080901 / A0812 / 0809 / 085404）
  */
